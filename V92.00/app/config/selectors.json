@@ -1,0 +1,32 @@
+﻿{
+  "schemaVersion": 1,
+  "entryUrl": "https://m365.cloud.microsoft/chat/",
+  "allowedHosts": ["m365.cloud.microsoft", "copilot.cloud.microsoft"],
+  "allowedPathRegex": "^/(home|chat)(/.*)?$",
+  "authHosts": ["login.microsoftonline.com", "login.live.com", "login.windows.net"],
+  "composerSelectors": [
+    "#m365-chat-editor-target-element",
+    "[contenteditable='true'][role='textbox']",
+    "textarea[placeholder]"
+  ],
+  "newChatExactLabels": ["新規", "新しいチャット", "New", "New chat"],
+  "newChatExcludeRegex": "一時的|Temporary|フィードバック|Feedback|履歴|History|メニュー|Menu",
+  "sendButtonExactLabels": ["送信", "Send", "メッセージを送信", "Send message"],
+  "sendButtonExcludeRegex": "フィードバック|Feedback",
+  "stopGeneratingLabels": ["停止", "生成を停止", "Stop", "Stop responding"],
+  "assistantMessageSelectors": [
+    "[data-testid='copilot-message-reply']",
+    "[data-automation-id='chatMessageAssistant']",
+    "article [data-content]"
+  ],
+  "userMessageSelectors": [
+    "[data-testid='user-message']",
+    "[data-automation-id='chatMessageUser']"
+  ],
+  "signinDomSelectors": [
+    "input[type='password']",
+    "#i0116",
+    "#tilesHolder",
+    "[data-test-id='accountList']"
+  ]
+}

@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="ja" translate="no" data-tab="file" data-stage="s1" data-copilot="launching">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="google" content="notranslate">
+<title>Yakulingo</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+<script id="yaku-boot">
+  /*__YAKU_BOOT_INJECT__*/
+  (function () {
+    var b = window.__YAKU_BOOT__ || null;
+    var d = document.documentElement;
+    var has = !!(b && typeof b === 'object');
+    if (!has) { b = {}; }
+    var stage = /^s[1-4]$/.test(b.initialStage || '') ? b.initialStage : 's1';
+    var cop = b.copilot && b.copilot.state;
+    d.setAttribute('data-tab', b.initialTab === 'text' ? 'text' : 'file');
+    d.setAttribute('data-stage', stage);
+    d.setAttribute('data-copilot', has
+      ? (/^(ready|launching|signin_required|error|mock)$/.test(cop || '') ? cop : 'launching')
+      : 'preview');
+    if (b.resumableJob && b.resumableJob.jobId) { d.setAttribute('data-resume', '1'); }
+    var rn = b.recentJobs && b.recentJobs.length ? Math.min(5, b.recentJobs.length) : 0;
+    d.setAttribute('data-recent', String(rn));
+    d.style.setProperty('--recent-n', String(rn));
+    var still = false;
+    try {
+      still = !!navigator.webdriver || /jsdom/i.test(navigator.userAgent) ||
+        (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { still = false; }
+    if (still) { d.setAttribute('data-motion', 'off'); }
+  })();
+</script>
+</head>
+<body>
+<div id="app">
+
+  <header class="hd">
+    <div class="brand">Yakulingo</div>
+    <div class="tabs" role="tablist" aria-label="翻訳の種類">
+      <button type="button" class="tab" role="tab" id="tab-file" data-tab="file" data-label="ファイル翻訳" aria-controls="panel-file">ファイル翻訳</button>
+      <button type="button" class="tab" role="tab" id="tab-text" data-tab="text" data-label="テキスト翻訳" aria-controls="panel-text">テキスト翻訳</button>
+    </div>
+    <div class="hd-right">
+      <div class="cop" id="copStatus" role="status" aria-live="polite">
+        <span class="cop-v cop-ready"><span class="cop-t"><span class="mk" aria-hidden="true">●</span>準備完了</span></span>
+        <span class="cop-v cop-mock"><span class="cop-t"><span class="mk" aria-hidden="true">●</span>準備完了（動作確認モード）</span></span>
+        <span class="cop-v cop-launching"><span class="cop-t"><span class="mk" aria-hidden="true">◌</span>接続を確認中…</span></span>
+        <span class="cop-v cop-signin_required"><span class="cop-t"><span class="mk" aria-hidden="true">△</span>サインインが必要です</span><button type="button" class="btn btn-sm" id="btnSignin">サインイン画面を開く</button></span>
+        <span class="cop-v cop-error"><span class="cop-t"><span class="mk" aria-hidden="true">✖</span>接続エラー</span><button type="button" class="btn btn-sm" id="btnReconnect">再接続</button></span>
+        <span class="cop-v cop-preview"><span class="cop-t"><span class="mk" aria-hidden="true">◌</span>プレビュー表示</span></span>
+      </div>
+      <button type="button" class="btn btn-sm btn-quiet" id="btnQuit">終了</button>
+    </div>
+  </header>
+
+  <main>
+
+    <!-- ============ ファイル翻訳 ============ -->
+    <section class="panel" id="panel-file" role="tabpanel" aria-labelledby="tab-file">
+
+      <!-- S1 ホーム -->
+      <div class="view" id="view-s1">
+        <div class="view-scroll">
+          <div class="page s1-page">
+
+            <div class="drop" id="dropZone">
+              <span class="crop tl" aria-hidden="true"></span><span class="crop tr" aria-hidden="true"></span>
+              <span class="crop bl" aria-hidden="true"></span><span class="crop br" aria-hidden="true"></span>
+              <h1 class="drop-title">Excel ファイルをここにドロップ</h1>
+              <p class="drop-sub">.xlsx / .xlsm ・ 複数可 ・ 元のファイルは書き換えません</p>
+              <button type="button" class="btn btn-primary btn-lg" id="btnPick">ファイルを選ぶ</button>
+              <p class="drop-msg" id="s1Msg" role="status" aria-live="polite"></p>
+              <details class="pathbox" id="pathBox">
+                <summary>パスを直接貼り付ける</summary>
+                <form class="pathform" id="pathForm" autocomplete="off">
+                  <input type="text" class="input" id="pathInput" spellcheck="false" aria-label="Excel ファイルの場所" placeholder="例：C:\Work\FY27_ECM.xlsx">
+                  <button type="submit" class="btn" id="btnPath">読み込む</button>
+                </form>
+              </details>
+              <input type="file" id="fileInput" accept=".xlsx,.xlsm" multiple hidden>
+            </div>
+
+            <div class="resume" id="resumeBar">
+              <span class="mk mk-warn" aria-hidden="true">△</span>
+              <div class="resume-text"><p class="resume-h">前回の翻訳が途中で一時停止しています</p><p class="resume-s" id="resumeText">&nbsp;</p></div>
+              <button type="button" class="btn btn-strong" id="btnResume">続きから再開</button>
+              <button type="button" class="btn" id="btnDiscard">破棄する</button>
+            </div>
+
+            <section class="recent" aria-labelledby="recentH">
+              <h2 class="sec-h" id="recentH">最近の翻訳</h2>
+              <table class="ledger recent-t" id="recentTable">
+                <thead>
+                  <tr><th class="c-date">日時</th><th>出力ファイル</th><th class="c-badge">検品</th><th class="c-act"><span class="sr">操作</span></th></tr>
+                </thead>
+                <tbody id="recentBody"></tbody>
+              </table>
+              <p class="empty" id="recentEmpty">まだ翻訳履歴はありません。</p>
+            </section>
+
+          </div>
+        </div>
+      </div>
+
+      <!-- S2 内容確認 -->
+      <div class="view" id="view-s2">
+        <div class="s2-body">
+          <div class="s2-main view-scroll">
+            <div class="stage-h">
+              <h1>内容の確認</h1>
+              <p class="stage-sub" id="s2Sub">翻訳するシートを確認してください。</p>
+            </div>
+            <div class="notices" id="s2Notices"></div>
+            <div class="tbl-tools">
+              <span class="meta" id="s2Count"></span>
+              <button type="button" class="btn btn-sm" id="btnSelectVisible">表示シートをすべて選択</button>
+            </div>
+            <table class="ledger sheets-t" id="sheetTable">
+              <thead>
+                <tr><th>シート</th><th class="num c-n">文字セル</th><th class="num c-n2">図形・グラフ</th><th class="c-state">状態</th></tr>
+              </thead>
+              <tbody id="sheetBody"></tbody>
+            </table>
+          </div>
+
+          <aside class="s2-rail" aria-labelledby="railH">
+            <h2 class="sec-h" id="railH">翻訳の条件</h2>
+
+            <div class="field">
+              <div class="field-l" id="lblDir2">翻訳方向</div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblDir2" data-setting="direction">
+                <label class="seg-o"><input type="radio" name="s2dir" value="auto"><span data-label="自動判定">自動判定</span></label>
+                <label class="seg-o"><input type="radio" name="s2dir" value="ja_to_en"><span data-label="日→英">日→英</span></label>
+                <label class="seg-o"><input type="radio" name="s2dir" value="en_to_ja"><span data-label="英→日">英→日</span></label>
+              </div>
+              <p class="field-hint" id="s2DirHint">既定：日→英</p>
+            </div>
+
+            <div class="field" id="s2UnitField">
+              <div class="field-l" id="lblUnit2">金額の単位</div>
+              <div class="seg" role="radiogroup" aria-labelledby="lblUnit2" data-setting="unitMode">
+                <label class="seg-o"><input type="radio" name="s2unit" value="oku"><span data-label="12 oku">12 oku</span></label>
+                <label class="seg-o"><input type="radio" name="s2unit" value="bn"><span data-label="1.2bn">1.2bn</span></label>
+                <label class="seg-o"><input type="radio" name="s2unit" value="100M_yen"><span data-label="100M yen">100M yen</span></label>
+              </div>
+              <p class="field-hint" id="s2UnitHint">既定：12 oku（日→英のとき）</p>
+            </div>
+
+            <div class="field">
+              <div class="field-l" id="lblOver2">枠に収まらない時</div>
+              <div class="opts" role="radiogroup" aria-labelledby="lblOver2" data-setting="overflowMode">
+                <label class="opt"><input type="radio" name="s2over" value="wrap_and_report"><span class="opt-b"><b>自動縮小しない</b><small>折り返して確認候補に表示（既定）</small></span></label>
+                <label class="opt"><input type="radio" name="s2over" value="allow_shrink_7pt"><span class="opt-b"><b>必要時だけ縮小を許可</b><small>0.5pt 刻み・下限 7pt</small></span></label>
+              </div>
+            </div>
+
+            <p class="rail-note">条件は自動で保存され、次回も同じ設定で始まります。</p>
+          </aside>
+        </div>
+
+        <div class="stripe" id="s2Stripe" hidden></div>
+        <footer class="bar">
+          <button type="button" class="btn" id="btnBackS1">← ファイルを変更</button>
+          <p class="bar-dest" id="s2Dest"></p>
+          <button type="button" class="btn btn-sm" id="btnDest">保存先を変更…</button>
+          <span class="bar-gap"></span>
+          <button type="button" class="btn btn-primary btn-start" id="btnStart">翻訳を始める</button>
+        </footer>
+      </div>
+
+      <!-- S3 進行中 -->
+      <div class="view" id="view-s3">
+        <div class="s3-body">
+          <div class="stage-h">
+            <h1 id="s3Title">翻訳しています</h1>
+            <p class="stage-sub" id="s3Total">&nbsp;</p>
+          </div>
+          <ol class="steps" id="steps" aria-label="工程">
+            <li class="step" data-step="1"><span class="step-n" aria-hidden="true">①</span><span class="step-l">読み取り</span><span class="step-m" aria-hidden="true"></span><span class="sr step-sr"></span></li>
+            <li class="step" data-step="2"><span class="step-n" aria-hidden="true">②</span><span class="step-l">翻訳</span><span class="step-m" aria-hidden="true"></span><span class="sr step-sr"></span></li>
+            <li class="step" data-step="3"><span class="step-n" aria-hidden="true">③</span><span class="step-l">別パス監査</span><span class="step-m" aria-hidden="true"></span><span class="sr step-sr"></span></li>
+            <li class="step" data-step="4"><span class="step-n" aria-hidden="true">④</span><span class="step-l">書き出し・検証</span><span class="step-m" aria-hidden="true"></span><span class="sr step-sr"></span></li>
+          </ol>
+          <div class="now" id="s3Now">
+            <span class="now-l">処理中</span>
+            <span class="now-t" id="s3Preview">—</span>
+          </div>
+          <div class="s3-ledger view-scroll">
+            <table class="ledger progress-t" id="progressTable">
+              <thead>
+                <tr><th>シート</th><th class="c-prog">進捗</th><th class="c-match">数値照合</th></tr>
+              </thead>
+              <tbody id="progressBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="stripe" id="s3Stripe" hidden></div>
+        <footer class="bar">
+          <p class="bar-note" id="s3Note">ほかの作業をしていても翻訳は続きます。このウィンドウは閉じずにお待ちください。</p>
+          <span class="bar-gap"></span>
+          <button type="button" class="btn" id="btnS3Home" hidden>別のファイルを訳す</button>
+          <button type="button" class="btn" id="btnPause">中断して一時保存</button>
+        </footer>
+      </div>
+
+      <!-- S4 完了・検品票 -->
+      <div class="view" id="view-s4">
+        <div class="view-scroll" id="s4Scroll">
+          <div class="page s4-page">
+
+            <div class="s4-top">
+              <div class="s4-head">
+                <h1 class="verdict" id="s4Verdict"><span class="mk" aria-hidden="true">&nbsp;</span><span class="verdict-t">&nbsp;</span></h1>
+                <button type="button" class="btn" id="btnAnother">別のファイルを訳す</button>
+              </div>
+              <div class="outs" id="s4Outputs"><div class="out-row out-skel">&nbsp;</div></div>
+            </div>
+
+            <section class="proof" aria-labelledby="proofH">
+              <h2 class="sec-h" id="proofH">検品票</h2>
+              <table class="ledger proof-t" id="proofTable">
+                <tbody>
+                  <tr data-key="structureFormulaVba"><td class="p-no">1</td><td class="p-mk"></td><th scope="row">数値セル・数式・マクロ<small>原本と機械照合</small></th><td class="p-val">—</td></tr>
+                  <tr data-key="inlineNumbersAndSigns"><td class="p-no">2</td><td class="p-mk"></td><th scope="row">文中の金額・数値・符号<small>原文と訳文を照合</small></th><td class="p-val">—</td></tr>
+                  <tr data-key="completenessAudit"><td class="p-no">3</td><td class="p-mk"></td><th scope="row">否定・条件・情報落ち監査<small>翻訳とは別に読み直し</small></th><td class="p-val">—</td></tr>
+                  <tr data-key="layoutReviewCandidates"><td class="p-no">4</td><td class="p-mk"></td><th scope="row">長め訳・体裁の確認候補<small>削らずに訳し、長い箇所だけ案内</small></th><td class="p-val">—</td></tr>
+                  <tr data-key="untranslatedProtected"><td class="p-no">5</td><td class="p-mk"></td><th scope="row">翻訳していない箇所（保護・対象外）<small>ブックを壊さないよう原文のまま</small></th><td class="p-val">—</td></tr>
+                </tbody>
+              </table>
+              <div class="untrans" id="untransBox" hidden></div>
+              <p class="proof-note" id="s4UnitNote" hidden></p>
+            </section>
+
+            <section class="bench" id="bench" aria-labelledby="benchH" hidden>
+              <h2 class="sec-h" id="benchH">確認候補</h2>
+              <div class="bench-grid">
+                <div class="bench-list" id="benchList" role="listbox" aria-labelledby="benchH"></div>
+                <div class="bench-detail" id="benchDetail"></div>
+              </div>
+            </section>
+
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ============ テキスト翻訳 ============ -->
+    <section class="panel" id="panel-text" role="tabpanel" aria-labelledby="tab-text">
+      <div class="view" id="view-text">
+
+        <div class="tx-controls">
+          <div class="tx-ctl">
+            <span class="tx-ctl-l" id="lblDirT">翻訳方向</span>
+            <div class="seg" role="radiogroup" aria-labelledby="lblDirT" data-setting="direction">
+              <label class="seg-o"><input type="radio" name="txdir" value="auto"><span data-label="自動（日→英）">自動（日→英）</span></label>
+              <label class="seg-o"><input type="radio" name="txdir" value="ja_to_en"><span data-label="日→英">日→英</span></label>
+              <label class="seg-o"><input type="radio" name="txdir" value="en_to_ja"><span data-label="英→日">英→日</span></label>
+            </div>
+          </div>
+          <div class="tx-ctl">
+            <span class="tx-ctl-l" id="lblUnitT">単位</span>
+            <div class="seg" role="radiogroup" aria-labelledby="lblUnitT" data-setting="unitMode">
+              <label class="seg-o"><input type="radio" name="txunit" value="oku"><span data-label="12 oku">12 oku</span></label>
+              <label class="seg-o"><input type="radio" name="txunit" value="bn"><span data-label="1.2bn">1.2bn</span></label>
+              <label class="seg-o"><input type="radio" name="txunit" value="100M_yen"><span data-label="100M yen">100M yen</span></label>
+            </div>
+          </div>
+          <div class="tx-ctl">
+            <span class="tx-ctl-l" id="lblRegT">文体</span>
+            <div class="seg" role="radiogroup" aria-labelledby="lblRegT" data-setting="register">
+              <label class="seg-o"><input type="radio" name="txreg" value="auto"><span data-label="自動判定">自動判定</span></label>
+              <label class="seg-o"><input type="radio" name="txreg" value="table"><span data-label="表見出し（簡潔）">表見出し（簡潔）</span></label>
+              <label class="seg-o"><input type="radio" name="txreg" value="body"><span data-label="本文（完全文）">本文（完全文）</span></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="tx-grid">
+          <div class="tx-col tx-src">
+            <div class="tx-head">
+              <h2 class="tx-h" id="txSrcH">原文</h2>
+              <span class="meta" id="txCount"></span>
+            </div>
+            <textarea class="tx-input" id="txInput" spellcheck="false" aria-labelledby="txSrcH" placeholder="Excel からコピーしたセル範囲、または翻訳したい文章を貼り付け（Ctrl+Enter で翻訳）"></textarea>
+            <p class="tx-line" id="txDetect" role="status" aria-live="polite"></p>
+            <footer class="bar tx-bar">
+              <button type="button" class="btn" id="btnClear">クリア</button>
+              <span class="bar-gap"></span>
+              <button type="button" class="btn btn-primary" id="btnTranslate">翻訳する</button>
+            </footer>
+          </div>
+
+          <div class="tx-col tx-dst">
+            <div class="tx-head">
+              <h2 class="tx-h" id="txDstH">翻訳結果</h2>
+              <div class="badges" id="txBadges"></div>
+            </div>
+            <div class="tx-out" id="txOut" tabindex="0" aria-labelledby="txDstH" aria-live="polite">
+              <p class="tx-empty">ここに訳文が表示されます。数値は原文と自動で照合します。</p>
+            </div>
+            <p class="tx-line" id="txNote" role="status" aria-live="polite"></p>
+            <footer class="bar tx-bar" id="txCopyBar">
+              <button type="button" class="btn btn-primary" id="btnCopyMain" disabled>コピー</button>
+              <button type="button" class="btn" id="btnCopyAlt" hidden></button>
+              <span class="bar-gap"></span>
+              <button type="button" class="btn" id="btnShorten" disabled>短めの表現にする</button>
+            </footer>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<dialog class="dlg" id="dlg" aria-labelledby="dlgTitle">
+  <h2 class="dlg-title" id="dlgTitle"></h2>
+  <p class="dlg-body" id="dlgBody"></p>
+  <div class="dlg-act">
+    <button type="button" class="btn" id="dlgCancel">キャンセル</button>
+    <button type="button" class="btn btn-primary" id="dlgOk">OK</button>
+  </div>
+</dialog>
+
+<div class="closed" id="closedView" role="status">
+  <p class="closed-t">Yakulingo を終了しました</p>
+  <p class="closed-s">このウィンドウは閉じて構いません。</p>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

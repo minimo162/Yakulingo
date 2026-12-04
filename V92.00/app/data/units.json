@@ -1,0 +1,70 @@
+﻿{
+    "schemaVersion":  1,
+    "defaultMode":  "oku",
+    "modes":  {
+                  "oku":  {
+                              "label":  "12 oku",
+                              "amountSuffix":  " oku",
+                              "divisor":  1,
+                              "bodyFormat":  "{0} oku",
+                              "tableFormat":  "{0} oku",
+                              "standaloneParen":  "(oku)",
+                              "standaloneUnit":  "Unit: oku"
+                          },
+                  "bn":  {
+                             "label":  "1.2bn",
+                             "amountSuffix":  "bn",
+                             "divisor":  10,
+                             "bodyFormat":  "{0}bn",
+                             "tableFormat":  "{0}bn",
+                             "standaloneParen":  "(100M yen)",
+                             "standaloneUnit":  "Unit: 100M yen",
+                             "note":  "表本体の数値セルは換算しないため、単独の単位ラベルは必ず 100M yen とする（10 倍ズレ防止）。"
+                         },
+                  "100M_yen":  {
+                                   "label":  "100M yen",
+                                   "amountSuffix":  " (100M yen)",
+                                   "divisor":  1,
+                                   "bodyFormat":  "{0} hundred million yen",
+                                   "tableFormat":  "{0} (100M yen)",
+                                   "standaloneParen":  "(100M yen)",
+                                   "standaloneUnit":  "Unit: 100M yen"
+                               }
+              },
+    "commonUnits":  [
+                        {
+                            "ja":  "千円/台",
+                            "en":  "k yen/unit",
+                            "factor":  1
+                        },
+                        {
+                            "ja":  "万台",
+                            "en":  "k units",
+                            "factor":  10
+                        },
+                        {
+                            "ja":  "千台",
+                            "en":  "k units",
+                            "factor":  1
+                        },
+                        {
+                            "ja":  "万円",
+                            "en":  "k yen",
+                            "factor":  10,
+                            "integralOnly":  true
+                        },
+                        {
+                            "ja":  "千円",
+                            "en":  "k yen",
+                            "factor":  1
+                        }
+                    ],
+    "standaloneLabels":  [
+                             "(億円)",
+                             "（億円）",
+                             "単位：億円",
+                             "単位:億円",
+                             "［億円］",
+                             "[億円]"
+                         ]
+}

@@ -1,0 +1,16 @@
+﻿{
+  "schemaVersion": 1,
+  "direction": "auto",
+  "unitMode": "oku",
+  "overflowMode": "wrap_and_report",
+  "maxUploadBytes": 104857600,
+  "cdpPort": 9433,
+  "uiWindowSize": "1120,760",
+  "batchMaxItems": 50,
+  "batchMaxChars": 2800,
+  "auditMaxPairs": 60,
+  "auditMaxChars": 3600,
+  "promptGlossaryLimit": 48,
+  "responseTimeoutSeconds": 240,
+  "maxRecentJobs": 5
+}

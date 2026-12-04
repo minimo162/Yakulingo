@@ -1,0 +1,9 @@
+﻿# NG regex<TAB>recommended replacement<TAB>auto|retry
+\bPY\b	Prev.	auto
+VP\s*\(Veh\.\)	Vehicle Var. Profit	auto
+\bWarr\.\s*exp\.	Warranty exp.	auto
+\bFixed\s+Promo\.	Fixed MKT	auto
+\bAnnual\s+Trend\b	Full-Year ... Trend	retry
+FX\s*/\s*Market\s+price	FX / Market etc.	auto
+\bSuppl\.	Supp.	auto
+[↑↓]	(記号禁止)	retry

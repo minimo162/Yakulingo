@@ -1,0 +1,19 @@
+﻿The translation below is correct but too long for its Excel cell. Propose one shorter version that stays formal business English suitable for an official internal management report.
+
+RULES
+1. Keep every placeholder ⟦#ABC⟧ exactly, the same number of times, with the same signs and units. (⟦#ABC⟧) is a negative number.
+2. Never remove an amount, unit, negation, condition, comparison or note. Never add information.
+3. Prefer the glossary abbreviations (OP, ROS, VM, W/S Vol., Vehicle Var. Profit, Fixed MKT, Prev., YoY, excl., incl.) over inventing new abbreviations. No telegraphic style, no arrows.
+4. role={{ROLE}}: table_label uses a Title Case noun phrase; body and note use a complete sentence that ends with a period.
+5. Keep style tags ⟪s1⟫...⟪/s1⟫ exactly as pairs if they appear.
+
+SOURCE (masked)
+{{SOURCE}}
+
+CURRENT TRANSLATION
+{{CURRENT}}
+
+OUTPUT FORMAT
+[[ID:1]] <shorter translation>
+YAKULINGO_END:{{REQUEST_ID}}
+Do not use Markdown or commentary.
