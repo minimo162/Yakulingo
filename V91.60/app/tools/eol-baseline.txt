@@ -39,6 +39,7 @@ tools/Stop-YakuLingo.ps1	crlf
 tools/Test-Copilot.ps1	crlf
 tools/Test-CopilotAutomation.ps1	crlf
 tools/Test-YakuBootstrap.ps1	crlf
+tools/Test-YakuCopilot202612Ui.ps1	crlf
 tools/Test-YakuCopilotReconnect.ps1	crlf
 tools/Test-YakuExcelRpcRecovery.ps1	crlf
 tools/Test-YakuExcelWritebackLoad.ps1	crlf

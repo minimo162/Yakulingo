@@ -30,6 +30,17 @@ foreach ($c in @(
     @{ Raw = 'CDP method timed out: Runtime.evaluate'; Expect = '*応答がありませんでした*' },
     @{ Raw = 'JavaScript evaluation failed: TypeError'; Expect = '*応答がありませんでした*' },
     @{ Raw = 'RESPONSE_STRUCTURE_MISMATCH: headings=3/2'; Expect = '*回答を読み取れません*' },
+    @{ Raw = 'COPILOT_SECURITY_CHECK: Copilot画面にセキュリティ確認が表示されています。'; Expect = '*セキュリティ確認*' },
+    @{ Raw = 'COPILOT_RATE_LIMIT: Copilotの利用上限に達しました。Detail=limit'; Expect = '*利用上限*' },
+    @{ Raw = 'COPILOT_BUSY: Copilotが混み合っています。Detail=high demand'; Expect = '*混み合って*' },
+    @{ Raw = 'COPILOT_REPLY_ERROR: エラー応答 Detail=Something went wrong'; Expect = '*エラー応答*' },
+    @{ Raw = 'COPILOT_ORIGIN_MISMATCH: send の接続先が承認済みCopilot URLではありません。'; Expect = '*承認外のページ*' },
+    @{ Raw = 'COPILOT_TARGET_UNRESPONSIVE: Copilotタブが応答しません。'; Expect = '*応答していない*' },
+    @{ Raw = 'COPILOT_SEND_NOT_CONFIRMED: 送信失敗 Log=a.jsonl Reason=x Context=y'; Expect = '*送信を確認できません*' },
+    @{ Raw = 'INPUT_RESIDUAL_CONFLICT: 残存テキストあり'; Expect = '*前回のテキスト*' },
+    @{ Raw = 'PROMPT_TRUNCATED_BY_INPUT_LIMIT: 切り詰められました'; Expect = '*文字数上限*' },
+    @{ Raw = '新しいチャットの準備に失敗しました。Edgeを確認してください。Detail=fresh-state-not-confirmed'; Expect = '*新しいチャットを開けませんでした*' },
+    @{ Raw = 'Copilotの生成停止は検出しましたが、解析可能な回答を取得できませんでした。AnswerFormat=labeled Context=x'; Expect = '*途中で止まりました*' },
     @{ Raw = 'Unexpected token at position 42'; Expect = '*管理者に連絡*' }
 )) {
     $e = Get-YakuFriendlyError -Message ([string]$c.Raw)
@@ -43,6 +54,8 @@ $e = Get-YakuFriendlyError -Message 'SHEET_NOT_FOUND: 指定シートが見つ�
 Assert-YakuFm ([string]$e.Message -eq '指定シートが見つかりません: 集計。このファイルのシート: Sheet1、Sheet2') ('コードを外す: ' + $e.Message)
 $e = Get-YakuFriendlyError -Message '翻訳対象ファイルが見つかりません。'
 Assert-YakuFm ([string]$e.Message -eq '翻訳対象ファイルが見つかりません。' -and [string]::IsNullOrEmpty([string]$e.Detail)) 'もともと分かりやすい文は詳細を付けない'
+$e = Get-YakuFriendlyError -Message 'CUSTOM_GUIDE_ERR: 入力内容を確認してやり直してください。Log=C:\temp\a.log Reason=custom'
+Assert-YakuFm ([string]$e.Message -eq '入力内容を確認してやり直してください。' -and [string]$e.Detail -match 'Reason=custom') ('日本語案内＋末尾Key=Valueは日本語文を潰さず詳細に残す: ' + $e.Message)
 
 Write-Host 'CASE 3: 画面の部品'
 $html = New-YakuErrorAlertHtml -Raw 'CDP method timed out: <script>'
