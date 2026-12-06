@@ -27,7 +27,11 @@ function Assert-YakuMask {
 # 履歴・診断ログを実利用者のデータフォルダ（%USERPROFILE%\.yakulingo-ps）へ書かないよう、一時フォルダへ退避する。
 $script:TestDataDir = Join-Path ([IO.Path]::GetTempPath()) ('yk_v9160_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $script:TestDataDir -Force | Out-Null
+$script:SavedDataDir = $env:YAKULINGO_DATA_DIR
 $env:YAKULINGO_DATA_DIR = $script:TestDataDir
+
+# 途中で例外が出ても環境変数を戻し、一時フォルダを消す（本体は字下げせずにこの try の中に置く）。
+try {
 
 foreach ($name in @('Paths.ps1','Runtime.ps1','Html.ps1','Settings.ps1','PromptBuilder.ps1','EdgeLaunch.ps1','CopilotClient.ps1','Translation.ps1','FileProcessors.ps1','FileTranslation.ps1')) {
     . (Join-Path (Join-Path $root 'src') $name)
@@ -628,7 +632,10 @@ Assert-YakuMask (-not ($issueMsg -match (Get-YakuMaskTokenPattern))) '案内文�
 $fixText = New-YakuNumericMaskCorrectionInstruction -Integrity ([pscustomobject]@{ Missing=@((L '【N1】')); Duplicated=@(); Unexpected=@() })
 Assert-YakuMask ($fixText -like ('*' + (L '【N1】') + '*') -and -not ($fixText -like '*1,234*')) '送り直しの指示は伏せ字名だけを使い、実値を送らない'
 
-try { Remove-Item -LiteralPath $script:TestDataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+} finally {
+    $env:YAKULINGO_DATA_DIR = $script:SavedDataDir
+    try { Remove-Item -LiteralPath $script:TestDataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
 
 if ($script:Failures -gt 0) {
     Write-Host "V91.60 numeric masking test failed. failures=$script:Failures" -ForegroundColor Red

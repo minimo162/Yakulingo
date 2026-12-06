@@ -2,6 +2,13 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# ログ（logs\yakulingo.log）や設定を実利用者のデータフォルダ（%USERPROFILE%\.yakulingo-ps）へ書かないよう、一時フォルダへ退避する。
+$script:SavedDataDir = $env:YAKULINGO_DATA_DIR
+$script:TestDataDir = Join-Path ([IO.Path]::GetTempPath()) ('yk_smoke_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $script:TestDataDir -Force | Out-Null
+$env:YAKULINGO_DATA_DIR = $script:TestDataDir
+# 途中で例外が出ても環境変数を戻し、一時フォルダを消す（本体は字下げせずにこの try の中に置く）。
+try {
 
 foreach ($name in @('Paths.ps1','Runtime.ps1','Settings.ps1','Html.ps1','EdgeLaunch.ps1','CopilotClient.ps1','PromptBuilder.ps1','FileProcessors.ps1','FileTranslation.ps1','Translation.ps1')) {
     . (Join-Path $root ('src\' + $name))
@@ -405,3 +412,7 @@ foreach ($file in $psFiles) {
 }
 
 Write-Host ("V64/V65/V66/V67/V68/V69/V70/V73/V74/V75/V76/V77/V78/V79/V80/V81/V82/V83/V84/V85/V86/V87/V87.1/V88/V89/V90/V90.1/V90.2/V90.3/V90.4/V90.5/V90.6/V90.7/V90.8/V90.9/V90.9.1/V91/V91.1/V91.2 smoke tests passed: {0}" -f $script:Passed) -ForegroundColor Green
+} finally {
+    $env:YAKULINGO_DATA_DIR = $script:SavedDataDir
+    try { Remove-Item -LiteralPath $script:TestDataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}
