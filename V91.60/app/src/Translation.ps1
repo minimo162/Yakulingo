@@ -1456,7 +1456,7 @@ function Invoke-YakuSingleTranslationBatch {
             $lastError = $_
             $errorMessage = [string]$_.Exception.Message
             $attemptErrorCode = Get-YakuTranslationAttemptErrorCode -Message $errorMessage
-            if ($errorMessage -match '^(?:COPILOT_SECURITY_CHECK|COPILOT_RATE_LIMIT):') {
+            if ($errorMessage -match '^(?:COPILOT_SECURITY_CHECK|COPILOT_RATE_LIMIT):' -or $errorMessage -match 'Reason=login-required') {
                 try { Write-YakuLog "Text translation aborted without retry due to Copilot gate/limit. attempt=$attempt/$maxAttempts errorCode=$attemptErrorCode" 'WARN' } catch {}
                 throw
             }
@@ -1466,7 +1466,7 @@ function Invoke-YakuSingleTranslationBatch {
                 if ($silentStartFailures -ge 2) { throw }
                 if ($attempt -ge $maxAttempts) { $maxAttempts = [Math]::Min(4, $attempt + 1) }
             } else {
-                $isContractError = ($attemptErrorCode -match '^(RESPONSE_|COPILOT_REFUSAL_OR_LOGIN)')
+                $isContractError = ($attemptErrorCode -match '^(RESPONSE_|COPILOT_REFUSAL(?:_OR_LOGIN)?$)')
                 if ($isContractError) {
                     $rawHash = if ([string]::IsNullOrEmpty([string]$raw)) { '' } else { try { Get-YakuTextSha256 -Text ([string]$raw) } catch { '' } }
                     $diagnosticPath = Write-YakuTextResponseContractDiagnostic -Raw $raw -Direction $Direction -RequestId $requestId -ErrorCode $attemptErrorCode -ErrorMessage $errorMessage -Attempt $attempt

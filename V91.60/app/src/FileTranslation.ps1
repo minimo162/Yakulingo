@@ -1577,7 +1577,7 @@ function Invoke-YakuFileTranslationItems {
                     if ($contractAttempt -ge $contractMaxAttempts) { $contractMaxAttempts = [Math]::Min(3, $contractAttempt + 1) }
                     continue
                 }
-                if ($copilotError -match '^RESPONSE_END_MARKER_MISSING:' -and $Depth -lt 2 -and (@($batch.Items).Count -gt 1 -or $MaxChars -gt 300)) {
+                if ($copilotError -match '^RESPONSE_END_MARKER_MISSING:' -and $copilotError -match 'Reason=incomplete-output-stopped\b' -and $Depth -lt 2 -and @($batch.Items).Count -gt 1) {
                     $contractError = $_
                     $raw = ''
                     try { Write-YakuLog "File Copilot truncated response caught; deferring to split retry. batch=$ord depth=$Depth items=$(@($batch.Items).Count) maxChars=$MaxChars" 'WARN' } catch {}
@@ -1596,7 +1596,7 @@ function Invoke-YakuFileTranslationItems {
             }
         }
 
-        if ((-not (Test-YakuFileResponseCompleted -Text $raw -RequestId $requestId)) -and $Depth -lt 2) {
+        if ((-not (Test-YakuFileResponseCompleted -Text $raw -RequestId $requestId)) -and $Depth -lt 2 -and @($batch.Items).Count -gt 1) {
             $smaller = [Math]::Max(300, [int][Math]::Floor($MaxChars / 2))
             Add-YakuWarning -Warnings $Warnings -Category 'truncated-retry' -Location "Batch $ord" -Details @{ Batch=$ord; Depth=$Depth; NewMaxChars=$smaller } -Message "Batch $ord はYAKULINGO_ENDなしの途中切れと判定したため、文字数上限 $smaller で再試行しました。"
             if (-not $Context.ContainsKey('TruncatedBatches')) { $Context['TruncatedBatches'] = 0 }

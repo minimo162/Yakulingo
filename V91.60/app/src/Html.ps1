@@ -48,6 +48,8 @@ function Get-YakuFriendlyError {
     $friendly = $null
     if ($raw -match 'Reason=login-required|login\.microsoftonline|COPILOT_REFUSAL_OR_LOGIN|Edge のログイン状態') {
         $friendly = 'Copilotのログインが切れているようです。開いているEdgeでサインインし直してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_REFUSAL(?!_OR_LOGIN)') {
+        $friendly = 'Copilotが翻訳要求に応答しませんでした。内容を確認して再試行してください。'
     } elseif ($raw -match 'COPILOT_SECURITY_CHECK') {
         $friendly = 'Copilot画面にセキュリティ確認（本人確認・ロボット確認）が表示されています。開いているEdgeで確認を完了してから、もう一度翻訳してください。'
     } elseif ($raw -match 'COPILOT_RATE_LIMIT') {

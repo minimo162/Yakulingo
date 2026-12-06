@@ -246,6 +246,7 @@ function Read-YakuSettings {
             $legacyCdpPortMigrated = $false
             $legacyDiagnosticsMigrated = $false
             $legacyModelMigrated = $false
+            $legacyFirstActivityMigrated = $false
             # Backward compatibility: an existing user file with only the old boolean
             # must retain full diagnostics even though the template now has standard.
             if (-not $user.Contains('diagnostics_level') -and $user.Contains('full_text_diagnostics_enabled') -and
@@ -265,7 +266,11 @@ function Read-YakuSettings {
                 $merged['copilot_model'] = 'GPT:latest,自動'
                 $legacyModelMigrated = $true
             }
-            if ($invalidKeys.Count -gt 0 -or $legacyBatchMigrated -or $legacyCdpPortMigrated -or $legacyDiagnosticsMigrated -or $legacyModelMigrated) {
+            if ($user.Contains('copilotFirstActivityTimeoutMs') -and [int]$merged['copilotFirstActivityTimeoutMs'] -eq 10000) {
+                $merged['copilotFirstActivityTimeoutMs'] = 45000
+                $legacyFirstActivityMigrated = $true
+            }
+            if ($invalidKeys.Count -gt 0 -or $legacyBatchMigrated -or $legacyCdpPortMigrated -or $legacyDiagnosticsMigrated -or $legacyModelMigrated -or $legacyFirstActivityMigrated) {
                 if ($invalidKeys.Count -gt 0) {
                     $backup = $userPath + '.invalid-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
                     Copy-Item -LiteralPath $userPath -Destination $backup -Force
@@ -285,6 +290,9 @@ function Read-YakuSettings {
                 }
                 if ($legacyDiagnosticsMigrated) {
                     try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy full-text diagnostics setting migrated. diagnosticsLevel=full' 'INFO' } } catch {}
+                }
+                if ($legacyFirstActivityMigrated) {
+                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilotFirstActivityTimeoutMs default migrated. 10000 -> 45000' 'INFO' } } catch {}
                 }
             }
         } catch {
