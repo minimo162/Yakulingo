@@ -241,11 +241,11 @@ function Restart-YakuCopilotWarmup {
 
 function Test-YakuCopilotConnectionLostMessage {
     # 翻訳の失敗理由のうち、Copilot の画面側の問題（ログイン切れ・入力欄が無い・
-    # 拒否/ログイン要求の応答）だけを拾う。訳文の形式エラー等は含めない。
+    # 拒否/ログイン要求・ページ逸脱・応答不能・CDP切断）だけを拾う。訳文の形式エラー等は含めない。
     param([AllowNull()][string]$Message)
     $text = [string]$Message
     if ([string]::IsNullOrWhiteSpace($text)) { return $false }
-    return ($text -match 'Reason=login-required|COPILOT_REFUSAL_OR_LOGIN|Copilot入力欄が見つかりません|login\.microsoftonline|Edge のログイン状態')
+    return ($text -match 'Reason=login-required|COPILOT_REFUSAL_OR_LOGIN|COPILOT_ORIGIN_MISMATCH|COPILOT_TARGET_UNRESPONSIVE|COPILOT_PAGE_STATE_UNKNOWN|Copilot入力欄が見つかりません|login\.microsoftonline|Edge のログイン状態|CDP WebSocket closed|CDPページを取得できませんでした|Edge DevTools Protocol が起動しませんでした')
 }
 
 function Invoke-YakuCopilotRecoveryForFailedJob {

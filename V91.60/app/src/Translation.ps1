@@ -1456,6 +1456,10 @@ function Invoke-YakuSingleTranslationBatch {
             $lastError = $_
             $errorMessage = [string]$_.Exception.Message
             $attemptErrorCode = Get-YakuTranslationAttemptErrorCode -Message $errorMessage
+            if ($errorMessage -match '^(?:COPILOT_SECURITY_CHECK|COPILOT_RATE_LIMIT):') {
+                try { Write-YakuLog "Text translation aborted without retry due to Copilot gate/limit. attempt=$attempt/$maxAttempts errorCode=$attemptErrorCode" 'WARN' } catch {}
+                throw
+            }
             if ($errorMessage -match 'COPILOT_SILENT_START_TIMEOUT') {
                 $silentStartFailures++
                 try { Write-YakuLog "Copilot silent start retry. attempt=$attempt/$maxAttempts silentFailures=$silentStartFailures" 'WARN' } catch {}

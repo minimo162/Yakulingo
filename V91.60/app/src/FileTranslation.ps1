@@ -1330,10 +1330,10 @@ function Parse-YakuNumberedBatchResponse {
     if ($expectedIdList.Count -le 0) { throw 'FILE_RESPONSE_EXPECTED_IDS_EMPTY: 期待する応答IDがありません。' }
     if (@($expectedIdList | Sort-Object -Unique).Count -ne $expectedIdList.Count) { throw 'FILE_RESPONSE_EXPECTED_IDS_DUPLICATE: 期待する応答IDが重複しています。' }
     $hasEndMarker = Test-YakuFileResponseCompleted -Text $Raw -RequestId $RequestId
-    if (-not $hasEndMarker) { throw 'FILE_RESPONSE_END_MARKER_INVALID: 要求ID付き終端マーカーが最終行にありません。' }
     if ($Raw -match '(?i)\b(i\s+cannot|i\s+can''t|unable\s+to|as\s+an\s+ai|sign\s+in|log\s*in|required\s+login|content\s+policy|against\s+(?:the\s+)?policy|due\s+to\s+(?:the\s+)?policy|policy\s+(?:prevents|does\s+not\s+allow))\b|申し訳|ログインしてください|対応できません') {
         throw 'COPILOT_REFUSAL_OR_LOGIN: 翻訳ではない拒否・ログイン要求を検出しました。'
     }
+    if (-not $hasEndMarker) { throw 'FILE_RESPONSE_END_MARKER_INVALID: 要求ID付き終端マーカーが最終行にありません。' }
     $clean = Normalize-YakuCopilotPlainResponse -Raw $Raw
     $clean = [regex]::Replace($clean, ('(?im)^\s*' + [regex]::Escape('YAKULINGO_END:' + $RequestId) + '\s*$'), '')
     $clean = [regex]::Replace($clean, '(?is)^\s*```(?:text|plain)?\s*', '')
@@ -1576,6 +1576,12 @@ function Invoke-YakuFileTranslationItems {
                     if ($silentStartFailures -ge 2) { throw }
                     if ($contractAttempt -ge $contractMaxAttempts) { $contractMaxAttempts = [Math]::Min(3, $contractAttempt + 1) }
                     continue
+                }
+                if ($copilotError -match '^RESPONSE_END_MARKER_MISSING:' -and $Depth -lt 2 -and (@($batch.Items).Count -gt 1 -or $MaxChars -gt 300)) {
+                    $contractError = $_
+                    $raw = ''
+                    try { Write-YakuLog "File Copilot truncated response caught; deferring to split retry. batch=$ord depth=$Depth items=$(@($batch.Items).Count) maxChars=$MaxChars" 'WARN' } catch {}
+                    break
                 }
                 throw
             }

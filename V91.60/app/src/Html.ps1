@@ -48,6 +48,28 @@ function Get-YakuFriendlyError {
     $friendly = $null
     if ($raw -match 'Reason=login-required|login\.microsoftonline|COPILOT_REFUSAL_OR_LOGIN|Edge のログイン状態') {
         $friendly = 'Copilotのログインが切れているようです。開いているEdgeでサインインし直してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_SECURITY_CHECK') {
+        $friendly = 'Copilot画面にセキュリティ確認（本人確認・ロボット確認）が表示されています。開いているEdgeで確認を完了してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_RATE_LIMIT') {
+        $friendly = 'Copilotの利用上限またはリクエスト制限に達しました。しばらく時間を置いてから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_BUSY') {
+        $friendly = 'Copilotが混み合っているため応答できませんでした。少し待ってから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_REPLY_ERROR') {
+        $friendly = 'Copilot側でエラー応答（「問題が発生しました」等）が返されました。新しいチャットを開いてから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_ORIGIN_MISMATCH') {
+        $friendly = 'Copilotの画面が承認外のページに切り替わっています。開いているEdgeでMicrosoft 365 Copilotを開き直してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_TARGET_UNRESPONSIVE|COPILOT_PAGE_STATE_UNKNOWN') {
+        $friendly = 'Copilotの画面が応答していないようです。開いているEdgeの画面を確認してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'COPILOT_SEND_NOT_CONFIRMED') {
+        $friendly = 'Copilotへの送信を確認できませんでした。Edgeの画面でダイアログを閉じ、新しいチャットを開いてから、もう一度翻訳してください。'
+    } elseif ($raw -match 'INPUT_RESIDUAL_CONFLICT') {
+        $friendly = 'Copilot入力欄に前回のテキストが残っていました。EdgeのCopilot画面を更新してから、もう一度翻訳してください。'
+    } elseif ($raw -match 'PROMPT_TRUNCATED_BY_INPUT_LIMIT') {
+        $friendly = 'Copilot入力欄の文字数上限を超えたため、全文を入力できませんでした。文字数を減らすかバッチ文字数設定を見直してください。'
+    } elseif ($raw -match '新しいチャットの準備に失敗しました') {
+        $friendly = 'Copilotの新しいチャットを開けませんでした。Edgeの画面でダイアログを閉じ、新しいチャットを開いてから、もう一度翻訳してください。'
+    } elseif ($raw -match 'Copilotの生成停止は検出しましたが') {
+        $friendly = 'Copilotの応答が途中で止まりました。Edgeの画面を確認してから、もう一度翻訳してください。'
     } elseif ($raw -match 'Copilot入力欄が見つかりません') {
         $friendly = 'Copilotの画面が使える状態になっていません。Edgeの画面（ダイアログなど）を確認してから、もう一度翻訳してください。'
     } elseif ($raw -match '(?i)0x800706BA|0x800706BE|0x800706BF|0x80010108|RPC サーバーを利用できません|RPC server is unavailable') {
@@ -58,15 +80,19 @@ function Get-YakuFriendlyError {
         $friendly = 'Copilotから応答がありませんでした。少し待ってから、もう一度翻訳してください。'
     }
     if ($null -eq $friendly) {
-        # 先頭の「ERROR_CODE: 」は利用者には意味が無いので外す。本文が日本語ならそのまま使う。
+        # 先頭の「ERROR_CODE: 」は利用者には意味が無いので外す。
+        # 末尾に診断用の Key=Value 付記（Log=... Reason=... Detail=... 等）がある場合でも、
+        # 本体に日本語案内文があればそれを潰さずに表示し、元の全文は詳細に残す。
         $body = [regex]::Replace($raw, '^[A-Z][A-Z0-9_]{3,}:\s*', '')
-        $technical = ($body -match '[A-Za-z]+=\S' -or $body -notmatch '[぀-ヿ一-鿿]')
+        $cleanBody = [regex]::Replace($body, '(?:\s+|(?<=[。．.!！?？]))(?:Log|Reason|Context|Error|Detail|AnswerFormat|MainTailLog|URL|Title|Prompt|Actual)=.*$', '').Trim()
+        $hasJapanese = ($cleanBody -match '[぀-ヿ一-鿿]')
+        $technical = (-not $hasJapanese) -or ($cleanBody -match '[A-Za-z]+=\S')
         if ($technical) {
             $friendly = 'エラーが発生しました。もう一度試しても直らない場合は、管理者に連絡してください。'
         } else {
-            if ($body.Length -gt 520) { $body = $body.Substring(0, 520) + ' ...' }
-            $friendly = $body
-            if ($body -eq $raw) { $detail = '' }
+            if ($cleanBody.Length -gt 520) { $cleanBody = $cleanBody.Substring(0, 520) + ' ...' }
+            $friendly = $cleanBody
+            if ($cleanBody -eq $raw) { $detail = '' }
         }
     }
     return [pscustomobject]@{ Message=$friendly; Detail=$detail }
