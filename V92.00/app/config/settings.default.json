@@ -14,5 +14,6 @@
   "responseTimeoutSeconds": 240,
   "noStartTimeoutSeconds": 60,
   "responseStableAcceptSeconds": 30,
+  "incompleteStopTimeoutSeconds": 45,
   "maxRecentJobs": 5
 }

@@ -91,7 +91,7 @@
     "#tilesHolder",
     "[data-test-id='accountList']"
   ],
-  "limitNoticeRegex": "上限に達し|制限に達し|利用の上限|使用量の上限|メッセージの上限|週次.{0,12}上限|reached (your|the) (daily |weekly |usage |message )?limit|limit reached|too many requests|usage cap|quota exceeded",
+  "limitNoticeRegex": "上限に達し(?!そう|かけ)|制限に達し(?!そう|かけ)|上限に到達し(?!そう)|上限を超え(?!そう)|制限を超え(?!そう)|(?<!almost |nearly |close to |approaching )reached (your|the) (daily |weekly |monthly |usage |message |chat |conversation )?(limit|cap)|(limit|cap|quota) (has been |was )?(reached|exceeded)|exceeded (your|the) (daily |weekly |monthly |usage |message )?(limit|quota|cap)|too many requests",
   "busyNoticeRegex": "混み合って|混雑して|一時的に利用できません|high demand|at capacity|service (is )?busy|try again later|temporarily unavailable",
   "errorNoticeRegex": "問題が発生しました|エラーが発生しました|応答できません|回答を生成できません|Something went wrong|I can't respond|couldn't generate|unable to respond|an error occurred",
   "captchaNoticeRegex": "ロボットではない|人間であることを確認|セキュリティ確認|セキュリティチェック|チャレンジを完了|verify you are human|human verification|security check|complete the (security )?challenge|captcha|turnstile|arkose"
