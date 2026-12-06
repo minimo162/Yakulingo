@@ -230,9 +230,14 @@ function Invoke-YakuTextTranslation {
         }
         if ($keptAny) { $warnings.Add('これ以上短くすると数値・条件が欠落するため元の訳を保ちました') }
     } elseif ($aiCells.Count -gt 0) {
+        $cfg = if ($null -ne $Shared -and $Shared.ContainsKey('Config')) { $Shared.Config } else { $null }
+        $maxItems = if ($null -ne $cfg -and $cfg.PSObject.Properties.Name -contains 'batchMaxItems' -and [int]$cfg.batchMaxItems -gt 0) { [int]$cfg.batchMaxItems } else { 50 }
+        $maxChars = if ($null -ne $cfg -and $cfg.PSObject.Properties.Name -contains 'batchMaxChars' -and [int]$cfg.batchMaxChars -gt 0) { [int]$cfg.batchMaxChars } else { 2800 }
+        $auditPairs = if ($null -ne $cfg -and $cfg.PSObject.Properties.Name -contains 'auditMaxPairs' -and [int]$cfg.auditMaxPairs -gt 0) { [int]$cfg.auditMaxPairs } else { 60 }
+        $auditChars = if ($null -ne $cfg -and $cfg.PSObject.Properties.Name -contains 'auditMaxChars' -and [int]$cfg.auditMaxChars -gt 0) { [int]$cfg.auditMaxChars } else { 3600 }
         $budget = @{}
         $results = @{}
-        foreach ($batch in (Split-YakuBatches -Items $aiCells.ToArray())) {
+        foreach ($batch in (Split-YakuBatches -Items $aiCells.ToArray() -MaxItems $maxItems -MaxChars $maxChars)) {
             $res = Invoke-YakuPass1Batch -Shared $Shared -Batch $batch -Direction $dir -UnitMode $UnitMode -SingleRetryBudget $budget
             foreach ($k in $res.Keys) { $results[$k] = $res[$k] }
         }
@@ -240,7 +245,7 @@ function Invoke-YakuTextTranslation {
             $pairs = @()
             foreach ($it in $aiCells) { $r = $results[[string]$it.Id]; if ($r.Status -ne 'kept_source' -and (Test-YakuNeedsPass2 $it)) { $pairs += [pscustomobject]@{ Id = $it.Id; Masked = $it.Masked; Translation = $r.Text; StyleIds = @() } } }
             if ($pairs.Count -gt 0) {
-                $p2 = Invoke-YakuPass2Audit -Shared $Shared -Pairs $pairs -Direction $dir
+                $p2 = Invoke-YakuPass2Audit -Shared $Shared -Pairs $pairs -Direction $dir -MaxPairs $auditPairs -MaxChars $auditChars
                 foreach ($k in $p2.Keys) { if ($p2[$k].AutoFixed) { $results[$k].Text = $p2[$k].Text } elseif ($p2[$k].Flagged) { $warnings.Add('別パス監査で確認が必要な箇所があります（' + $k + '）') } }
             }
         }
