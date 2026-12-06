@@ -12,5 +12,7 @@
   "auditMaxChars": 3600,
   "promptGlossaryLimit": 48,
   "responseTimeoutSeconds": 240,
+  "noStartTimeoutSeconds": 60,
+  "responseStableAcceptSeconds": 30,
   "maxRecentJobs": 5
 }
