@@ -941,12 +941,54 @@ function Test-YakuCopilotUrl {
         $unescapedFragment = try { [System.Uri]::UnescapeDataString($uri.Fragment) } catch { $uri.Fragment }
         if ($uri.Fragment -match '(?i)https?://|//' -or $unescapedFragment -match '(?i)https?://|//') { return $false }
     }
-    # 多層防御：リダイレクト系クエリは生文字列・パーセントデコード後の双方で拒否し、?auth=2 等の認証/画面遷移クエリのみ許可する
+    # 多層防御（R2-09）：ホスト完全一致が本体の防御。クエリはリダイレクト系パラメータのデコード後値が
+    # 絶対 URL（scheme:// または //host）かつ信頼ホスト・Microsoft 認証ホスト以外を指す場合のみ拒否する。
     if (-not [string]::IsNullOrWhiteSpace($uri.Query)) {
-        $unescapedQuery = try { [System.Uri]::UnescapeDataString($uri.Query) } catch { $uri.Query }
-        foreach ($qCandidate in @($uri.Query, $unescapedQuery)) {
-            if ($qCandidate -match '(?i)(?:^|[?&])(next|redirect|redirect_uri|returnurl|return_url|ru|goto|url|target|continue)=') { return $false }
-            if ($qCandidate -match '(?i)https?://|//') { return $false }
+        $authHosts = @(
+            'login.microsoftonline.com', 'login.live.com', 'login.windows.net',
+            'login.microsoft.com', 'account.microsoft.com', 'account.live.com', 'aadcdn.msauth.net'
+        )
+        $redirectParamNames = @('next', 'redirect', 'redirect_uri', 'returnurl', 'return_url', 'ru', 'goto', 'url', 'target', 'continue')
+        $rawQuery = $uri.Query.TrimStart('?')
+        foreach ($pair in $rawQuery.Split('&')) {
+            if ([string]::IsNullOrEmpty($pair)) { continue }
+            $eqIdx = $pair.IndexOf('=')
+            if ($eqIdx -lt 0) { continue }
+            $rawKey = $pair.Substring(0, $eqIdx)
+            $rawVal = $pair.Substring($eqIdx + 1)
+            $key = try { [System.Uri]::UnescapeDataString($rawKey).Trim().ToLowerInvariant() } catch { $rawKey.Trim().ToLowerInvariant() }
+            if ($redirectParamNames -notcontains $key) { continue }
+            $decodedVal = $rawVal
+            for ($pass = 0; $pass -lt 3; $pass++) {
+                $nextVal = try { [System.Uri]::UnescapeDataString($decodedVal) } catch { $decodedVal }
+                if ([string]::Equals($nextVal, $decodedVal, [StringComparison]::Ordinal)) { break }
+                $decodedVal = $nextVal
+            }
+            $val = $decodedVal.Trim()
+            if ([string]::IsNullOrEmpty($val)) { continue }
+            $targetUri = $null
+            $isAbsUrl = $false
+            if ($val -match '^[a-zA-Z][a-zA-Z0-9+.\-]*://') {
+                $isAbsUrl = $true
+                if (-not [System.Uri]::TryCreate($val, [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+                if ($targetUri.Scheme -ne 'https') { return $false }
+            } elseif ($val -match '^//[^/?#\s]+') {
+                $isAbsUrl = $true
+                if (-not [System.Uri]::TryCreate(('https:' + $val), [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+            }
+            if ($isAbsUrl) {
+                $targetHost = ([string]$targetUri.IdnHost).ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($targetHost)) { return $false }
+                $hostAllowed = ($trustedHosts -contains $targetHost)
+                if (-not $hostAllowed) {
+                    foreach ($ah in $authHosts) {
+                        if ($targetHost -eq $ah -or $targetHost.EndsWith('.' + $ah, [StringComparison]::OrdinalIgnoreCase)) {
+                            $hostAllowed = $true; break
+                        }
+                    }
+                }
+                if (-not $hostAllowed) { return $false }
+            }
         }
     }
     $path = $uri.AbsolutePath
@@ -1988,7 +2030,7 @@ const YakuCopilotDom = (() => {
     const s = String(rawLabel || '').replace(/\s+/g, ' ').trim();
     if (!s || s.length > 60) return false;
     if (isExcludedStopLabel(s)) return false;
-    return /^(?:応答の?生成を停止|生成を停止|応答を停止|停止する|停止|Stop(?:\s+generating|\s+responding)?)$/i.test(s);
+    return /^(?:応答の?生成を停止|生成を停止|応答を停止|停止する|停止|Stop(?:\s+generating|\s+responding)?)(?:\s*[（(](?:Esc|Escape)[)）])?$/i.test(s);
   };
   const findStopButton = (strictOnly = false) => {
     const inputItem = findInput();
@@ -2085,8 +2127,9 @@ const YakuCopilotDom = (() => {
     const input = findInput();
     try { return !!(input && dialog.contains(input.el)); } catch (e) { return false; }
   };
-  const isSecurityCheckText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認が必要|不審なアクティビティ/i.test(String(text || ''));
+  const isSecurityCheckText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|\b(?:identity|verify|approve|mfa|2fa|authenticator)\b|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認|追加の確認|多要素|認証|承認|不審なアクティビティ/i.test(String(text || ''));
   const isLoginDialogText = (text) => /サインイン|ログイン|sign\s*in|log\s*in|セッション(?:の有効期限)?が切れ|session\s+(?:has\s+)?expired|再度サインイン|パスワード|password|verification\s*code|確認コード/i.test(String(text || ''));
+  const isAnnouncementDialogText = (text) => /新機能|お知らせ|アップデート|新しいモデル|ヒント|チュートリアル|はじめよう|ようこそ|what'?s\s+new|new\s+feature|announcement|introducing|welcome\s+to|get\s+started|release\s+notes|\btips?\b/i.test(String(text || ''));
   const ownDialogButtonLabels = (b) => [b.getAttribute('aria-label'), b.getAttribute('title'), b.innerText || b.textContent]
     .map(v => String(v || '').replace(/\s+/g, ' ').trim())
     .filter(Boolean);
@@ -2110,9 +2153,10 @@ const YakuCopilotDom = (() => {
       const securityCheckLike = isSecurityCheckText(combined);
       const loginLike = !securityCheckLike && isLoginDialogText(combined);
       const surveyLike = !securityCheckLike && !loginLike && /obf-|\u3054\u610f\u898b|\u30d5\u30a3\u30fc\u30c9\u30d0\u30c3\u30af|\u52e7\u3081\u308b\u53ef\u80fd\u6027|survey|feedback|recommend/i.test(combined);
+      const announcementLike = !securityCheckLike && !loginLike && !surveyLike && isAnnouncementDialogText(combined);
       const controls = Array.from(dialog.querySelectorAll('button,[role="button"]')).filter(visible);
       let safeClose = null;
-      if (!securityCheckLike && !loginLike) {
+      if (surveyLike || announcementLike) {
         safeClose = controls.find(isExactSafeCloseButton) || null;
         if (!safeClose && surveyLike) {
           safeClose = controls.find(b => {
@@ -2121,19 +2165,20 @@ const YakuCopilotDom = (() => {
           }) || null;
         }
       }
-      found.push({ dialog, selector:item.selector, text:text.trim(), classText, surveyLike, securityCheckLike, loginLike, safeClose });
+      found.push({ dialog, selector:item.selector, text:text.trim(), classText, surveyLike, announcementLike, securityCheckLike, loginLike, safeClose });
     }
     return found;
   };
   const blockingDialogInfo = () => {
     const dialogs = blockingDialogs();
     if (!dialogs.length) return null;
-    const d = dialogs.find(x => x.securityCheckLike) || dialogs.find(x => x.loginLike) || dialogs.find(x => x.surveyLike) || dialogs[0];
+    const d = dialogs.find(x => x.securityCheckLike) || dialogs.find(x => x.loginLike) || dialogs.find(x => x.surveyLike) || dialogs.find(x => x.announcementLike) || dialogs[0];
     return {
       selector:d.selector,
       className:d.classText.slice(0, 260),
       textPreview:d.text.slice(0, 240),
       surveyLike:!!d.surveyLike,
+      announcementLike:!!d.announcementLike,
       securityCheckLike:!!d.securityCheckLike,
       loginLike:!!d.loginLike,
       safeCloseAvailable:!!d.safeClose,
@@ -2148,8 +2193,10 @@ const YakuCopilotDom = (() => {
     if (sec) return { ok:false, reason:'security-check-dialog-not-auto-closed', dialog:blockingDialogInfo() };
     const loginDlg = dialogs.find(x => x.loginLike);
     if (loginDlg) return { ok:false, reason:'login-dialog-not-auto-closed', dialog:blockingDialogInfo() };
-    const d = dialogs.find(x => x.surveyLike) || dialogs[0];
-    if (!d || !d.safeClose) return { ok:false, reason:'safe-close-control-not-found', dialog:blockingDialogInfo() };
+    // R2-04: 自動クローズはアンケートと既知のお知らせのみに限定。未分類ダイアログは閉じずに返す。
+    const d = dialogs.find(x => x.surveyLike) || dialogs.find(x => x.announcementLike);
+    if (!d) return { ok:false, reason:'unclassified-dialog-not-auto-closed', dialog:blockingDialogInfo() };
+    if (!d.safeClose) return { ok:false, reason:'safe-close-control-not-found', dialog:blockingDialogInfo() };
     const label = (ownDialogButtonLabels(d.safeClose)[0] || labelOf(d.safeClose) || '').replace(/\s+/g, ' ').trim();
     if (/send|submit|\u9001\u4fe1|\u9001\u308b/i.test(label)) return { ok:false, reason:'unsafe-send-control-rejected', dialog:blockingDialogInfo() };
     try { d.safeClose.click(); } catch (e) { return { ok:false, reason:'safe-close-click-failed', message:String(e && e.message || e), dialog:blockingDialogInfo() }; }

@@ -1330,8 +1330,12 @@ function Parse-YakuNumberedBatchResponse {
     if ($expectedIdList.Count -le 0) { throw 'FILE_RESPONSE_EXPECTED_IDS_EMPTY: 期待する応答IDがありません。' }
     if (@($expectedIdList | Sort-Object -Unique).Count -ne $expectedIdList.Count) { throw 'FILE_RESPONSE_EXPECTED_IDS_DUPLICATE: 期待する応答IDが重複しています。' }
     $hasEndMarker = Test-YakuFileResponseCompleted -Text $Raw -RequestId $RequestId
-    if ($Raw -match '(?i)\b(i\s+cannot|i\s+can''t|unable\s+to|as\s+an\s+ai|sign\s+in|log\s*in|required\s+login|content\s+policy|against\s+(?:the\s+)?policy|due\s+to\s+(?:the\s+)?policy|policy\s+(?:prevents|does\s+not\s+allow))\b|申し訳|ログインしてください|対応できません') {
-        throw 'COPILOT_REFUSAL_OR_LOGIN: 翻訳ではない拒否・ログイン要求を検出しました。'
+    $isLoginRequired = ($Raw -match '(?i)\b(sign\s+in|log\s*in|required\s+login|session\s+(?:has\s+)?expired)\b|ログインしてください|サインインしてください|セッション(?:の有効期限)?が切れ')
+    if ($isLoginRequired) {
+        throw 'COPILOT_REFUSAL_OR_LOGIN: 翻訳ではないログイン要求を検出しました。'
+    }
+    if ($Raw -match '(?i)\b(i\s+cannot|i\s+can''t|unable\s+to|as\s+an\s+ai|content\s+policy|against\s+(?:the\s+)?policy|due\s+to\s+(?:the\s+)?policy|policy\s+(?:prevents|does\s+not\s+allow))\b|申し訳|対応できません|応答できません') {
+        throw 'COPILOT_REFUSAL: Copilotが翻訳要求を拒否しました。'
     }
     if (-not $hasEndMarker) { throw 'FILE_RESPONSE_END_MARKER_INVALID: 要求ID付き終端マーカーが最終行にありません。' }
     $clean = Normalize-YakuCopilotPlainResponse -Raw $Raw

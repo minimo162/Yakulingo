@@ -271,28 +271,38 @@ function Read-YakuSettings {
                 $legacyFirstActivityMigrated = $true
             }
             if ($invalidKeys.Count -gt 0 -or $legacyBatchMigrated -or $legacyCdpPortMigrated -or $legacyDiagnosticsMigrated -or $legacyModelMigrated -or $legacyFirstActivityMigrated) {
-                if ($invalidKeys.Count -gt 0) {
-                    $backup = $userPath + '.invalid-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
-                    Copy-Item -LiteralPath $userPath -Destination $backup -Force
-                }
-                Write-YakuSettingsAtomic -Path $userPath -Data $merged
-                if ($invalidKeys.Count -gt 0) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog ("Invalid settings were reset. keys=" + (($invalidKeys.ToArray()) -join ',')) 'WARN' } } catch {}
-                }
-                if ($legacyBatchMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy text batch default migrated. max_chars_per_batch=1000 -> 3000' 'INFO' } } catch {}
-                }
-                if ($legacyCdpPortMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'edge_debug_port migrated 9333 -> 9433 (conflict with yakulingom365copilot)' 'INFO' } } catch {}
-                }
-                if ($legacyModelMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilot_model default migrated. -> GPT:latest,自動' 'INFO' } } catch {}
-                }
-                if ($legacyDiagnosticsMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy full-text diagnostics setting migrated. diagnosticsLevel=full' 'INFO' } } catch {}
-                }
-                if ($legacyFirstActivityMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilotFirstActivityTimeoutMs default migrated. 10000 -> 45000' 'INFO' } } catch {}
+                try {
+                    $attrs = [System.IO.File]::GetAttributes($userPath)
+                    if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                        throw (New-Object System.UnauthorizedAccessException("Settings file is read-only: $userPath"))
+                    }
+                    if ($invalidKeys.Count -gt 0) {
+                        $backup = $userPath + '.invalid-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
+                        Copy-Item -LiteralPath $userPath -Destination $backup -Force
+                    }
+                    Write-YakuSettingsAtomic -Path $userPath -Data $merged
+                    if ($invalidKeys.Count -gt 0) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog ("Invalid settings were reset. keys=" + (($invalidKeys.ToArray()) -join ',')) 'WARN' } } catch {}
+                    }
+                    if ($legacyBatchMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy text batch default migrated. max_chars_per_batch=1000 -> 3000' 'INFO' } } catch {}
+                    }
+                    if ($legacyCdpPortMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'edge_debug_port migrated 9333 -> 9433 (conflict with yakulingom365copilot)' 'INFO' } } catch {}
+                    }
+                    if ($legacyModelMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilot_model default migrated. -> GPT:latest,自動' 'INFO' } } catch {}
+                    }
+                    if ($legacyDiagnosticsMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy full-text diagnostics setting migrated. diagnosticsLevel=full' 'INFO' } } catch {}
+                    }
+                    if ($legacyFirstActivityMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilotFirstActivityTimeoutMs default migrated. 10000 -> 45000' 'INFO' } } catch {}
+                    }
+                } catch {
+                    # R2-05: 書き戻し失敗（読み取り専用・一時ロック等）時は利用者ファイルを .invalid へ退避せず、合成済みの値で続行する。
+                    $writeErr = ([string]$_.Exception.Message) -replace '[\r\n\t]+', ' '
+                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog "Settings migration write-back failed; continuing with merged settings without modifying user file. error=$writeErr" 'WARN' } } catch {}
                 }
             }
         } catch {
