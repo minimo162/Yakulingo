@@ -1045,7 +1045,7 @@ function Invoke-V92T6XReview {
         'focus_blocked_overlay.html' = '<html><head><meta charset="utf-8"></head><body><input id="other" type="text" value="KEEP_ME"><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:80px;">OLD</div></main><div id="overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.1);">overlay</div><script>window.__overlayClicks=0;var ov=document.getElementById("overlay");ov.addEventListener("mousedown",function(){window.__overlayClicks++;});ov.addEventListener("click",function(){window.__overlayClicks++;});var other=document.getElementById("other");other.focus();var comp=document.getElementById("m365-chat-editor-target-element");comp.focus=function(){other.focus();};comp.addEventListener("focus",function(){other.focus();});</script></body></html>'
         'temp_chat_off_banner.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="false">一時的</button></nav><div role="note">一時的なチャットを使うと履歴が残りません</div><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
         'temp_chat_stuck.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="true" disabled>一時的</button></nav><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
-        'pre_limit_banner.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規">新規</button></nav><div role="alert">メッセージの利用上限に達しました。しばらく時間を空けてください。</div><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信">→</button></main></body></html>'
+        'pre_limit_banner.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;window.__sendClicks=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規" onclick="var u=document.querySelector(''[data-testid=user-message]'');if(u){u.parentNode.removeChild(u);}">新規</button></nav><div role="alert">メッセージの利用上限に達しました。しばらく時間を空けてください。</div><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信" onclick="window.__sendClicks++;">→</button></main></body></html>'
         'pre_captcha.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規">新規</button></nav><iframe src="about:blank#captcha" style="width:240px;height:120px;"></iframe><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信">→</button></main></body></html>'
         'baseline_toast_reply_limit.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">利用の上限に達しました。時間を空けてから再度お試しください。</div></div></main></body></html>'
         'baseline_toast_reply_error.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">申し訳ありません。エラーが発生しました。</div></div></main></body></html>'
@@ -1203,12 +1203,16 @@ function Invoke-V92T6XReview {
         $afterTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
         Assert-V92 'T6' 'X92-10：TargetId 指定時は元タブ消失を即 ERR_COPILOT_UNREACHABLE にし新規タブを作らない' ($goneCode -eq 'ERR_COPILOT_UNREACHABLE' -and $goneDetail -like 'target gone:*' -and $afterTabs -eq $beforeTabs) "code=$goneCode detail=$goneDetail tabs=$beforeTabs->$afterTabs"
 
-        # R2-01/R2-06(a)：上限バナーが送信前から見えている → 入力・送信せず ERR_COPILOT_LIMIT
+        # R2-01/R2-06(a)＋R3-01：会話の外に上限バナー → 新しいチャットを開いた後（会話 0 件）の確認で、入力・送信せず ERR_COPILOT_LIMIT
+        # （R3-01 の設計変更により、新規チャット確立前は上限を判定しない。「新規」クリック 1 回のみ許容）
         $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_limit_banner.html')
         $preLimCode = ''
         $wsForTurn = $ws
+        $selTurnLocal = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selTurnLocal.entryUrl = (& $url 'temp_chat_off_banner.html')
         try {
             & {
+                function Get-YakuSelectors { return $selTurnLocal }
                 function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
                 function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'pre-lim'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/home' } }
                 function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
@@ -1216,9 +1220,10 @@ function Invoke-V92T6XReview {
             }
         } catch { $preLimCode = Get-YakuErrorCode $_ }
         $preLimClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__clicks')
+        $preLimSends = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__sendClicks')
         $preLimInputs = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__inputs')
         $preLimText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
-        Assert-V92 'T6' 'R2-01/06(a)：送信前から上限バナーが見えているときは入力・送信せず即 ERR_COPILOT_LIMIT' ($preLimCode -eq 'ERR_COPILOT_LIMIT' -and $preLimClicks -eq 0 -and $preLimInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preLimText)) "code=$preLimCode clicks=$preLimClicks inputs=$preLimInputs text=[$preLimText]"
+        Assert-V92 'T6' 'R2-01/06(a)・R3-01(2)：新しいチャット確立後の空画面に上限バナー → 入力・送信 0 回で ERR_COPILOT_LIMIT（クリックは「新規」1 回のみ）' ($preLimCode -eq 'ERR_COPILOT_LIMIT' -and $preLimClicks -eq 1 -and $preLimSends -eq 0 -and $preLimInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preLimText)) "code=$preLimCode clicks=$preLimClicks sends=$preLimSends inputs=$preLimInputs text=[$preLimText]"
 
         # R2-01/R2-06(b)：CAPTCHA が送信前から見えている → クリック/入力 0 回で ERR_COPILOT_CAPTCHA
         $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_captcha.html')
@@ -1281,6 +1286,138 @@ function Invoke-V92T6XReview {
         try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rInc1' -Selectors $sel -TimeoutSeconds 12 -IncompleteStopSeconds 2 -PollMs 150 } catch { $incCode = Get-YakuErrorCode $_; $incDetail = [string]$_.Exception.Data['YakuDetail'] }
         $swInc.Stop()
         Assert-V92 'T6' 'R2-02/06(f)：ターン内・本文外の role=alert を検知し、終端マーカー無し途中停止を設定秒で早期打ち切り' ([string]$rpTurnAlert.notice.kind -eq 'error' -and $taCode -eq 'ERR_COPILOT_ERROR' -and $swTa.Elapsed.TotalSeconds -lt 5 -and $incCode -eq 'ERR_COPILOT_UNREACHABLE' -and $incDetail -eq 'incomplete_output_stopped' -and $swInc.Elapsed.TotalSeconds -lt 6) "taKind=$($rpTurnAlert.notice.kind) taCode=$taCode incCode=$incCode detail=$incDetail incSec=$([Math]::Round($swInc.Elapsed.TotalSeconds,2))"
+    } finally { Stop-V92HeadlessEdge $edge }
+    Invoke-V92T6Round3
+}
+
+function Invoke-V92T6Round3 {
+    Write-Host 'T6+ R3 回帰：送信前ゲートの順序・上限の正規表現・推論パネル除外（R3-01/03/06）' -ForegroundColor Cyan
+    $sel = Get-YakuSelectors
+
+    # ---- B：上限の正規表現は「達した」意味だけに一致し、selectors.json と JS 既定値（旧 selectors.json 互換）を揃える
+    $libSrc = Get-YakuCopilotDomLibrary -Selectors $sel
+    $mDef = [regex]::Match($libSrc, 'limitNoticeRegex:"([^"]+)"')
+    $defRe = if ($mDef.Success) { $mDef.Groups[1].Value } else { '' }
+    $jsonRe = [string]$sel.limitNoticeRegex
+    $hitTexts = @('メッセージの利用上限に達しました。', '本日のチャットの上限に達しています。', '週次の上限に達しました', "You've reached your daily limit.", 'Usage limit reached.', 'Message limit exceeded.', 'You have exceeded your weekly quota.', 'Too many requests')
+    $missTexts = @('週次の上限に近づいています', 'メッセージの上限に近づいています。残り 5 件です', 'もうすぐ上限に達しそうです', '利用の上限について', 'You are approaching your weekly limit', "You've almost reached your limit", 'usage cap: 5 remaining', '残り 3 件')
+    $netBad = @()
+    foreach ($t in $hitTexts) { if (-not [regex]::IsMatch($t, $jsonRe, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $netBad += "miss:$t" } }
+    foreach ($t in $missTexts) { if ([regex]::IsMatch($t, $jsonRe, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $netBad += "hit:$t" } }
+    Assert-V92 'T6' 'R3-B：上限の正規表現は「達した」文言だけに一致し「近づいています」「残り N 件」「approaching」等の警告に一致しない（JS 既定値と selectors.json が同一）' ($mDef.Success -and $defRe -eq $jsonRe -and $netBad.Count -eq 0) ("same=$($defRe -eq $jsonRe) bad=" + ($netBad -join ' / '))
+
+    # ---- R3-06：settings.default.json に incompleteStopTimeoutSeconds を明示
+    $defCfg = [IO.File]::ReadAllText((Join-Path $AppRoot 'config\settings.default.json')) | ConvertFrom-Json
+    Assert-V92 'T6' 'R3-06：settings.default.json に incompleteStopTimeoutSeconds=45 を保持' ([int]$defCfg.incompleteStopTimeoutSeconds -eq 45) "value=$($defCfg.incompleteStopTimeoutSeconds)"
+
+    # ---- 実ヘッドレス Edge：Invoke-YakuCopilotTurn を通しで実行するモック Copilot 画面
+    $dom = Join-Path $WorkDir 't6_round3'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $mkJobPage = {
+        param([string]$Banner, [string]$OldConv, [string]$Panel)
+        $panelJson = ConvertTo-Json -InputObject ([string]$Panel) -Compress
+        return ('<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;window.__newClicks=0;window.__sendClicks=0;window.__navMarker=1;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script>' +
+            '<nav><button id="nb" aria-label="新規">新規</button></nav>' + $Banner +
+            '<main id="conv">' + $OldConv + '</main>' +
+            '<textarea id="m365-chat-editor-target-element" placeholder="メッセージ" style="width:400px;height:60px"></textarea><button id="sb" aria-label="送信">→</button>' +
+            '<script>var PANEL=' + $panelJson + ';' +
+            'document.getElementById("nb").addEventListener("click",function(){window.__newClicks++;document.getElementById("conv").innerHTML="";});' +
+            'document.getElementById("sb").addEventListener("click",function(){window.__sendClicks++;var ta=document.getElementById("m365-chat-editor-target-element");var p=ta.value;ta.value="";' +
+            'var m=/REQ=([A-Za-z0-9]+)/.exec(p);var rid=m?m[1]:"none";var conv=document.getElementById("conv");' +
+            'var u=document.createElement("div");u.setAttribute("data-testid","user-message");u.textContent=p;conv.appendChild(u);' +
+            'var a=document.createElement("div");a.setAttribute("data-content","ai-message");if(PANEL){a.innerHTML=PANEL+''<div data-testid="markdown-reply">[[ID:1]] 途中まで</div>'';}conv.appendChild(a);' +
+            'setTimeout(function(){var b=a.querySelector("[data-testid=markdown-reply]");if(!b){b=document.createElement("div");b.setAttribute("data-testid","markdown-reply");a.appendChild(b);}b.innerHTML="[[ID:1]] OK "+rid+"<br>YAKULINGO_END:"+rid;},(PANEL?2600:700));});' +
+            '</script></body></html>')
+    }
+    $staleConv = '<div data-testid="user-message">前の質問</div><div data-content="ai-message"><div data-testid="markdown-reply">前の回答です</div><div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div><div role="status">セキュリティ確認が完了しました</div></div>'
+    $plainConv = '<div data-testid="user-message">前の質問</div><div data-content="ai-message"><div data-testid="markdown-reply">前の回答です</div></div>'
+    $limitBanner = '<div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div>'
+    $warnBanner = '<div role="alert" class="UsageBanner">週次の上限に近づいています。残り 5 件です。</div><div role="status" data-testid="usage-banner">You are approaching your weekly limit. You&#39;ve almost reached your limit.</div>'
+    $captchaModal = '<div role="dialog" aria-modal="true">セキュリティ確認：人間であることを確認してください。<button>確認する</button></div>'
+    $panelQuote = '<div id="cot-7-activity-panel" role="status">「メッセージの利用上限に達しました」を英訳しています。<div role="alert">セキュリティ確認が必要です</div><span aria-live="assertive">You have reached your daily limit</span></div>'
+    $pages = @{
+        'r3_stale_limit_in_turn.html' = (& $mkJobPage '' $staleConv '')
+        'r3_empty_limit.html' = (& $mkJobPage $limitBanner '' '')
+        'r3_warning_banner.html' = (& $mkJobPage $warnBanner $plainConv '')
+        'r3_panel_quote.html' = (& $mkJobPage '' $plainConv $panelQuote)
+        'r3_pre_captcha_modal.html' = (& $mkJobPage $captchaModal $plainConv '')
+        'r3_panel_static.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div id="cot-3-activity-panel" role="status">「メッセージの利用上限に達しました」を英訳する。セキュリティ確認の語も含む</div></div></main><div data-testid="chain-of-thought-x" role="status">上限に達しました を訳す（captcha）</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></body></html>'
+        'r3_blank.html' = '<html><head><meta charset="utf-8"></head><body><main></main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></body></html>'
+    }
+    foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
+
+    $edge = Start-V92HeadlessEdge
+    try {
+        $url = { param($n) ([Uri](Join-Path $dom $n)).AbsoluteUri }
+        # 新しいチャットを開けなかった場合の遷移先もローカルの空ページにして、実 Copilot へ接続しない。
+        $selLocal = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selLocal.entryUrl = (& $url 'r3_blank.html')
+        $runTurn = {
+            param([string]$TurnWs, [string]$Prompt, [string]$Rid)
+            $wsForTurn = $TurnWs
+            & {
+                function Get-YakuSelectors { return $selLocal }
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'r3-turn'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/chat/' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                Invoke-YakuCopilotTurn -Prompt $Prompt -RequestId $Rid -TimeoutSeconds 20 -Port $edge.Port -NoStartSeconds 10
+            }
+        }
+        $runSafe = {
+            param([string]$TurnWs, [string]$Prompt, [string]$Rid)
+            $o = [pscustomobject]@{ Text = ''; Code = ''; Msg = '' }
+            try { $o.Text = ((& $runTurn $TurnWs $Prompt $Rid) | ForEach-Object { [string]$_ }) -join "`n" } catch { $o.Code = Get-YakuErrorCode $_; $o.Msg = $_.Exception.Message }
+            return $o
+        }
+        $evalInt = { param([string]$W, [string]$Expr) return [int](Invoke-YakuCdpEval -WsUrl $W -Expression $Expr) }
+
+        # (1) R3-01：前の会話の吹き出し内に上限通知が残っていても停止せず、新しいチャットを開いて翻訳が完了する（連続 2 ジョブ）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_stale_limit_in_turn.html')
+        $stStale = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $staleNotices = @($stStale.notices | Where-Object { $null -ne $_ }).Count
+        $j1 = & $runSafe $ws 'Translate this. REQ=rR3a' 'rR3a'
+        # ジョブ 1 の吹き出しに上限通知（本文の外）が残った状態を再現してからジョブ 2 を流す
+        $null = Invoke-YakuCdpEval -WsUrl $ws -Expression '(function(){var as=document.querySelectorAll("[data-content=ai-message]");var a=as[as.length-1];var d=document.createElement("div");d.setAttribute("role","alert");d.textContent="メッセージの利用上限に達しました。しばらくしてからお試しください。";a.appendChild(d);return as.length;})()'
+        $j2 = & $runSafe $ws 'Translate this. REQ=rR3b' 'rR3b'
+        $s1New = & $evalInt $ws 'window.__newClicks'
+        $s1Send = & $evalInt $ws 'window.__sendClicks'
+        Assert-V92 'T6' 'R3-01(1)：前の会話の吹き出し内に上限通知が残っていても停止せず新しいチャットを開き、連続 2 ジョブとも翻訳が完了する' ($staleNotices -eq 0 -and $j1.Text.Contains('YAKULINGO_END:rR3a') -and $j2.Text.Contains('YAKULINGO_END:rR3b') -and $s1New -eq 2 -and $s1Send -eq 2) "stateNotices=$staleNotices j1=[$($j1.Code) $($j1.Msg)] j2=[$($j2.Code) $($j2.Msg)] new=$s1New send=$s1Send"
+
+        # (2) R3-01：新しいチャット確立後の空画面（会話 0 件）に本物の上限バナー → 入力・送信 0 回で ERR_COPILOT_LIMIT
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_empty_limit.html')
+        $j3 = & $runSafe $ws 'Translate this. REQ=rR3c' 'rR3c'
+        $s2Clicks = & $evalInt $ws 'window.__clicks'
+        $s2Inputs = & $evalInt $ws 'window.__inputs'
+        $s2Send = & $evalInt $ws 'window.__sendClicks'
+        $s2Val = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("m365-chat-editor-target-element").value')
+        Assert-V92 'T6' 'R3-01(2)：会話 0 件の画面に上限バナー → クリック・入力・送信 0 回で ERR_COPILOT_LIMIT' ($j3.Code -eq 'ERR_COPILOT_LIMIT' -and $s2Clicks -eq 0 -and $s2Inputs -eq 0 -and $s2Send -eq 0 -and [string]::IsNullOrEmpty($s2Val)) "code=$($j3.Code) clicks=$s2Clicks inputs=$s2Inputs send=$s2Send val=[$s2Val]"
+
+        # (3) R3-B：「週次の上限に近づいています」等の常設警告バナーがあっても翻訳が完了する
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_warning_banner.html')
+        $j4 = & $runSafe $ws 'Translate this. REQ=rR3d' 'rR3d'
+        Assert-V92 'T6' 'R3-B(3)：「週次の上限に近づいています」「approaching your weekly limit」等の常設警告バナーがあっても翻訳が完了する' ($j4.Text.Contains('YAKULINGO_END:rR3d') -and [string]::IsNullOrEmpty($j4.Code)) "code=$($j4.Code) msg=$($j4.Msg)"
+
+        # (4) R3-03：推論パネル内に「上限に達しました」「セキュリティ確認」の引用があっても誤停止しない
+        #     （モックはパネル＋途中本文（終端マーカー無し）の状態を約 2.6 秒続けてから完成本文を出すので、待機中のポーリングがその画面を必ず評価する）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_panel_static.html')
+        $rpPanel = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $panelNotices = @($rpPanel.notices | Where-Object { $null -ne $_ }).Count
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_panel_quote.html')
+        $j5 = & $runSafe $ws 'Translate this. REQ=rR3e' 'rR3e'
+        Assert-V92 'T6' 'R3-03(4)：推論パネル内の「上限に達しました」「セキュリティ確認」引用（role=status/alert/aria-live）で誤停止せず翻訳が完了する' ($panelNotices -eq 0 -and $j5.Text.Contains('YAKULINGO_END:rR3e') -and [string]::IsNullOrEmpty($j5.Code)) "panelNotices=$panelNotices code=$($j5.Code) msg=$($j5.Msg)"
+
+        # (5) R3-01：新しいチャット確立前に CAPTCHA モーダル → クリック・遷移・入力 0 回で ERR_COPILOT_CAPTCHA
+        $capUrl = & $url 'r3_pre_captcha_modal.html'
+        $ws = Get-V92EdgePage -Edge $edge -Url $capUrl
+        $j6 = & $runSafe $ws 'Translate this. REQ=rR3f' 'rR3f'
+        $s5Clicks = & $evalInt $ws 'window.__clicks'
+        $s5Inputs = & $evalInt $ws 'window.__inputs'
+        $s5Nav = & $evalInt $ws '(window.__navMarker===1&&document.querySelectorAll("[data-testid=user-message]").length===1)?1:0'
+        $s5Href = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'location.href')
+        Assert-V92 'T6' 'R3-01(5)：新しいチャット確立前の CAPTCHA モーダル → クリック・遷移・入力 0 回で ERR_COPILOT_CAPTCHA' ($j6.Code -eq 'ERR_COPILOT_CAPTCHA' -and $s5Clicks -eq 0 -and $s5Inputs -eq 0 -and $s5Nav -eq 1 -and $s5Href -eq $capUrl) "code=$($j6.Code) clicks=$s5Clicks inputs=$s5Inputs same=$s5Nav href=$s5Href"
+
+        # R3-B（JS 実行系）：既定値の正規表現を Edge 上でも評価し、.NET と同じ一致結果になる
+        $jsBad = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression ('(function(){var re=new RegExp(' + (ConvertTo-Json -InputObject $defRe -Compress) + ',"i");var h=' + (ConvertTo-Json -InputObject $hitTexts -Compress) + ';var m=' + (ConvertTo-Json -InputObject $missTexts -Compress) + ';var bad=[];h.forEach(function(t){if(!re.test(t))bad.push("miss:"+t);});m.forEach(function(t){if(re.test(t))bad.push("hit:"+t);});return JSON.stringify(bad);})()'))
+        Assert-V92 'T6' 'R3-B（JS）：Edge 上の JS 正規表現でも「達した」文言のみ一致し警告文に一致しない' ($jsBad -eq '[]') "bad=$jsBad"
     } finally { Stop-V92HeadlessEdge $edge }
 }
 
