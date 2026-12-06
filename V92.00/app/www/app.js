@@ -138,6 +138,12 @@
     ERR_NUMERIC_MASK_LEAK: '数値を保護できない箇所が見つかったため、安全のため翻訳を止めました。数値は外部に送られていません。',
     ERR_COPILOT_SIGNIN_REQUIRED: 'Copilot へのサインインが必要です。',
     ERR_COPILOT_UNREACHABLE: 'Copilot に接続できませんでした。右上の表示が「準備完了」になってから、もう一度お試しください。',
+    ERR_COPILOT_LIMIT: 'Copilot の利用上限に達しました。しばらく時間をおいてから、もう一度お試しください。',
+    ERR_COPILOT_CAPTCHA: 'Copilot の画面でセキュリティ確認が求められています。［Copilot の画面を開く］で表示される Edge の画面で確認を済ませてから、もう一度お試しください。',
+    ERR_COPILOT_BUSY: 'Copilot が混雑しているため、応答を得られませんでした。少し待ってから、もう一度お試しください。',
+    ERR_COPILOT_ERROR: 'Copilot の画面にエラーが表示されたため、中断しました。少し待ってからもう一度お試しください。続く場合は Copilot の画面を確認してください。',
+    ERR_PATH_NOT_ALLOWED: 'このファイルは Yakulingo から開けません。翻訳結果のブックは、完了画面の［Excel で開く］から開いてください。',
+    ERR_UPLOAD_LENGTH_REQUIRED: 'ファイルを受け取れませんでした。画面を再読み込みしてから、もう一度ファイルを選んでください。',
     ERR_OPENXML_INTEGRITY_FAILED: '仕上がりの検証で原本との違いが見つかったため、出力を中止しました。元のファイルは変更されていません。',
     ERR_NETWORK: 'アプリ本体と通信できませんでした。少し待ってから、もう一度お試しください。',
     ERR_PREVIEW: 'プレビュー表示のため、この操作は実行できません。Yakulingo を起動してお使いください。'
@@ -191,7 +197,10 @@
   }
 
   /* ================= ダイアログ・お知らせ帯 ================= */
+  var dlgDone = null;
   function dialog(o) {
+    /* 開いているダイアログに重ねて呼ばれたら、先の呼び出しを「キャンセル」（false）で解決してから差し替える */
+    if (dlgDone) { dlgDone(false); }
     return new Promise(function (resolve) {
       var d = $('dlg'), ok = $('dlgOk'), cancel = $('dlgCancel');
       $('dlgTitle').textContent = o.title || '';
@@ -200,10 +209,12 @@
       cancel.textContent = o.cancel || 'キャンセル';
       cancel.hidden = !!o.single;
       function done(v) {
+        if (dlgDone === done) { dlgDone = null; }
         ok.onclick = null; cancel.onclick = null; d.oncancel = null;
         if (d.open) { d.close(); }
         resolve(v);
       }
+      dlgDone = done;
       ok.onclick = function () { done(true); };
       cancel.onclick = function () { done(false); };
       d.oncancel = function (e) { e.preventDefault(); done(!!o.single); };
@@ -976,9 +987,19 @@
     S.job = null; S.jobId = null;
     renderResume();
     setStage('s1');
-    setS1Msg(byUser ? '' : 'warn', byUser
-      ? 'ここまでの翻訳を保存しました。［続きから再開］で残りを翻訳できます。'
-      : '通信が不安定なため一時停止しました。ここまでの翻訳は保存済みです。［続きから再開］で続けられます。');
+    if (byUser) { setS1Msg('', 'ここまでの翻訳を保存しました。［続きから再開］で残りを翻訳できます。'); return; }
+    /* Copilot 側の理由（サインイン・利用上限・セキュリティ確認・混雑・画面のエラー）が分かるときは、原因と次の行動を示す */
+    var e = (job && job.error) || null, code = (e && e.code) || '';
+    var saved = 'ここまでの翻訳は保存済みです。［続きから再開］で続けられます。';
+    if (code === 'ERR_COPILOT_SIGNIN_REQUIRED') {
+      setS1Msg('warn', ERR_TEXT.ERR_COPILOT_SIGNIN_REQUIRED + saved, { label: 'サインイン画面を開く', fn: signin });
+    } else if (code === 'ERR_COPILOT_CAPTCHA') {
+      setS1Msg('warn', ERR_TEXT.ERR_COPILOT_CAPTCHA + saved, { label: 'Copilot の画面を開く', fn: signin });
+    } else if (code === 'ERR_COPILOT_LIMIT' || code === 'ERR_COPILOT_BUSY' || code === 'ERR_COPILOT_ERROR') {
+      setS1Msg('warn', errText(e) + saved);
+    } else {
+      setS1Msg('warn', '通信が不安定なため一時停止しました。' + saved);
+    }
   }
   function onPause() {
     var id = S.jobId, b = $('btnPause');
@@ -1561,6 +1582,7 @@
     } else if (tx.error) {
       var p = h('p', { class: 'tx-err' }, [mk('err'), ' ' + errText(tx.error)]);
       if (tx.error.code === 'ERR_COPILOT_SIGNIN_REQUIRED') { p.appendChild(btn('サインイン画面を開く', 'btn-sm', signin)); }
+      else if (tx.error.code === 'ERR_COPILOT_CAPTCHA') { p.appendChild(btn('Copilot の画面を開く', 'btn-sm', signin)); }
       add(out, p);
     } else if (!res) {
       add(out, h('p', { class: 'tx-empty', text: 'ここに訳文が表示されます。数値は原文と自動で照合します。' }));
