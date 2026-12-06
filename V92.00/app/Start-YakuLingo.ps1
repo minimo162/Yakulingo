@@ -222,8 +222,8 @@ function Invoke-YakuInstanceHandoff {
 function Start-YakuUiWindow {
     param([int]$Port)
     $profile = Join-Path (Get-YakuDataDir) 'ui-profile'
-    $args = @("--app=http://127.0.0.1:$Port/", "--user-data-dir=`"$profile`"", '--window-size=1120,760', '--no-first-run', '--disable-extensions', '--disable-features=Translate,msEdgeTranslate')
-    try { return (Start-Process -FilePath (Get-YakuEdgePath) -ArgumentList $args -PassThru) } catch { Write-YakuStartInfo "画面を開けませんでした。ブラウザーで http://127.0.0.1:$Port/ を開いてください。"; return $null }
+    $edgeArgs = @("--app=http://127.0.0.1:$Port/", "--user-data-dir=`"$profile`"", '--window-size=1120,760', '--no-first-run', '--disable-extensions', '--disable-features=Translate,msEdgeTranslate')
+    try { return (Start-Process -FilePath (Get-YakuEdgePath) -ArgumentList $edgeArgs -PassThru) } catch { Write-YakuStartInfo "画面を開けませんでした。ブラウザーで http://127.0.0.1:$Port/ を開いてください。"; return $null }
 }
 
 function Test-YakuUiProfileAlive {
