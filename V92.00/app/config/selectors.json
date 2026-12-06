@@ -3,7 +3,15 @@
   "entryUrl": "https://m365.cloud.microsoft/chat/",
   "allowedHosts": ["m365.cloud.microsoft", "copilot.cloud.microsoft"],
   "allowedPathRegex": "^/(home|chat)(/.*)?$",
-  "authHosts": ["login.microsoftonline.com", "login.live.com", "login.windows.net"],
+  "authHosts": [
+    "login.microsoftonline.com",
+    "login.live.com",
+    "login.windows.net",
+    "login.microsoft.com",
+    "account.microsoft.com",
+    "account.live.com",
+    "aadcdn.msauth.net"
+  ],
   "composerSelectors": [
     "#m365-chat-editor-target-element",
     "[contenteditable='true'][role='textbox']",
@@ -11,16 +19,70 @@
   ],
   "newChatExactLabels": ["新規", "新しいチャット", "New", "New chat"],
   "newChatExcludeRegex": "一時的|Temporary|フィードバック|Feedback|履歴|History|メニュー|Menu",
-  "sendButtonExactLabels": ["送信", "Send", "メッセージを送信", "Send message"],
-  "sendButtonExcludeRegex": "フィードバック|Feedback",
-  "stopGeneratingLabels": ["停止", "生成を停止", "Stop", "Stop responding"],
+  "sendButtonExactLabels": [
+    "送信",
+    "Send",
+    "メッセージを送信",
+    "Send message",
+    "Send message to Copilot",
+    "Submit"
+  ],
+  "sendButtonPrimarySelectors": [
+    "button.fai-SendButton",
+    "button[data-testid*='send' i]",
+    "button[type='submit']"
+  ],
+  "sendButtonExcludeRegex": "フィードバック|Feedback|アンケート|Survey|報告|Report",
+  "stopGeneratingLabels": [
+    "停止",
+    "生成を停止",
+    "応答を停止",
+    "応答の生成を停止",
+    "Stop",
+    "Stop responding",
+    "Stop generating"
+  ],
+  "generatingSelectors": [
+    "[aria-busy='true']",
+    "[data-state='streaming']",
+    "[data-testid='loading-message']",
+    ".fai-SendButton__stopBackground"
+  ],
+  "progressPanelSelectors": [
+    "[id*='activity-panel']",
+    "[data-testid*='chain-of-thought']",
+    "[data-testid*='reasoning']"
+  ],
   "assistantMessageSelectors": [
+    "[data-testid='copilot-message-reply-div']",
+    "[data-testid='copilot-message-div']",
     "[data-testid='copilot-message-reply']",
+    "[data-testid='markdown-reply']",
+    "[data-content='ai-message']",
+    "[data-message-author-role='assistant']",
+    ".fai-CopilotMessage",
     "[data-automation-id='chatMessageAssistant']",
-    "article [data-content]"
+    "[data-testid='chatOutput']",
+    "[role='article'][data-author='assistant']"
+  ],
+  "assistantBodySelectors": [
+    "[data-testid='markdown-reply']",
+    ".fai-CopilotMessage__content",
+    "[data-testid='copilot-message-reply']",
+    "[data-testid='chatOutput']"
+  ],
+  "assistantExcludeSelectors": [
+    "[id*='activity-panel']",
+    "[data-testid*='chain-of-thought']",
+    "[data-testid*='reasoning']",
+    "[role='toolbar']"
   ],
   "userMessageSelectors": [
     "[data-testid='user-message']",
+    "[data-content='user-message']",
+    "[data-message-author-role='user']",
+    "[class*='ChatMyMessage']:not([class*='ChatMyMessage__'])",
+    "[class*='fai-MyMessage']:not([class*='MyMessage__'])",
     "[data-automation-id='chatMessageUser']"
   ],
   "signinDomSelectors": [
@@ -28,5 +90,9 @@
     "#i0116",
     "#tilesHolder",
     "[data-test-id='accountList']"
-  ]
+  ],
+  "limitNoticeRegex": "上限に達し|制限に達し|利用の上限|使用量の上限|メッセージの上限|週次.{0,12}上限|reached (your|the) (daily |weekly |usage |message )?limit|limit reached|too many requests|usage cap|quota exceeded",
+  "busyNoticeRegex": "混み合って|混雑して|一時的に利用できません|high demand|at capacity|service (is )?busy|try again later|temporarily unavailable",
+  "errorNoticeRegex": "問題が発生しました|エラーが発生しました|応答できません|回答を生成できません|Something went wrong|I can't respond|couldn't generate|unable to respond|an error occurred",
+  "captchaNoticeRegex": "ロボットではない|人間であることを確認|セキュリティ確認|セキュリティチェック|チャレンジを完了|verify you are human|human verification|security check|complete the (security )?challenge|captcha|turnstile|arkose"
 }
