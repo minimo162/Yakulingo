@@ -987,6 +987,175 @@ function Invoke-V92T6CopilotCompat {
         $legLim = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $legacySel
         Assert-V92 'T6' 'C92-08/互換：進捗中は初動誤打ち切りせずタイムアウト時 Stop・無応答のみ早期打ち切り・一時 CDP 失敗耐性・旧 selectors.json 互換' ($progToMsg -notmatch '初動無応答' -and $progStopCnt -ge 1 -and $nsMsg -match '初動無応答' -and $swNs.Elapsed.TotalSeconds -lt 4.5 -and $flakyOut.Contains('YAKULINGO_END:reqF1') -and ([string]$legReply.text) -notmatch '間の推論|コピー' -and [string]$legLim.notice.kind -eq 'limit') "progMsg=$progToMsg stop=$progStopCnt nsMsg=$nsMsg sec=$($swNs.Elapsed.TotalSeconds) legLim=$($legLim.notice.kind)"
     } finally { Stop-V92HeadlessEdge $edge }
+    Invoke-V92T6XReview
+}
+
+function Invoke-V92T6XReview {
+    Write-Host 'T6+ クロスレビュー（X92-01〜13）回帰検査（オフラインヘッドレス Edge＋単体）' -ForegroundColor Cyan
+    $sel = Get-YakuSelectors
+
+    # ---- X92-04：終端マーカーの軽い装飾許容・文中埋め込み拒否・別ID接頭辞拒否
+    $mDot = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4." -RequestId 'r4'
+    $mJpDot = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4。" -RequestId 'r4'
+    $mFoot1 = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4 [1]" -RequestId 'r4'
+    $mFoot2 = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4¹" -RequestId 'r4'
+    $mQuote = Get-YakuReplyBody -Text "[[ID:1]] OK`n> 「YAKULINGO_END:r4」" -RequestId 'r4'
+    $mInline = Get-YakuReplyBody -Text 'Please output YAKULINGO_END:r4 at the end.' -RequestId 'r4'
+    $mPrefix = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r42" -RequestId 'r4'
+    Assert-V92 'T6' 'X92-04：終端マーカーは句点・注番号・引用括弧の軽い装飾を許容し、文中埋め込み・別ID接頭辞は拒否' ($mDot -eq '[[ID:1]] OK' -and $mJpDot -eq '[[ID:1]] OK' -and $mFoot1 -eq '[[ID:1]] OK' -and $mFoot2 -eq '[[ID:1]] OK' -and $mQuote -eq '[[ID:1]] OK' -and $null -eq $mInline -and $null -eq $mPrefix) "dot=[$mDot] jp=[$mJpDot] f1=[$mFoot1] f2=[$mFoot2] q=[$mQuote] inl=[$mInline] pfx=[$mPrefix]"
+
+    # ---- X92-05（単体）：送信できたが状態を読めないときは再試行しない
+    $script:xrSendCount = 0
+    $unreadableSend = & {
+        function Invoke-YakuCopilotDom {
+            param([string]$WsUrl, [string]$Call, $Selectors = $null, [int]$TimeoutSeconds = 20)
+            if ($Call -eq 'L.send(false)') {
+                $script:xrSendCount++
+                return [pscustomobject]@{ ok = $true; label = '送信'; x = 100; y = 100; inTop = $true; hitOk = $true }
+            }
+            if ($Call -eq 'L.state()') { throw 'execution context destroyed' }
+            return $null
+        }
+        Send-YakuCopilotPrompt -WsUrl 'ws://x' -Selectors $sel -VerifySend -ConfirmWaitMs 400 -ExpectedPrompt 'hello'
+    }
+    Assert-V92 'T6' 'X92-05：送信後に L.state() を読めないときは再試行せずクリック 1 回で止める' (-not [bool]$unreadableSend.ok -and -not [bool]$unreadableSend.retried -and $script:xrSendCount -eq 1) "ok=$($unreadableSend.ok) retried=$($unreadableSend.retried) calls=$($script:xrSendCount)"
+
+    # ---- X92-13：settings.default.json に noStartTimeoutSeconds・responseStableAcceptSeconds が定義されている
+    $defCfg = [IO.File]::ReadAllText((Join-Path $AppRoot 'config\settings.default.json')) | ConvertFrom-Json
+    Assert-V92 'T6' 'X92-13/02：settings.default.json に noStartTimeoutSeconds・responseStableAcceptSeconds を保持' ([int]$defCfg.noStartTimeoutSeconds -eq 60 -and [int]$defCfg.responseStableAcceptSeconds -eq 30) "noStart=$($defCfg.noStartTimeoutSeconds) stable=$($defCfg.responseStableAcceptSeconds)"
+
+    # ---- 実ヘッドレス Edge 結合テスト
+    $dom = Join-Path $WorkDir 't6_xreview'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $pages = @{
+        'gen_false_pos.html' = '<html><head><meta charset="utf-8"></head><body><script>Object.defineProperty(document,"visibilityState",{get:function(){return "hidden";},configurable:true});</script><aside class="sidebar" aria-busy="true">loading</aside><div data-state="streaming" style="opacity:0;width:40px;height:20px">hidden</div><div data-testid="loading-message" style="width:0;height:0;overflow:hidden">zero</div><main><div data-testid="markdown-reply">[[ID:1]] Revenue OK<br>YAKULINGO_END:reqG1</div><button aria-label="送信"><span class="fai-SendButton__stopBackground"></span>→</button></main></body></html>'
+        'gen_stuck_stable.html' = '<html><head><meta charset="utf-8"></head><body><main><div class="turn" aria-busy="true"><div data-testid="markdown-reply">[[ID:1]] Stable Reply<br>YAKULINGO_END:reqG2</div></div><button id="stp" aria-label="応答を停止"><span class="fai-SendButton__stopBackground"></span>■</button></main><script>window.__stpClicks=0;document.getElementById("stp").addEventListener("click",function(){window.__stpClicks++;});</script></body></html>'
+        'notice_in_reply_status.html' = '<html><head><meta charset="utf-8"></head><body><div role="status">[[ID:1]] 予算の上限に達したため調整が必要です。</div><main><div data-testid="user-message"><div role="alert">エラーが発生しました</div></div><div data-testid="markdown-reply"><div role="status">[[ID:1]] 予算の上限に達したため調整が必要です。エラーが発生しました。</div><br>YAKULINGO_END:reqN1</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"><span class="ErrorBox">問題が発生しました</span></div></main></body></html>'
+        'notice_completed_with_banner.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div><main><div data-testid="markdown-reply">[[ID:1]] Completed OK<br>YAKULINGO_END:reqN2</div></main></body></html>'
+        'notice_baseline.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert" id="oldErr">問題が発生しました。</div><main id="m"></main><script>setTimeout(function(){var d=document.createElement("div");d.setAttribute("data-testid","markdown-reply");d.innerHTML="[[ID:1]] After Baseline<br>YAKULINGO_END:reqN3";document.getElementById("m").appendChild(d);},350);</script></body></html>'
+        'send_no_stop_click.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox">different text</div><button id="actBtn" aria-label="送信">→</button></main><script>window.__sendHits=0;window.__stopHits=0;var b=document.getElementById("actBtn");b.addEventListener("click",function(){if(b.getAttribute("aria-label")==="送信"){window.__sendHits++;b.setAttribute("aria-label","応答を停止");b.textContent="■";}else{window.__stopHits++;}});</script></body></html>'
+        'focus_blocked_overlay.html' = '<html><head><meta charset="utf-8"></head><body><input id="other" type="text" value="KEEP_ME"><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:80px;">OLD</div></main><div id="overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.1);">overlay</div><script>window.__overlayClicks=0;var ov=document.getElementById("overlay");ov.addEventListener("mousedown",function(){window.__overlayClicks++;});ov.addEventListener("click",function(){window.__overlayClicks++;});var other=document.getElementById("other");other.focus();var comp=document.getElementById("m365-chat-editor-target-element");comp.focus=function(){other.focus();};comp.addEventListener("focus",function(){other.focus();});</script></body></html>'
+        'temp_chat_off_banner.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="false">一時的</button></nav><div role="note">一時的なチャットを使うと履歴が残りません</div><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+        'temp_chat_stuck.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="true" disabled>一時的</button></nav><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+    }
+    foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
+
+    $edge = Start-V92HeadlessEdge
+    try {
+        $url = { param($n) ([Uri](Join-Path $dom $n)).AbsoluteUri }
+
+        # X92-01：3 秒を超える CDP 応答（遅延 127.0.0.1 HTTP への Page.navigate ＋ 3.6 秒 awaitPromise）とタイムアウト時のコード付き例外＋実 WS Proxy=$null
+        $slowPort = Get-V92FreePort
+        $slowPs = [PowerShell]::Create()
+        [void]$slowPs.AddScript({
+            param($port)
+            $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port); $l.Start()
+            try {
+                $dl = (Get-Date).AddSeconds(20)
+                while ((Get-Date) -lt $dl) {
+                    if (-not $l.Pending()) { Start-Sleep -Milliseconds 20; continue }
+                    $c = $l.AcceptTcpClient()
+                    try {
+                        $s = $c.GetStream(); $buf = New-Object byte[] 4096; $null = $s.Read($buf, 0, $buf.Length)
+                        Start-Sleep -Milliseconds 3600
+                        $body = '<html><head><meta charset="utf-8"></head><body><main id="slow">SLOW_NAV_OK</main></body></html>'
+                        $bb = [Text.Encoding]::UTF8.GetBytes($body)
+                        $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($bb.Length)`r`nConnection: close`r`n`r`n")
+                        $s.Write($hdr, 0, $hdr.Length); $s.Write($bb, 0, $bb.Length); $s.Flush()
+                    } finally { $c.Close() }
+                    break
+                }
+            } finally { $l.Stop() }
+        }).AddArgument($slowPort)
+        $slowHandle = $slowPs.BeginInvoke()
+        Start-Sleep -Milliseconds 200
+        $ws = [string]$edge.Ws
+        $navSlowOk = $false; $navSlowVal = ''
+        try {
+            $null = Invoke-YakuCdpNavigate -WsUrl $ws -Url ("http://127.0.0.1:$slowPort/") -TimeoutSeconds 15
+            $dlSlow = (Get-Date).AddSeconds(5)
+            while ((Get-Date) -lt $dlSlow) {
+                try { $navSlowVal = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("slow") ? document.getElementById("slow").textContent : ""') } catch {}
+                if ($navSlowVal -eq 'SLOW_NAV_OK') { $navSlowOk = $true; break }
+                Start-Sleep -Milliseconds 150
+            }
+        } finally { try { $slowPs.EndInvoke($slowHandle) | Out-Null } catch {}; $slowPs.Dispose() }
+        $eval4s = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("PROMISE_4S_OK"); }, 3600); })' -TimeoutSeconds 15)
+        $toCode = ''
+        try { $null = Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("LATE"); }, 8000); })' -TimeoutSeconds 2 } catch { $toCode = Get-YakuErrorCode $_ }
+        $wsProxyNull = $false
+        $cws = Connect-YakuWebSocket -Url $ws -TimeoutSeconds 5
+        try { $wsProxyNull = ($null -eq $cws.Options.Proxy) } finally { try { $cws.Dispose() } catch {} }
+        Assert-V92 'T6' 'X92-01：3 秒超の Page.navigate・awaitPromise が Aborted せず完了し、タイムアウト時は ERR_COPILOT_UNREACHABLE・WS Proxy=$null' ($navSlowOk -and $eval4s -eq 'PROMISE_4S_OK' -and $toCode -eq 'ERR_COPILOT_UNREACHABLE' -and $wsProxyNull) "nav=$navSlowOk($navSlowVal) eval4s=$eval4s toCode=$toCode proxyNull=$wsProxyNull"
+
+        # X92-02：待機中 stopBackground・外部 aria-busy・opacity:0・実寸 0 で誤検知しない／生成中固着でも安定 N 秒で受理
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'gen_false_pos.html')
+        $rpFp = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $rawFp = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqG1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'gen_stuck_stable.html')
+        $rpStuck = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $swSt = [Diagnostics.Stopwatch]::StartNew()
+        $rawStuck = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqG2' -Selectors $sel -TimeoutSeconds 12 -StableAcceptSeconds 2 -PollMs 200
+        $swSt.Stop()
+        Assert-V92 'T6' 'X92-02：待機中 stopBackground・無関係 aria-busy・opacity:0・実寸 0 を生成中誤検知せず、生成中固着でも本文安定で受理' ((-not [bool]$rpFp.generating) -and $rawFp.Contains('Revenue OK') -and [bool]$rpStuck.generating -and $rawStuck.Contains('Stable Reply') -and $swSt.Elapsed.TotalSeconds -lt 8) "fpGen=$($rpFp.generating) stuckGen=$($rpStuck.generating) sec=$($swSt.Elapsed.TotalSeconds)"
+
+        # X92-03：role=status/本文/入力欄内の「上限に達し」「エラーが発生しました」を誤検知しない・完了済みなら外部バナーより優先・送信前 baseline notice を無視
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_in_reply_status.html')
+        $rpN1 = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $rawN1 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_completed_with_banner.html')
+        $rawN2 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN2' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_baseline.html')
+        $rawN3 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN3' -Selectors $sel -TimeoutSeconds 10 -PollMs 150 -BaselineNotices @('error|問題が発生しました。')
+        Assert-V92 'T6' 'X92-03：role=status・応答/ユーザー/入力欄内の異常語句を無視し、完了済み応答は外部バナーに優先・送信前既存 notice を無視' ([string]$rpN1.notice.kind -eq '' -and $rawN1.Contains('予算の上限に達したため') -and $rawN2.Contains('Completed OK') -and $rawN3.Contains('After Baseline')) "n1Kind=$($rpN1.notice.kind) n1Ok=$($rawN1.Contains('予算の上限')) n2Ok=$($rawN2.Contains('Completed OK')) n3Ok=$($rawN3.Contains('After Baseline'))"
+
+        # X92-05（実 Edge）：入力欄不一致かつ送信→停止へ切替済みなら再試行せず停止ボタンを押さない
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'send_no_stop_click.html')
+        $seSafe = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel -VerifySend -ConfirmWaitMs 500 -ExpectedPrompt 'expected prompt'
+        $stopHits = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__stopHits')
+        $sendHits = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__sendHits')
+        Assert-V92 'T6' 'X92-05：送信ボタンが停止へ変化・入力欄不一致時は再試行せず停止ボタンを誤クリックしない' (-not [bool]$seSafe.retried -and $sendHits -eq 1 -and $stopHits -eq 0) "ok=$($seSafe.ok) retried=$($seSafe.retried) send=$sendHits stop=$stopHits"
+
+        # X92-06：フォーカス獲得不能＋オーバーレイ被覆時は座標クリック・消去キー・insertText を一切送らず失敗を返す
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'focus_blocked_overlay.html')
+        $setBlocked = Set-YakuCopilotPrompt -WsUrl $ws -Prompt 'SHOULD_NOT_LEAK' -Selectors $sel
+        $otherVal = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("other").value')
+        $ovClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__overlayClicks')
+        Assert-V92 'T6' 'X92-06：フォーカス未確立・オーバーレイ重畳時は座標クリック・消去キー・insertText を送らず失敗を返す' (-not $setBlocked -and $otherVal -eq 'KEEP_ME' -and $ovClicks -eq 0) "set=$setBlocked other=[$otherVal] ovClicks=$ovClicks"
+
+        # X92-08：一時チャットトグル未押下なら説明バナーを無視／遷移後も ON のままなら専用メッセージで停止
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $stTcOff = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $frTcOff = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.fresh(true)' -Selectors $sel
+        $stuckUrl = & $url 'temp_chat_stuck.html'
+        $ws = Get-V92EdgePage -Edge $edge -Url $stuckUrl
+        $selStuck = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selStuck.entryUrl = $stuckUrl
+        $tcErrMsg = ''; $tcErrCode = ''
+        try { $null = Invoke-YakuCopilotFreshChat -WsUrl $ws -Selectors $selStuck -NavWaitSeconds 2 } catch { $tcErrCode = Get-YakuErrorCode $_; $tcErrMsg = $_.Exception.Message }
+        Assert-V92 'T6' 'X92-08：未押下トグルがあれば説明バナーを無視して already_fresh／遷移後も一時チャット ON 維持時は専用メッセージ' ((-not [bool]$stTcOff.tempChatActive) -and [string]$frTcOff.action -eq 'already_fresh' -and $tcErrCode -eq 'ERR_COPILOT_UNREACHABLE' -and $tcErrMsg -match '一時的なチャット' -and $tcErrMsg -match 'オフ') "off=$($stTcOff.tempChatActive)/$($frTcOff.action) code=$tcErrCode msg=$tcErrMsg"
+
+        # X92-09：DOM ライブラリキャッシュキーに JS 本体ハッシュを含み、旧 JS キャッシュを上書き更新する
+        $libSrc = Get-YakuCopilotDomLibrary -Selectors $sel
+        $mVer = [regex]::Match($libSrc, '"__v":"(v3:[0-9a-f]{16}:[0-9a-f]{16})"')
+        $selHashOnly = if ($mVer.Success) { $mVer.Groups[1].Value.Split(':')[2] } else { '' }
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $null = Invoke-YakuCdpEval -WsUrl $ws -Expression ("window.__yakuDom={v:'v3:0000000000000000:" + $selHashOnly + "',state:function(){return {stale:true};}}; true")
+        $stFreshLib = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $notStale = -not ($stFreshLib.PSObject.Properties.Name -contains 'stale') -and [bool]$stFreshLib.composer
+        Assert-V92 'T6' 'X92-09：DOM ライブラリ __v に JS 本体ハッシュを含み、同一 selectors でも旧 JS キャッシュを無効化する' ($mVer.Success -and $notStale) "ver=$($mVer.Groups[1].Value) notStale=$notStale"
+
+        # X92-10：TargetId 固定再接続は元タブ消失時に新タブを作らず即 ERR_COPILOT_UNREACHABLE で終了
+        $beforeTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
+        $goneCode = ''; $goneDetail = ''
+        try {
+            $null = Wait-YakuCopilotReply -WsUrl 'ws://127.0.0.1:1/bad' -RequestId 'rT10' -Selectors $sel -TimeoutSeconds 10 -PollMs 100 -MaxEvalErrors 5 -Port $edge.Port -TargetId 'NONEXISTENT_TARGET_ID'
+        } catch {
+            $goneCode = Get-YakuErrorCode $_
+            $goneDetail = [string]$_.Exception.Data['YakuDetail']
+        }
+        $afterTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
+        Assert-V92 'T6' 'X92-10：TargetId 指定時は元タブ消失を即 ERR_COPILOT_UNREACHABLE にし新規タブを作らない' ($goneCode -eq 'ERR_COPILOT_UNREACHABLE' -and $goneDetail -like 'target gone:*' -and $afterTabs -eq $beforeTabs) "code=$goneCode detail=$goneDetail tabs=$beforeTabs->$afterTabs"
+    } finally { Stop-V92HeadlessEdge $edge }
 }
 
 # ======================================================================== T7（画面：www があれば）
