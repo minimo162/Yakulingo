@@ -38,6 +38,10 @@ function Enter-YakuSingleInstance {
     $identity = [Environment]::UserName + '|' + [Environment]::UserDomainName
     $hash = Get-YakuSha256Hex -Bytes ([System.Text.Encoding]::UTF8.GetBytes($identity))
     $name = 'Local\YakuLingo-' + $hash.Substring(0, 24)
+    # テスト用の退避データフォルダ（YAKULINGO_DATA_DIR）指定時だけ接尾辞を付けて実運用と分離する（V92.00 と同じ規則）。
+    if (-not [string]::IsNullOrWhiteSpace([string]$env:YAKULINGO_DATA_DIR)) {
+        $name += '-' + (Get-YakuSha256Hex -Bytes ([System.Text.Encoding]::UTF8.GetBytes([string]$env:YAKULINGO_DATA_DIR))).Substring(0, 8)
+    }
     $mutex = New-Object System.Threading.Mutex($false, $name)
     $acquired = $false
     try { $acquired = $mutex.WaitOne(0, $false) }
@@ -958,8 +962,8 @@ function Stop-YakuTranslationJob {
                 $uploadDir = [string]$handle.UploadDir
                 $outputTempDir = Join-Path (Get-YakuSubDir 'outputs') ('.yakulingo-job-' + $JobId)
                 $specPath = Join-Path ([string]$handle.JobDir) 'spec.json'
-                $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0} -Root {1} -WorkerPid {2} -WorkerStartedAt {3} -ExcelPid {4} -ExcelStartedAt {5} -UploadDir {6} -OutputTempDir {7} -SpecPath {8}' -f (&$q $stopperPath), (&$q $script:YakuRoot), $workerPid, (&$q $workerStartedAt), $excelPid, (&$q $excelStartedAt), (&$q $uploadDir), (&$q $outputTempDir), (&$q $specPath)
-                $stopHelper = Start-Process -FilePath $psExe -ArgumentList $args -WindowStyle Hidden -PassThru
+                $stopperArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0} -Root {1} -WorkerPid {2} -WorkerStartedAt {3} -ExcelPid {4} -ExcelStartedAt {5} -UploadDir {6} -OutputTempDir {7} -SpecPath {8}' -f (&$q $stopperPath), (&$q $script:YakuRoot), $workerPid, (&$q $workerStartedAt), $excelPid, (&$q $excelStartedAt), (&$q $uploadDir), (&$q $outputTempDir), (&$q $specPath)
+                $stopHelper = Start-Process -FilePath $psExe -ArgumentList $stopperArgs -WindowStyle Hidden -PassThru
                 try { $handle | Add-Member -NotePropertyName StopHelper -NotePropertyValue $stopHelper -Force } catch {}
             } catch {
                 try { Write-YakuLog "Asynchronous file-worker stop scheduling failed. jobId=$JobId error=$($_.Exception.Message)" 'ERROR' } catch {}
@@ -1016,8 +1020,8 @@ function Start-YakuFileProcessJob {
         $psExe = Join-Path $PSHOME 'powershell.exe'
         if (!(Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
         $q = { param([string]$v) '"' + ($v -replace '"','\"') + '"' }
-        $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0} -Root {1} -JobSpecPath {2} -StatePath {3} -ResultPath {4}' -f (&$q $workerPath), (&$q $script:YakuRoot), (&$q $specPath), (&$q $statePath), (&$q $resultPath)
-        $process = Start-Process -FilePath $psExe -ArgumentList $args -WindowStyle Hidden -PassThru
+        $workerArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File {0} -Root {1} -JobSpecPath {2} -StatePath {3} -ResultPath {4}' -f (&$q $workerPath), (&$q $script:YakuRoot), (&$q $specPath), (&$q $statePath), (&$q $resultPath)
+        $process = Start-Process -FilePath $psExe -ArgumentList $workerArgs -WindowStyle Hidden -PassThru
         Start-Sleep -Milliseconds 120
         try { $process.Refresh() } catch {}
         if ($process.HasExited) { throw "ファイル翻訳ワーカーを開始できませんでした。ExitCode=$($process.ExitCode)" }
