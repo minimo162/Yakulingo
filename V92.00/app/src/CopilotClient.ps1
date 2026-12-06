@@ -531,11 +531,12 @@ function Get-YakuCopilotDomLibrary {
       return !!(h&&(h===el||containsAcross(el,h)));
     }catch(_){return false;}
   };
-  var vis=function(e,strict){
+  var vis=function(e,mode){
     if(!e||!e.isConnected)return false;
+    var checkOpacity=(mode==='opacity'||mode===true);
     var d=e.ownerDocument,w=d&&d.defaultView;if(!w)return false;
     if(typeof e.checkVisibility==='function'){
-      try{if(!e.checkVisibility({checkOpacity:!!strict,checkVisibilityCSS:true}))return false;}catch(_){}
+      try{if(!e.checkVisibility({checkOpacity:checkOpacity,checkVisibilityCSS:true}))return false;}catch(_){}
     }
     var cur=e;
     while(cur){
@@ -544,13 +545,19 @@ function Get-YakuCopilotDomLibrary {
         var cw=(cur.ownerDocument&&cur.ownerDocument.defaultView)||w;
         var cs=cw.getComputedStyle(cur);
         if(!cs||cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse')return false;
-        if(strict&&parseFloat(cs.opacity)===0)return false;
+        if(checkOpacity&&parseFloat(cs.opacity)===0)return false;
       }
       cur=parentAcross(cur);
     }
     var r=e.getBoundingClientRect();
     if(r.width>0&&r.height>0)return true;
-    if(!strict&&(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0))return true;
+    if(d.visibilityState==='hidden'||w.innerWidth===0||w.innerHeight===0){
+      if(checkOpacity){
+        var ecs=w.getComputedStyle(e);
+        if(ecs&&ecs.overflow==='hidden'&&ecs.width==='0px'&&ecs.height==='0px')return false;
+      }
+      return true;
+    }
     return false;
   };
   var _rootsCache=null,_rootsTs=0;
@@ -596,7 +603,7 @@ function Get-YakuCopilotDomLibrary {
   var exact=function(el,list){var ls=labelsOf(el);for(var i=0;i<ls.length;i++){if(!ls[i])continue;for(var j=0;j<list.length;j++){if(ls[i].toLowerCase()===String(list[j]).toLowerCase())return ls[i];}}return null;};
   var excluded=function(el,re){if(!re)return false;var r=new RegExp(re,'i');var ls=labelsOf(el);for(var i=0;i<ls.length;i++){if(r.test(ls[i]))return true;}return false;};
   var enabled=function(el){return !el.disabled&&el.getAttribute('aria-disabled')!=='true';};
-  var clickables=function(){return all('button,a,[role="button"],[role="menuitem"]').filter(vis);};
+  var clickables=function(){return all('button,a,[role="button"],[role="menuitem"]').filter(function(e){return vis(e);});};
   var composer=function(){return first(S.composerSelectors||[]);};
   var compText=function(c){if(!c)return '';var v=(c.value!==undefined&&c.tagName==='TEXTAREA')?c.value:(c.innerText||c.textContent||'');return String(v);};
   var isUserNode=function(el){
@@ -681,7 +688,7 @@ function Get-YakuCopilotDomLibrary {
       var nl=all(gsel);
       for(var j=0;j<nl.length;j++){
         var el=nl[j];
-        if(!vis(el,true))continue;
+        if(!vis(el,'opacity'))continue;
         if(isStopBg){
           var btn=closestAcross(el,'button,[role="button"]');
           if(!btn||!exact(btn,S.stopGeneratingLabels||[]))continue;
@@ -809,29 +816,51 @@ function Get-YakuCopilotDomLibrary {
     var items=[],seen={};
     var addHit=function(h){
       if(!h||!h.kind)return;
-      var key=h.kind+'|'+h.text;
+      var src=h.source||'dom';
+      var key=h.kind+'|'+src+'|'+h.text;
       if(seen[key])return;
       seen[key]=true;
-      items.push(h);
+      items.push({kind:h.kind,text:h.text,source:src});
     };
     var capFrames=all('iframe[src*="captcha" i],iframe[src*="arkose" i],iframe[src*="turnstile" i],iframe[src*="recaptcha" i],iframe[src*="hcaptcha" i]');
-    for(var fi=0;fi<capFrames.length;fi++){if(vis(capFrames[fi])){addHit({kind:'captcha',text:'captcha_iframe'});break;}}
+    for(var fi=0;fi<capFrames.length;fi++){if(vis(capFrames[fi])){addHit({kind:'captcha',text:'captcha_iframe',source:'dom'});break;}}
     var capRe=new RegExp(cfg('captchaNoticeRegex'),'i');
     var limRe=new RegExp(cfg('limitNoticeRegex'),'i');
     var busRe=new RegExp(cfg('busyNoticeRegex'),'i');
     var errRe=new RegExp(cfg('errorNoticeRegex'),'i');
-    var classify=function(tx){
+    var classify=function(tx,src){
       if(!tx)return null;
-      if(capRe.test(tx))return {kind:'captcha',text:tx.slice(0,160)};
-      if(limRe.test(tx))return {kind:'limit',text:tx.slice(0,160)};
-      if(busRe.test(tx))return {kind:'busy',text:tx.slice(0,160)};
-      if(errRe.test(tx))return {kind:'error',text:tx.slice(0,160)};
+      if(capRe.test(tx))return {kind:'captcha',text:tx.slice(0,160),source:src};
+      if(limRe.test(tx))return {kind:'limit',text:tx.slice(0,160),source:src};
+      if(busRe.test(tx))return {kind:'busy',text:tx.slice(0,160),source:src};
+      if(errRe.test(tx))return {kind:'error',text:tx.slice(0,160),source:src};
       return null;
     };
     var comp=composer();
+    var bodySels=cfg('assistantBodySelectors')||[];
+    var bodySelStr=bodySels.join(',');
+    var aBodyNodes=[];
+    if(aNodes){
+      for(var ai=0;ai<aNodes.length;ai++){
+        var an=aNodes[ai],foundB=false;
+        if(bodySelStr){
+          try{
+            if(an.matches&&an.matches(bodySelStr)){aBodyNodes.push(an);foundB=true;}
+            else{
+              var bList=an.querySelectorAll(bodySelStr);
+              if(bList&&bList.length>0){
+                for(var bi=0;bi<bList.length;bi++){aBodyNodes.push(bList[bi]);}
+                foundB=true;
+              }
+            }
+          }catch(_){}
+        }
+        if(!foundB)aBodyNodes.push(an);
+      }
+    }
     var isExcludedNode=function(n){
       if(comp&&(n===comp||containsAcross(comp,n)||containsAcross(n,comp)))return true;
-      if(aNodes){for(var ai=0;ai<aNodes.length;ai++){if(n===aNodes[ai]||containsAcross(aNodes[ai],n)||containsAcross(n,aNodes[ai]))return true;}}
+      if(aBodyNodes.length){for(var abi=0;abi<aBodyNodes.length;abi++){if(n===aBodyNodes[abi]||containsAcross(aBodyNodes[abi],n)||containsAcross(n,aBodyNodes[abi]))return true;}}
       if(uNodes){for(var ui=0;ui<uNodes.length;ui++){if(n===uNodes[ui]||containsAcross(uNodes[ui],n)||containsAcross(n,uNodes[ui]))return true;}}
       return false;
     };
@@ -841,13 +870,13 @@ function Get-YakuCopilotDomLibrary {
       if(isExcludedNode(n))continue;
       var tx=String(n.innerText||n.textContent||'').replace(/\s+/g,' ').trim();
       if(!tx||tx.length>400||PROTO_RE.test(tx))continue;
-      var hit=classify(tx);
+      var hit=classify(tx,'dom');
       if(hit)addHit(hit);
     }
-    if(items.length===0&&replyText&&!PROTO_RE.test(replyText)){
+    if(replyText&&!PROTO_RE.test(replyText)){
       var rtx=String(replyText).replace(/\s+/g,' ').trim();
       if(rtx.length>0&&rtx.length<=400){
-        var rhit=classify(rtx);
+        var rhit=classify(rtx,'reply');
         if(rhit)addHit(rhit);
       }
     }
@@ -1259,11 +1288,37 @@ function Set-YakuCopilotPrompt {
     } finally { try { $ws.Dispose() } catch {} }
 }
 
+function Assert-YakuCopilotNoBlockingNotice {
+    # R2-01：送信前の画面に CAPTCHA や利用上限バナーが出ているときは、入力も送信も画面操作もせず即座にコード付き例外を投げる。
+    param($State)
+    if ($null -eq $State) { return }
+    $list = @()
+    if ($State.PSObject.Properties.Name -contains 'notices' -and $null -ne $State.notices) {
+        $list = @($State.notices)
+    } elseif ($State.PSObject.Properties.Name -contains 'notice' -and $null -ne $State.notice -and -not [string]::IsNullOrEmpty([string]$State.notice.kind)) {
+        $list = @($State.notice)
+    }
+    $cap = $null; $lim = $null
+    foreach ($n in $list) {
+        if ($null -eq $n) { continue }
+        $nk = [string]$n.kind
+        if ($nk -eq 'captcha' -and $null -eq $cap) { $cap = [string]$n.text }
+        elseif ($nk -eq 'limit' -and $null -eq $lim) { $lim = [string]$n.text }
+    }
+    if ($null -ne $cap) {
+        throw (New-YakuCodedException -Code 'ERR_COPILOT_CAPTCHA' -Message 'Copilot 画面でセキュリティ確認が求められています。Edge ウィンドウで手動確認してから再試行してください。' -Detail $cap)
+    }
+    if ($null -ne $lim) {
+        throw (New-YakuCodedException -Code 'ERR_COPILOT_LIMIT' -Message 'Copilot の利用上限に達したため中断しました。時間を空けてから再試行してください。' -Detail $lim)
+    }
+}
+
 function Wait-YakuCopilotReply {
     <#
       応答完了待機。終端マーカー YAKULINGO_END:<request_id> までの本文と生成停止（または本文安定 StableAcceptSeconds 秒）を待つ。
       完了判定を異常バナー判定より先に評価し、マーカー付き本文がそろっていれば busy/error は無視・limit/captcha は WARN 記録のみとする（X92-03）。
-      送信前から存在した notice（BaselineNotices）は無視し、新規出現分のみ異常扱いとする。
+      送信前から存在した notice のうち除外するのは DOM 由来の busy/error のみ（limit/captcha と応答本文由来 source='reply' は除外しない。R2-01）。
+      生成中でなく進捗なしのまま本文が IncompleteStopSeconds 秒（既定 45 秒）変わらず終端マーカーも無い場合は早期に打ち切って再試行へ回す（R2-02）。
       戻り値は Invoke-YakuMockTranslator と同一契約（終端マーカー YAKULINGO_END:<request_id> を含む生応答テキスト）。
       一時的な CDP 評価失敗は最大 MaxEvalErrors 回まで継続し、TargetId 指定時は同一タブにのみ再接続する（X92-10）。
     #>
@@ -1275,6 +1330,7 @@ function Wait-YakuCopilotReply {
         [scriptblock]$ShouldCancel = $null,
         [int]$NoStartSeconds = 60,
         [int]$StableAcceptSeconds = 30,
+        [int]$IncompleteStopSeconds = 45,
         [int]$MaxEvalErrors = 5,
         [int]$PollMs = 1000,
         [string]$SentPrompt = '',
@@ -1284,12 +1340,17 @@ function Wait-YakuCopilotReply {
     )
     $dl = New-YakuDeadline -Seconds $TimeoutSeconds
     $stable = 0; $lastLen = -1; $lastBody = ''; $bodyStableSince = $null; $bodyStableJumpBase = 0.0
+    $partialText = ''; $partialSince = $null; $partialJumpBase = 0.0
     $evalErrors = 0
     $noStartUtc = [DateTime]::UtcNow; $everStarted = $false
     $warnedCompletedNotice = @{}
     $baselineSet = @{}
     foreach ($bn in @($BaselineNotices)) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$bn)) { $baselineSet[[string]$bn] = $true }
+        $bs = [string]$bn
+        if ([string]::IsNullOrWhiteSpace($bs)) { continue }
+        if ($bs.StartsWith('busy|', [StringComparison]::Ordinal) -or $bs.StartsWith('error|', [StringComparison]::Ordinal)) {
+            $baselineSet[$bs] = $true
+        }
     }
     $noticePrio = @{ captcha = 4; limit = 3; busy = 2; error = 1 }
     $tryStop = {
@@ -1343,7 +1404,7 @@ function Wait-YakuCopilotReply {
         $hasText = [bool]$r.found -and -not [string]::IsNullOrWhiteSpace([string]$r.text)
         if ($isGen -or $hasProg -or $hasText) { $everStarted = $true }
 
-        # 新規出現した notice のみを抽出（送信前から存在した BaselineNotices は除外）
+        # 有効な notice を抽出（送信前から存在した DOM 由来の busy/error のみ基準除外。limit/captcha と source='reply' は除外しない）
         $rawNotices = @()
         if ($r.PSObject.Properties.Name -contains 'notices' -and $null -ne $r.notices) {
             $rawNotices = @($r.notices)
@@ -1355,9 +1416,10 @@ function Wait-YakuCopilotReply {
             if ($null -eq $n) { continue }
             $nk = [string]$n.kind
             $ntx = [string]$n.text
+            $nSrc = if ($n.PSObject.Properties.Name -contains 'source') { [string]$n.source } else { 'dom' }
             if ([string]::IsNullOrEmpty($nk)) { continue }
             $nKey = $nk + '|' + $ntx
-            if ($baselineSet.ContainsKey($nKey)) { continue }
+            if ($nSrc -ne 'reply' -and ($nk -eq 'busy' -or $nk -eq 'error') -and $baselineSet.ContainsKey($nKey)) { continue }
             $pr = if ($noticePrio.ContainsKey($nk)) { [int]$noticePrio[$nk] } else { 0 }
             if ($pr -gt $bestPrio) { $bestPrio = $pr; $noticeKind = $nk; $noticeText = $ntx }
         }
@@ -1368,6 +1430,7 @@ function Wait-YakuCopilotReply {
             $body = Get-YakuReplyBody -Text ([string]$r.text) -RequestId $RequestId -SentPrompt $SentPrompt
         }
         if ($null -ne $body) {
+            $partialText = ''; $partialSince = $null
             if ($noticeKind -in @('limit', 'captcha')) {
                 $wk = $noticeKind + '|' + $noticeText
                 if (-not $warnedCompletedNotice.ContainsKey($wk)) {
@@ -1409,6 +1472,23 @@ function Wait-YakuCopilotReply {
         }
         if (-not $isGen -and $noticeKind -eq 'error') {
             throw (New-YakuCodedException -Code 'ERR_COPILOT_ERROR' -Message 'Copilot 画面でエラーが表示されました。' -Detail $noticeText)
+        }
+        # 3) 途中停止の早期打ち切り（生成中でなく進捗なし・本文が IncompleteStopSeconds 秒不変・終端マーカー無し。R2-02）
+        if (-not $isGen -and -not $hasProg -and $hasText -and $IncompleteStopSeconds -gt 0) {
+            $curReplyText = [string]$r.text
+            if ($null -ne $partialSince -and [string]::Equals($curReplyText, $partialText, [StringComparison]::Ordinal)) {
+                $partialElapsed = (([DateTime]::UtcNow - $partialSince).TotalSeconds - ([double]$dl.JumpSeconds - $partialJumpBase))
+                if ($partialElapsed -ge $IncompleteStopSeconds) {
+                    Write-YakuLog ("Wait-YakuCopilotReply: incomplete reply stopped without end marker (unchangedSec=$([Math]::Round($partialElapsed,1)) len=$($curReplyText.Length))") 'WARN'
+                    throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message 'Copilot の応答が終端マーカーなしで停止しました。' -Detail 'incomplete_output_stopped')
+                }
+            } else {
+                $partialText = $curReplyText
+                $partialSince = [DateTime]::UtcNow
+                $partialJumpBase = [double]$dl.JumpSeconds
+            }
+        } else {
+            $partialText = ''; $partialSince = $null
         }
         if (-not $everStarted -and -not $isGen -and -not $hasProg -and -not $hasText -and $NoStartSeconds -gt 0) {
             $elapsed = (([DateTime]::UtcNow - $noStartUtc).TotalSeconds - [double]$dl.JumpSeconds)
@@ -1547,7 +1627,8 @@ function Invoke-YakuCopilotTurn {
         [scriptblock]$ShouldCancel = $null,
         [int]$Port = (Get-YakuCdpPort),
         [int]$NoStartSeconds = 60,
-        [int]$StableAcceptSeconds = 30
+        [int]$StableAcceptSeconds = 30,
+        [int]$IncompleteStopSeconds = 45
     )
     $sel = Get-YakuSelectors
     if (-not (Start-YakuCopilotEdge -Port $Port -Selectors $sel)) { throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message 'Copilot 用の Edge を起動できませんでした。') }
@@ -1567,33 +1648,44 @@ function Invoke-YakuCopilotTurn {
             try {
                 $st = Get-YakuCopilotPageState -WsUrl $ws -Selectors $sel
                 if ($st.signinRequired) { throw (New-YakuCodedException -Code 'ERR_COPILOT_SIGNIN_REQUIRED' -Message 'Copilot へのサインインが必要です。') }
-                if ($st.allowed -and $st.composer) { $ready = $true; break }
-            } catch { if ((Get-YakuErrorCode $_) -eq 'ERR_COPILOT_SIGNIN_REQUIRED') { throw } }
+                if ($st.allowed) {
+                    Assert-YakuCopilotNoBlockingNotice -State $st
+                    if ($st.composer) { $ready = $true; break }
+                }
+            } catch {
+                $ec = Get-YakuErrorCode $_
+                if ($ec -in @('ERR_COPILOT_SIGNIN_REQUIRED', 'ERR_COPILOT_CAPTCHA', 'ERR_COPILOT_LIMIT')) { throw }
+            }
         }
         if (-not $ready) { throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message 'Copilot 画面の読み込みが完了しませんでした。') }
+    } else {
+        # R2-01：送信前から limit/captcha が出ている場合は FreshChat を含め一切画面操作せず即座に中断する。
+        Assert-YakuCopilotNoBlockingNotice -State $st
     }
     $fresh = Invoke-YakuCopilotFreshChat -WsUrl $ws -Selectors $sel
     Write-YakuLog ("Copilot fresh chat: " + [string]$fresh.action)
-    # 入力直前の信頼オリジン再確認（TOCTOU 対策）
+    # 入力直前の信頼オリジン＋limit/captcha 再確認（TOCTOU / R2-01 対策）
     $stBefore = Get-YakuCopilotPageState -WsUrl $ws -Selectors $sel
     if ($stBefore.signinRequired) { throw (New-YakuCodedException -Code 'ERR_COPILOT_SIGNIN_REQUIRED' -Message 'Copilot へのサインインが必要です。') }
     if (-not $stBefore.allowed) { throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message '入力前に Copilot 以外の画面へ遷移したため中止しました。') }
+    Assert-YakuCopilotNoBlockingNotice -State $stBefore
     if (-not (Set-YakuCopilotPrompt -WsUrl $ws -Prompt $Prompt -Selectors $sel)) { throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message '入力欄へ文章を入れられませんでした。') }
-    # 送信直前の信頼オリジン再確認＋送信前ユーザー発言数・既存 notice 基準の記録（X92-03）
+    # 送信直前の信頼オリジン＋limit/captcha 再確認＋送信前ユーザー発言数・既存 busy/error notice 基準の記録（R2-01）
     $stSend = Get-YakuCopilotPageState -WsUrl $ws -Selectors $sel
     if ($stSend.signinRequired) { throw (New-YakuCodedException -Code 'ERR_COPILOT_SIGNIN_REQUIRED' -Message 'Copilot へのサインインが必要です。') }
     if (-not $stSend.allowed) { throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message '送信前に Copilot 以外の画面へ遷移したため中止しました。') }
+    Assert-YakuCopilotNoBlockingNotice -State $stSend
     $beforeUserTurns = if ($stSend.PSObject.Properties.Name -contains 'userTurns') { [int]$stSend.userTurns } else { -1 }
     $baselineNotices = @()
     if ($stSend.PSObject.Properties.Name -contains 'notices' -and $null -ne $stSend.notices) {
-        $baselineNotices = @($stSend.notices | Where-Object { $null -ne $_ -and -not [string]::IsNullOrEmpty([string]$_.kind) } | ForEach-Object { ([string]$_.kind) + '|' + ([string]$_.text) })
+        $baselineNotices = @($stSend.notices | Where-Object { $null -ne $_ -and ([string]$_.kind -in @('busy', 'error')) } | ForEach-Object { ([string]$_.kind) + '|' + ([string]$_.text) })
     }
     $sent = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel -VerifySend -BeforeUserTurns $beforeUserTurns -ExpectedPrompt $Prompt
     if (-not $sent.ok) {
         $msg = if (($sent.PSObject.Properties.Name -contains 'reason') -and [string]$sent.reason -eq 'send_not_confirmed') { '送信の成立を確認できませんでした。' } else { '送信ボタンが見つかりません。' }
         throw (New-YakuCodedException -Code 'ERR_COPILOT_UNREACHABLE' -Message $msg)
     }
-    return (Wait-YakuCopilotReply -WsUrl $ws -RequestId $RequestId -Selectors $sel -TimeoutSeconds $TimeoutSeconds -ShouldCancel $ShouldCancel -NoStartSeconds $NoStartSeconds -StableAcceptSeconds $StableAcceptSeconds -SentPrompt $Prompt -Port $Port -TargetId $targetId -BaselineNotices $baselineNotices)
+    return (Wait-YakuCopilotReply -WsUrl $ws -RequestId $RequestId -Selectors $sel -TimeoutSeconds $TimeoutSeconds -ShouldCancel $ShouldCancel -NoStartSeconds $NoStartSeconds -StableAcceptSeconds $StableAcceptSeconds -IncompleteStopSeconds $IncompleteStopSeconds -SentPrompt $Prompt -Port $Port -TargetId $targetId -BaselineNotices $baselineNotices)
 }
 
 function Get-YakuCopilotStatus {
@@ -1798,6 +1890,11 @@ function Invoke-YakuTranslatorTurn {
         $parsedSa = 0
         if ([int]::TryParse([string]$cfg.responseStableAcceptSeconds, [ref]$parsedSa) -and $parsedSa -ge 0) { $stableAcceptSec = $parsedSa }
     }
+    $incompleteStopSec = 45
+    if ($null -ne $cfg -and $cfg.PSObject.Properties.Name -contains 'incompleteStopTimeoutSeconds') {
+        $parsedIs = 0
+        if ([int]::TryParse([string]$cfg.incompleteStopTimeoutSeconds, [ref]$parsedIs) -and $parsedIs -ge 0) { $incompleteStopSec = $parsedIs }
+    }
     $port = Get-YakuCdpPort -Config $cfg
     $gate = $null
     if ($null -ne $Shared -and $Shared.ContainsKey('CopilotGate')) { $gate = $Shared.CopilotGate }
@@ -1807,7 +1904,7 @@ function Invoke-YakuTranslatorTurn {
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             if ($ShouldCancel -and (& $ShouldCancel)) { throw (New-YakuCodedException -Code 'ERR_JOB_CANCELLED' -Message '中断しました。') }
             try {
-                $r = Invoke-YakuCopilotTurn -Prompt $Prompt -RequestId $RequestId -TimeoutSeconds $timeout -ShouldCancel $ShouldCancel -Port $port -NoStartSeconds $noStartSec -StableAcceptSeconds $stableAcceptSec
+                $r = Invoke-YakuCopilotTurn -Prompt $Prompt -RequestId $RequestId -TimeoutSeconds $timeout -ShouldCancel $ShouldCancel -Port $port -NoStartSeconds $noStartSec -StableAcceptSeconds $stableAcceptSec -IncompleteStopSeconds $incompleteStopSec
                 if ($null -ne $Shared) { $Shared.Copilot = @{ state = 'ready'; message = '準備完了' } }
                 return $r
             } catch {
