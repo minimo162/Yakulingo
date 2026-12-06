@@ -16,10 +16,11 @@ Microsoft 365 Copilot の画面を Edge DevTools Protocol（CDP）で操作し�
 ├── current.txt            # 現行バージョン名（1行）。切替はこのファイルの書き換えのみ
 ├── 共有フォルダ配置手順.md  # 共有フォルダへの配置・更新・ロールバック手順
 ├── _docs/                 # 修正指示書・実装記録（バージョン横断で集約）
-└── V91.60/                # 現行版
-    ├── YakuLingo起動.cmd  # 保守用。共有フォルダ上で直接起動する
-    ├── YakuLingo起動.vbs
-    └── app/
+├── V91.60/                # 現行版（current.txt が指す版）
+│   ├── YakuLingo起動.cmd  # 保守用。共有フォルダ上で直接起動する
+│   ├── YakuLingo起動.vbs
+│   └── app/
+└── V92.00/                # 次世代の Excel 体裁維持特化版（試験版。current.txt は未切替。設定は user_settings.v92.json に分離）
 ```
 
 `app/` の中身:
@@ -36,7 +37,7 @@ Microsoft 365 Copilot の画面を Edge DevTools Protocol（CDP）で操作し�
 | `tools/` | エンコーディング検査・回帰テスト・パッケージ作成などの補助スクリプト |
 | `README.md` / `DESIGN.md` | 利用者・保守者向けドキュメント |
 
-利用者設定（`user_settings.json`）、自分の用語集（`glossary\`）、出力、ログ、履歴はアプリフォルダではなく `%USERPROFILE%\.yakulingo-ps\` 配下に保存されます（V91.59以降）。版を更新しても消えません。
+利用者設定（`user_settings.json`。V92.00 は `user_settings.v92.json`）、自分の用語集（`glossary\`）、出力、ログ、履歴はアプリフォルダではなく `%USERPROFILE%\.yakulingo-ps\` 配下に保存されます（V91.59以降）。版を更新しても消えません。
 
 ## バージョン運用
 
