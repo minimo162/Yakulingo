@@ -1045,6 +1045,13 @@ function Invoke-V92T6XReview {
         'focus_blocked_overlay.html' = '<html><head><meta charset="utf-8"></head><body><input id="other" type="text" value="KEEP_ME"><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:80px;">OLD</div></main><div id="overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.1);">overlay</div><script>window.__overlayClicks=0;var ov=document.getElementById("overlay");ov.addEventListener("mousedown",function(){window.__overlayClicks++;});ov.addEventListener("click",function(){window.__overlayClicks++;});var other=document.getElementById("other");other.focus();var comp=document.getElementById("m365-chat-editor-target-element");comp.focus=function(){other.focus();};comp.addEventListener("focus",function(){other.focus();});</script></body></html>'
         'temp_chat_off_banner.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="false">一時的</button></nav><div role="note">一時的なチャットを使うと履歴が残りません</div><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
         'temp_chat_stuck.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="true" disabled>一時的</button></nav><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+        'pre_limit_banner.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規">新規</button></nav><div role="alert">メッセージの利用上限に達しました。しばらく時間を空けてください。</div><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信">→</button></main></body></html>'
+        'pre_captcha.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規">新規</button></nav><iframe src="about:blank#captcha" style="width:240px;height:120px;"></iframe><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信">→</button></main></body></html>'
+        'baseline_toast_reply_limit.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">利用の上限に達しました。時間を空けてから再度お試しください。</div></div></main></body></html>'
+        'baseline_toast_reply_error.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">申し訳ありません。エラーが発生しました。</div></div></main></body></html>'
+        'hidden_zero_stop_second.html' = '<html><head><meta charset="utf-8"></head><body><script>Object.defineProperty(document,"visibilityState",{get:function(){return "hidden";},configurable:true});</script><main><button style="width:0;height:0;padding:0;border:0">ダミー1</button><button aria-label="応答を停止" style="width:0;height:0;padding:0;border:0">■</button></main></body></html>'
+        'turn_alert_outside_body.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div data-testid="markdown-reply">[[ID:1]] 途中までの訳文です</div><div role="alert">問題が発生しました。もう一度お試しください。</div></div></main></body></html>'
+        'incomplete_stopped.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div data-testid="markdown-reply">[[ID:1]] 終端マーカーなしで止まった本文</div></div></main></body></html>'
     }
     foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
 
@@ -1054,40 +1061,71 @@ function Invoke-V92T6XReview {
 
         # X92-01：3 秒を超える CDP 応答（遅延 127.0.0.1 HTTP への Page.navigate ＋ 3.6 秒 awaitPromise）とタイムアウト時のコード付き例外＋実 WS Proxy=$null
         $slowPort = Get-V92FreePort
+        $slowListener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $slowPort)
+        $slowListener.Start()
         $slowPs = [PowerShell]::Create()
         [void]$slowPs.AddScript({
-            param($port)
-            $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $port); $l.Start()
+            param($l)
+            $clients = New-Object System.Collections.Generic.List[object]
             try {
                 $dl = (Get-Date).AddSeconds(20)
-                while ((Get-Date) -lt $dl) {
-                    if (-not $l.Pending()) { Start-Sleep -Milliseconds 20; continue }
-                    $c = $l.AcceptTcpClient()
-                    try {
-                        $s = $c.GetStream(); $buf = New-Object byte[] 4096; $null = $s.Read($buf, 0, $buf.Length)
+                $served = $false
+                while ((Get-Date) -lt $dl -and -not $served) {
+                    while ($l.Pending()) {
+                        $clients.Add($l.AcceptTcpClient())
+                    }
+                    for ($ci = $clients.Count - 1; $ci -ge 0; $ci--) {
+                        $c = $clients[$ci]
+                        if (-not $c.Connected) {
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
+                        if ($c.Available -le 0) { continue }
+                        $s = $c.GetStream(); $buf = New-Object byte[] 4096
+                        $n = $s.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) {
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
+                        $reqText = [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                        if ($reqText -match '^GET\s+/favicon\.ico') {
+                            $nf = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+                            try { $s.Write($nf, 0, $nf.Length); $s.Flush() } catch {}
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
                         Start-Sleep -Milliseconds 3600
                         $body = '<html><head><meta charset="utf-8"></head><body><main id="slow">SLOW_NAV_OK</main></body></html>'
                         $bb = [Text.Encoding]::UTF8.GetBytes($body)
                         $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($bb.Length)`r`nConnection: close`r`n`r`n")
                         $s.Write($hdr, 0, $hdr.Length); $s.Write($bb, 0, $bb.Length); $s.Flush()
-                    } finally { $c.Close() }
-                    break
+                        try { $c.Close() } catch {}
+                        $clients.RemoveAt($ci)
+                        $served = $true
+                        break
+                    }
+                    if (-not $served) { Start-Sleep -Milliseconds 20 }
                 }
-            } finally { $l.Stop() }
-        }).AddArgument($slowPort)
+            } finally {
+                foreach ($c in $clients) { try { $c.Close() } catch {} }
+                try { $l.Stop() } catch {}
+            }
+        }).AddArgument($slowListener)
         $slowHandle = $slowPs.BeginInvoke()
-        Start-Sleep -Milliseconds 200
         $ws = [string]$edge.Ws
         $navSlowOk = $false; $navSlowVal = ''
         try {
             $null = Invoke-YakuCdpNavigate -WsUrl $ws -Url ("http://127.0.0.1:$slowPort/") -TimeoutSeconds 15
-            $dlSlow = (Get-Date).AddSeconds(5)
+            $dlSlow = (Get-Date).AddSeconds(8)
             while ((Get-Date) -lt $dlSlow) {
                 try { $navSlowVal = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("slow") ? document.getElementById("slow").textContent : ""') } catch {}
                 if ($navSlowVal -eq 'SLOW_NAV_OK') { $navSlowOk = $true; break }
                 Start-Sleep -Milliseconds 150
             }
-        } finally { try { $slowPs.EndInvoke($slowHandle) | Out-Null } catch {}; $slowPs.Dispose() }
+        } finally { try { $slowPs.EndInvoke($slowHandle) | Out-Null } catch {}; $slowPs.Dispose(); try { $slowListener.Stop() } catch {} }
         $eval4s = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("PROMISE_4S_OK"); }, 3600); })' -TimeoutSeconds 15)
         $toCode = ''
         try { $null = Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("LATE"); }, 8000); })' -TimeoutSeconds 2 } catch { $toCode = Get-YakuErrorCode $_ }
@@ -1164,6 +1202,85 @@ function Invoke-V92T6XReview {
         }
         $afterTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
         Assert-V92 'T6' 'X92-10：TargetId 指定時は元タブ消失を即 ERR_COPILOT_UNREACHABLE にし新規タブを作らない' ($goneCode -eq 'ERR_COPILOT_UNREACHABLE' -and $goneDetail -like 'target gone:*' -and $afterTabs -eq $beforeTabs) "code=$goneCode detail=$goneDetail tabs=$beforeTabs->$afterTabs"
+
+        # R2-01/R2-06(a)：上限バナーが送信前から見えている → 入力・送信せず ERR_COPILOT_LIMIT
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_limit_banner.html')
+        $preLimCode = ''
+        $wsForTurn = $ws
+        try {
+            & {
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'pre-lim'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/home' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                $null = Invoke-YakuCopilotTurn -Prompt 'DO_NOT_TYPE_LIMIT' -RequestId 'rPreLim' -TimeoutSeconds 10 -Port $edge.Port
+            }
+        } catch { $preLimCode = Get-YakuErrorCode $_ }
+        $preLimClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__clicks')
+        $preLimInputs = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__inputs')
+        $preLimText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
+        Assert-V92 'T6' 'R2-01/06(a)：送信前から上限バナーが見えているときは入力・送信せず即 ERR_COPILOT_LIMIT' ($preLimCode -eq 'ERR_COPILOT_LIMIT' -and $preLimClicks -eq 0 -and $preLimInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preLimText)) "code=$preLimCode clicks=$preLimClicks inputs=$preLimInputs text=[$preLimText]"
+
+        # R2-01/R2-06(b)：CAPTCHA が送信前から見えている → クリック/入力 0 回で ERR_COPILOT_CAPTCHA
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_captcha.html')
+        $preCapCode = ''
+        $wsForTurn = $ws
+        try {
+            & {
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'pre-cap'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/home' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                $null = Invoke-YakuCopilotTurn -Prompt 'DO_NOT_TYPE_CAPTCHA' -RequestId 'rPreCap' -TimeoutSeconds 10 -Port $edge.Port
+            }
+        } catch { $preCapCode = Get-YakuErrorCode $_ }
+        $preCapClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__clicks')
+        $preCapInputs = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__inputs')
+        $preCapText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
+        Assert-V92 'T6' 'R2-01/06(b)：送信前から CAPTCHA が見えているときはクリック/入力 0 回で即 ERR_COPILOT_CAPTCHA' ($preCapCode -eq 'ERR_COPILOT_CAPTCHA' -and $preCapClicks -eq 0 -and $preCapInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preCapText)) "code=$preCapCode clicks=$preCapClicks inputs=$preCapInputs text=[$preCapText]"
+
+        # R2-01/R2-06(c)：基準に無関係なエラートーストがある状態で応答本文が上限/エラー文言 → 5 秒以内に LIMIT/ERROR
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'baseline_toast_reply_limit.html')
+        $swBlLim = [Diagnostics.Stopwatch]::StartNew()
+        $blLimCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rBlLim' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 -BaselineNotices @('error|前の通信で問題が発生しました。') } catch { $blLimCode = Get-YakuErrorCode $_ }
+        $swBlLim.Stop()
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'baseline_toast_reply_error.html')
+        $swBlErr = [Diagnostics.Stopwatch]::StartNew()
+        $blErrCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rBlErr' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 -BaselineNotices @('error|前の通信で問題が発生しました。') } catch { $blErrCode = Get-YakuErrorCode $_ }
+        $swBlErr.Stop()
+        Assert-V92 'T6' 'R2-01/06(c)：基準トースト残存時でも応答本文の上限/エラー文言を 5 秒以内に ERR_COPILOT_LIMIT/ERROR で検知' ($blLimCode -eq 'ERR_COPILOT_LIMIT' -and $swBlLim.Elapsed.TotalSeconds -lt 5 -and $blErrCode -eq 'ERR_COPILOT_ERROR' -and $swBlErr.Elapsed.TotalSeconds -lt 5) "lim=$blLimCode($([Math]::Round($swBlLim.Elapsed.TotalSeconds,2))s) err=$blErrCode($([Math]::Round($swBlErr.Elapsed.TotalSeconds,2))s)"
+
+        # R2-03/R2-06(d)：visibilityState=hidden・実寸 0・停止ボタンが 2 番目以降でも stopBtn を検出
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'hidden_zero_stop_second.html')
+        $stHid = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $rpHid = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        Assert-V92 'T6' 'R2-03/06(d)：visibilityState=hidden・実寸 0・2 番目以降の停止ボタンでも stop/generating を検出' ([bool]$stHid.stop -and [bool]$stHid.generating -and [bool]$rpHid.stop -and [bool]$rpHid.generating) "stStop=$($stHid.stop) stGen=$($stHid.generating) rpStop=$($rpHid.stop) rpGen=$($rpHid.generating)"
+
+        # R2-06(e)：同一ソケットでタイムアウト後に続けて要求を出しても応答を取り違えない
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $reuseWs = Connect-YakuWebSocket -Url $ws -TimeoutSeconds 5
+        $r1Code = ''; $r2Val = ''; $r3Val = ''
+        try {
+            try { $null = Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression 'new Promise(function(r){ setTimeout(function(){ r("STALE_FIRST"); }, 1400); })' -TimeoutSeconds 1 } catch { $r1Code = Get-YakuErrorCode $_ }
+            Start-Sleep -Milliseconds 1600
+            $r2Val = [string](Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression '"FRESH_SECOND"' -TimeoutSeconds 5)
+            $r3Val = [string](Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression '"THIRD_OK"' -TimeoutSeconds 5)
+        } finally { try { $reuseWs.Dispose() } catch {} }
+        Assert-V92 'T6' 'R2-06(e)：同一ソケットでタイムアウト後に続けて要求を出しても遅延応答を取り違えない' ($r1Code -eq 'ERR_COPILOT_UNREACHABLE' -and $r2Val -eq 'FRESH_SECOND' -and $r3Val -eq 'THIRD_OK') "r1=$r1Code r2=[$r2Val] r3=[$r3Val]"
+
+        # R2-02/R2-06(f)：ターン内・本文外の role=alert を検知＆終端マーカー無し途中停止を早期打ち切り
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'turn_alert_outside_body.html')
+        $rpTurnAlert = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $swTa = [Diagnostics.Stopwatch]::StartNew()
+        $taCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rTa1' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 } catch { $taCode = Get-YakuErrorCode $_ }
+        $swTa.Stop()
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'incomplete_stopped.html')
+        $swInc = [Diagnostics.Stopwatch]::StartNew()
+        $incCode = ''; $incDetail = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rInc1' -Selectors $sel -TimeoutSeconds 12 -IncompleteStopSeconds 2 -PollMs 150 } catch { $incCode = Get-YakuErrorCode $_; $incDetail = [string]$_.Exception.Data['YakuDetail'] }
+        $swInc.Stop()
+        Assert-V92 'T6' 'R2-02/06(f)：ターン内・本文外の role=alert を検知し、終端マーカー無し途中停止を設定秒で早期打ち切り' ([string]$rpTurnAlert.notice.kind -eq 'error' -and $taCode -eq 'ERR_COPILOT_ERROR' -and $swTa.Elapsed.TotalSeconds -lt 5 -and $incCode -eq 'ERR_COPILOT_UNREACHABLE' -and $incDetail -eq 'incomplete_output_stopped' -and $swInc.Elapsed.TotalSeconds -lt 6) "taKind=$($rpTurnAlert.notice.kind) taCode=$taCode incCode=$incCode detail=$incDetail incSec=$([Math]::Round($swInc.Elapsed.TotalSeconds,2))"
     } finally { Stop-V92HeadlessEdge $edge }
 }
 
