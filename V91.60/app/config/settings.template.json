@@ -19,7 +19,7 @@
   "copilot_url": "https://m365.cloud.microsoft/chat/",
   "copilot_model": "GPT:latest,自動",
   "copilot_cdp_socket_cache_enabled": true,
-  "copilotFirstActivityTimeoutMs": 10000,
+  "copilotFirstActivityTimeoutMs": 45000,
   "diagnostics_level": "standard",
   "full_text_diagnostics_enabled": false,
   "diagnostic_retention_days": 1,

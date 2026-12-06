@@ -1,8 +1,17 @@
 ﻿# ExcelJump.ps1 — 完了画面の「Excel で開く／Excel で見る」補助（閲覧のみ。保存は一切しない）。
 
+function Assert-YakuExcelBookPath {
+    # Excel で開いてよいのは .xlsx / .xlsm のブックだけ（.exe・.lnk・.bat 等を Start-Process で実行させない）。
+    param([string]$Path)
+    $ext = [IO.Path]::GetExtension([string]$Path).ToLowerInvariant()
+    if ($ext -notin @('.xlsx', '.xlsm')) { throw (New-YakuCodedException -Code 'ERR_PATH_NOT_ALLOWED' -Message 'Excel ブック（.xlsx / .xlsm）以外は開けません。' -Detail $Path) }
+}
+
 function Open-YakuExcelPath {
     param([string]$Path, [bool]$RevealInExplorer = $false)
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { throw (New-YakuCodedException -Code 'ERR_FILE_NOT_FOUND' -Message 'ファイルが見つかりません。' -Detail $Path) }
+    # フォルダ表示（エクスプローラー）以外はブックに限る。判定は YAKULINGO_NO_SHELL_OPEN より先に行う。
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { Assert-YakuExcelBookPath -Path $Path }
     if ([string]$env:YAKULINGO_NO_SHELL_OPEN -eq '1') { return }
     if ($RevealInExplorer -or (Test-Path -LiteralPath $Path -PathType Container)) {
         if (Test-Path -LiteralPath $Path -PathType Container) { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $Path + '"') | Out-Null }
@@ -41,6 +50,7 @@ function Invoke-YakuExcelJump {
     # 保護・非表示シートやセル編集中でも 500 にせず、日本語の案内（ERR_EXCEL_JUMP_UNAVAILABLE）を返す。COM 参照は必ず解放する。
     param([string]$Path, [string]$SheetName, [string]$TargetKind = 'cell', [string]$Address)
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw (New-YakuCodedException -Code 'ERR_FILE_NOT_FOUND' -Message 'ファイルが見つかりません。' -Detail $Path) }
+    Assert-YakuExcelBookPath -Path $Path
     $full = (Resolve-Path -LiteralPath $Path).Path
     $xl = $null; $books = $null; $wb = $null; $ws = $null; $target = $null
     $failure = $null

@@ -79,7 +79,12 @@ function Get-YakuDiagnosticsLevel {
 }
 
 function Get-YakuApprovedCopilotUrls {
-    return @('https://m365.cloud.microsoft/chat/')
+    return @(
+        'https://m365.cloud.microsoft/chat/',
+        'https://m365.cloud.microsoft/home',
+        'https://copilot.cloud.microsoft/chat/',
+        'https://copilot.cloud.microsoft/home'
+    )
 }
 
 function Get-YakuSettingsSchema {
@@ -104,7 +109,7 @@ function Get-YakuSettingsSchema {
         copilot_url                       = @{ Type='enum'; Default='https://m365.cloud.microsoft/chat/'; Values=(Get-YakuApprovedCopilotUrls) }
         copilot_model                     = @{ Type='string'; Default='GPT:latest,自動'; MaxLength=300 }
         copilot_cdp_socket_cache_enabled  = @{ Type='bool'; Default=$true }
-        copilotFirstActivityTimeoutMs     = @{ Type='int';  Default=10000; Min=5000; Max=120000 }
+        copilotFirstActivityTimeoutMs     = @{ Type='int';  Default=45000; Min=5000; Max=180000 }
         copilotAnswerRatioText            = @{ Type='double'; Default=4.0; Min=0.1; Max=20.0 }
         copilotAnswerBaseText             = @{ Type='double'; Default=150.0; Min=0.0; Max=10000.0 }
         copilotAnswerRatioFile            = @{ Type='double'; Default=1.7; Min=0.1; Max=10.0 }
@@ -241,6 +246,7 @@ function Read-YakuSettings {
             $legacyCdpPortMigrated = $false
             $legacyDiagnosticsMigrated = $false
             $legacyModelMigrated = $false
+            $legacyFirstActivityMigrated = $false
             # Backward compatibility: an existing user file with only the old boolean
             # must retain full diagnostics even though the template now has standard.
             if (-not $user.Contains('diagnostics_level') -and $user.Contains('full_text_diagnostics_enabled') -and
@@ -260,26 +266,43 @@ function Read-YakuSettings {
                 $merged['copilot_model'] = 'GPT:latest,自動'
                 $legacyModelMigrated = $true
             }
-            if ($invalidKeys.Count -gt 0 -or $legacyBatchMigrated -or $legacyCdpPortMigrated -or $legacyDiagnosticsMigrated -or $legacyModelMigrated) {
-                if ($invalidKeys.Count -gt 0) {
-                    $backup = $userPath + '.invalid-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
-                    Copy-Item -LiteralPath $userPath -Destination $backup -Force
-                }
-                Write-YakuSettingsAtomic -Path $userPath -Data $merged
-                if ($invalidKeys.Count -gt 0) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog ("Invalid settings were reset. keys=" + (($invalidKeys.ToArray()) -join ',')) 'WARN' } } catch {}
-                }
-                if ($legacyBatchMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy text batch default migrated. max_chars_per_batch=1000 -> 3000' 'INFO' } } catch {}
-                }
-                if ($legacyCdpPortMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'edge_debug_port migrated 9333 -> 9433 (conflict with yakulingom365copilot)' 'INFO' } } catch {}
-                }
-                if ($legacyModelMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilot_model default migrated. -> GPT:latest,自動' 'INFO' } } catch {}
-                }
-                if ($legacyDiagnosticsMigrated) {
-                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy full-text diagnostics setting migrated. diagnosticsLevel=full' 'INFO' } } catch {}
+            if ($user.Contains('copilotFirstActivityTimeoutMs') -and [int]$merged['copilotFirstActivityTimeoutMs'] -eq 10000) {
+                $merged['copilotFirstActivityTimeoutMs'] = 45000
+                $legacyFirstActivityMigrated = $true
+            }
+            if ($invalidKeys.Count -gt 0 -or $legacyBatchMigrated -or $legacyCdpPortMigrated -or $legacyDiagnosticsMigrated -or $legacyModelMigrated -or $legacyFirstActivityMigrated) {
+                try {
+                    $attrs = [System.IO.File]::GetAttributes($userPath)
+                    if (($attrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                        throw (New-Object System.UnauthorizedAccessException("Settings file is read-only: $userPath"))
+                    }
+                    if ($invalidKeys.Count -gt 0) {
+                        $backup = $userPath + '.invalid-' + (Get-Date).ToString('yyyyMMdd-HHmmss') + '.bak'
+                        Copy-Item -LiteralPath $userPath -Destination $backup -Force
+                    }
+                    Write-YakuSettingsAtomic -Path $userPath -Data $merged
+                    if ($invalidKeys.Count -gt 0) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog ("Invalid settings were reset. keys=" + (($invalidKeys.ToArray()) -join ',')) 'WARN' } } catch {}
+                    }
+                    if ($legacyBatchMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy text batch default migrated. max_chars_per_batch=1000 -> 3000' 'INFO' } } catch {}
+                    }
+                    if ($legacyCdpPortMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'edge_debug_port migrated 9333 -> 9433 (conflict with yakulingom365copilot)' 'INFO' } } catch {}
+                    }
+                    if ($legacyModelMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilot_model default migrated. -> GPT:latest,自動' 'INFO' } } catch {}
+                    }
+                    if ($legacyDiagnosticsMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy full-text diagnostics setting migrated. diagnosticsLevel=full' 'INFO' } } catch {}
+                    }
+                    if ($legacyFirstActivityMigrated) {
+                        try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog 'Legacy copilotFirstActivityTimeoutMs default migrated. 10000 -> 45000' 'INFO' } } catch {}
+                    }
+                } catch {
+                    # R2-05: 書き戻し失敗（読み取り専用・一時ロック等）時は利用者ファイルを .invalid へ退避せず、合成済みの値で続行する。
+                    $writeErr = ([string]$_.Exception.Message) -replace '[\r\n\t]+', ' '
+                    try { if (Get-Command Write-YakuLog -ErrorAction SilentlyContinue) { Write-YakuLog "Settings migration write-back failed; continuing with merged settings without modifying user file. error=$writeErr" 'WARN' } } catch {}
                 }
             }
         } catch {
@@ -386,6 +409,17 @@ function Convert-YakuSettingsFormToHtml {
     $diagMinimalSelected = if ($diagnosticsLevel -eq 'minimal') { 'selected' } else { '' }
     $diagStandardSelected = if ($diagnosticsLevel -eq 'standard') { 'selected' } else { '' }
     $diagFullSelected = if ($diagnosticsLevel -eq 'full') { 'selected' } else { '' }
+    $currentCopilotUrl = [string]$Settings.copilot_url
+    $copilotUrlOptions = @(
+        @{ Url = 'https://m365.cloud.microsoft/chat/'; Label = 'Microsoft 365 Copilot (m365.cloud.microsoft/chat)' },
+        @{ Url = 'https://m365.cloud.microsoft/home'; Label = 'Microsoft 365 Copilot (m365.cloud.microsoft/home)' },
+        @{ Url = 'https://copilot.cloud.microsoft/chat/'; Label = 'Microsoft 365 Copilot (copilot.cloud.microsoft/chat)' },
+        @{ Url = 'https://copilot.cloud.microsoft/home'; Label = 'Microsoft 365 Copilot (copilot.cloud.microsoft/home)' }
+    ) | ForEach-Object {
+        $sel = if ([string]::Equals($currentCopilotUrl, [string]$_.Url, [System.StringComparison]::OrdinalIgnoreCase)) { ' selected' } else { '' }
+        "<option value='$(ConvertTo-YakuHtml $_.Url)'$sel>$(ConvertTo-YakuHtml $_.Label)</option>"
+    }
+    $copilotUrlOptionsHtml = ($copilotUrlOptions -join '')
     return @"
 <form class='settings-grid' data-yaku-json-post='/api/settings' data-yaku-target='#settings-result' data-yaku-settings-form='true' data-yaku-dirty='false' data-yaku-saved-diagnostics='$diagnosticsValue'>
   <input type='hidden' name='browser_display_mode' value='foreground'>
@@ -411,7 +445,7 @@ function Convert-YakuSettingsFormToHtml {
   <details class='settings-advanced'>
   <summary>詳細設定（通常は変更不要。Edgeのポート・ウィンドウサイズは次回起動から反映）</summary>
   <div class='settings-grid'>
-  <label>Copilot接続先 <select name='copilot_url'><option value='https://m365.cloud.microsoft/chat/' selected>Microsoft 365 Copilot</option></select></label>
+  <label>Copilot接続先 <select name='copilot_url'>$copilotUrlOptionsHtml</select></label>
   <label>Copilotモデル優先度(カンマ区切り・上から順に試行、GPT:latest=最新GPTを自動選択、空欄=変更しない) <input name='copilot_model' value='$(ConvertTo-YakuHtml $Settings.copilot_model)' placeholder='GPT:latest,自動'></label>
   <label>Edgeウィンドウサイズ（幅,高さ／noneで無効） <input name='edge_window_size' value='$(ConvertTo-YakuHtml $Settings.edge_window_size)' placeholder='1280,900'></label>
   <label>Edge CDPポート <input type='number' min='1024' max='65535' name='edge_debug_port' value='$(ConvertTo-YakuHtml $Settings.edge_debug_port)'></label>

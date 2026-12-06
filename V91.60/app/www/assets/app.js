@@ -76,7 +76,86 @@
     });
   }
 
+  // サーバー再起動後の古いタブは、セッショントークンが変わるため全要求が 403 になる。
+  // 入力中・表示中のものが何もなければ 1 回だけ自動で再読み込みする（sessionStorage でループ防止）。
+  // 入力中の文章・選択中のファイル・未保存の設定・翻訳中・表示中の結果があるときは自動では再読み込みせず、
+  // 利用者がコピー・退避してから［画面を再読み込み］を押せるよう案内を出してポーリングを止める。
+  var yakuAuthLost = false;
+  var YAKU_AUTH_RELOAD_KEY = 'yaku-auth-reloaded';
+  var YAKU_AUTH_LOST_MESSAGE = 'YakuLingo が再起動されたため、この画面からは操作できなくなりました。入力中の文章やテキスト翻訳の結果が必要な場合は、先にコピーしてから［画面を再読み込み］を押してください（ファイル翻訳で完了したファイルは出力フォルダーに残っています）。';
+
+  function yakuNoteResponseOk() {
+    try { sessionStorage.removeItem(YAKU_AUTH_RELOAD_KEY); } catch (ignore) {}
+  }
+
+  function yakuFieldHasValue(id) {
+    var element = document.getElementById(id);
+    return !!(element && typeof element.value === 'string' && element.value.trim());
+  }
+
+  // 再読み込みすると失われるもの（サーバーにも sessionStorage にも保存されていないもの）があるか。
+  function yakuHasUnsavedWork() {
+    if (yakuTranslating || yakuActiveJobId) return true;
+    if (yakuFieldHasValue('input-text')) return true;
+    if (yakuHasFileSource()) return true;
+    var form = yakuSettingsForm();
+    if (form && form.getAttribute('data-yaku-dirty') === 'true') return true;
+    if (yakuResultByTab.text || yakuResultByTab.file) return true;
+    var glossary = document.querySelector('form[data-yaku-glossary-add]');
+    if (glossary && Array.prototype.some.call(glossary.querySelectorAll('input[type="text"], input:not([type]), textarea'), function (el) { return !!String(el.value || '').trim(); })) return true;
+    return false;
+  }
+
+  function yakuOnAuthLost() {
+    if (yakuAuthLost) return;
+    yakuAuthLost = true;
+    window.clearTimeout(yakuPollTimer);
+    window.clearTimeout(yakuJobTimer);
+    var hadWork = yakuHasUnsavedWork();
+    var reloaded = '';
+    try { reloaded = sessionStorage.getItem(YAKU_AUTH_RELOAD_KEY) || ''; } catch (ignore) {}
+    if (!hadWork && reloaded !== '1') {
+      try { sessionStorage.setItem(YAKU_AUTH_RELOAD_KEY, '1'); window.location.reload(); return; } catch (ignore) {}
+    }
+    // 自動で再読み込みしない経路：翻訳中の表示（ボタンの「翻訳中」・結果欄の進捗）を残さない。
+    var wasTranslating = yakuTranslating;
+    yakuTranslating = false;
+    yakuActiveJobId = null;
+    yakuReady = false;
+    var result = yakuGetResultTarget();
+    if (result) {
+      var busy = result.getAttribute('aria-busy') === 'true' || !!result.querySelector('.job-progress-line');
+      result.removeAttribute('aria-busy');
+      if (wasTranslating || busy) {
+        var interruptedHtml = '<div class="alert alert-warning">YakuLingo が再起動されたため、この画面では翻訳の進み具合を確認できなくなりました。画面を再読み込みしてから、もう一度翻訳してください。</div>';
+        result.innerHTML = interruptedHtml;
+        yakuResultByTab[yakuActiveJobKind === 'file' ? 'file' : 'text'] = interruptedHtml;
+      }
+    }
+    yakuSetStatus('再読み込みが必要', 'warn');
+    yakuSetButtonEnabled(false);
+    var gate = document.getElementById('startup-gate');
+    if (gate) {
+      gate.hidden = false;
+      gate.setAttribute('data-yaku-gate', 'auth-lost');
+      gate.innerHTML = '<span>' + yakuEscape(YAKU_AUTH_LOST_MESSAGE) + '</span> <button type="button" class="secondary-button" data-yaku-reload>画面を再読み込み</button>';
+    }
+  }
+
+  function yakuCheckAuth(response) {
+    if (response.status === 403) {
+      yakuOnAuthLost();
+      var error = new Error('画面の有効期限が切れました。画面を再読み込みしてください。');
+      error.status = 403;
+      error.authLost = true;
+      error.kind = 'warning';
+      throw error;
+    }
+    if (response.ok) yakuNoteResponseOk();
+  }
+
   function yakuResponseJson(response) {
+    yakuCheckAuth(response);
     return response.json().catch(function () { return {}; }).then(function (data) {
       if (!response.ok) {
         var error = new Error(data.error || data.detail || ('HTTP ' + response.status));
@@ -102,6 +181,7 @@
   }
 
   function yakuResponseText(response) {
+    yakuCheckAuth(response);
     return response.text().then(function (text) {
       if (!response.ok) {
         var alert = yakuAlertFromHtml(text);
@@ -220,12 +300,14 @@
     var result = gate ? gate.querySelector('.reconnect-result') : null;
     button.disabled = true;
     yakuJsonPost('/api/copilot/reconnect', {}).then(function (response) {
+      yakuCheckAuth(response);
       return response.json().catch(function () { return {}; }).then(function (data) { return { ok: response.ok, data: data }; });
     }).then(function (res) {
       if (result) result.textContent = (res.data && res.data.message) || '';
       if (res.ok && gate) gate.removeAttribute('data-yaku-gate');
       yakuPollReadyState();
     }).catch(function (error) {
+      if (error && error.authLost) return;
       if (result) result.textContent = error.message;
     }).finally(function () { button.disabled = false; });
   }
@@ -242,7 +324,8 @@
     yakuFetch('/api/ready-state').then(yakuResponseJson).then(function (data) {
       yakuApplyReadyState(data);
       yakuPollTimer = window.setTimeout(yakuPollReadyState, data.canTranslate ? 5000 : 1500);
-    }).catch(function () {
+    }).catch(function (error) {
+      if (error && error.authLost) return;
       yakuSetStatus('準備中', 'warn');
       yakuSetButtonEnabled(false);
       yakuPollTimer = window.setTimeout(yakuPollReadyState, 2500);
@@ -342,6 +425,8 @@
     if (!result) return;
     result.setAttribute('aria-busy', 'true');
     result.innerHTML = yakuJobLoadingHtml(jobId, progress, detail, phase);
+    var announcer = document.getElementById('job-result-announcer');
+    if (announcer) announcer.textContent = '';
   }
 
   function yakuScrollJobResultIntoView() {
@@ -370,8 +455,14 @@
     return ['done', 'completed_with_warnings', 'error', 'failed', 'interrupted', 'cancelled'].indexOf(mode) >= 0;
   }
 
+  function yakuClearStoredJob() {
+    try { sessionStorage.removeItem('yaku-job-id'); sessionStorage.removeItem('yaku-job-kind'); } catch (ignore) {}
+  }
+
   function yakuFinishJob(data) {
     window.clearTimeout(yakuJobTimer);
+    // 終端に達したジョブは復元対象から外す（再読み込み後に存在しないジョブを照会して結果を上書きしないため）。
+    yakuClearStoredJob();
     var result = yakuGetResultTarget();
     var completedKind = yakuActiveJobKind === 'file' ? 'file' : 'text';
     var completedHtml = data && data.html ? data.html : '<div class="alert alert-warning">翻訳結果を取得できませんでした。</div>';
@@ -383,6 +474,14 @@
       result.removeAttribute('aria-busy');
       result.innerHTML = completedHtml;
       window.setTimeout(function () { yakuScrollCompletionIntoView(result); }, 0);
+    }
+    // 結果欄は live region にしない（進捗の role=status と二重に読み上げないため）。完了だけを別の status で 1 回知らせる。
+    var announcer = document.getElementById('job-result-announcer');
+    if (announcer) {
+      var mode = data && data.mode;
+      announcer.textContent = mode === 'cancelled' ? '翻訳をキャンセルしました。'
+        : (['error', 'failed', 'interrupted'].indexOf(mode) >= 0 ? '翻訳を完了できませんでした。結果欄の案内を確認してください。'
+        : (mode === 'completed_with_warnings' ? '翻訳が完了しました（確認が必要な箇所があります）。' : '翻訳が完了しました。'));
     }
     yakuSetButtonEnabled(yakuReady);
     yakuPollReadyState();
@@ -400,13 +499,16 @@
       }
       yakuJobTimer = window.setTimeout(yakuPollJobStatus, 1000);
     }).catch(function (error) {
+      if (error && error.authLost) return;
       if (error && error.status === 404) {
-        try { sessionStorage.removeItem('yaku-job-id'); sessionStorage.removeItem('yaku-job-kind'); } catch (ignore) {}
+        yakuClearStoredJob();
         yakuActiveJobId = null;
         yakuTranslating = false;
         var expired = yakuGetResultTarget();
         if (expired) {
-          var expiredHtml = '<div class="alert alert-warning">ジョブ情報の保持期間が終了しました。出力フォルダーを確認してください。</div>';
+          var expiredHtml = yakuActiveJobKind === 'file'
+            ? '<div class="alert alert-warning">ジョブ情報の保持期間が終了しました。ファイル翻訳が完了していれば、出力フォルダーに訳文ファイルが残っています。</div>'
+            : '<div class="alert alert-warning">テキスト翻訳の結果を取得できませんでした（ジョブ情報の保持期間が終了したか、YakuLingo が再起動されました）。もう一度翻訳してください。</div>';
           expired.innerHTML = expiredHtml;
           yakuResultByTab[yakuActiveJobKind] = expiredHtml;
           window.setTimeout(function () { yakuScrollCompletionIntoView(expired); }, 0);
@@ -454,6 +556,8 @@
   }
 
   function yakuShowStartError(error, fallback) {
+    // 403（再起動後の古い画面）は yakuOnAuthLost が案内と表示の後始末を済ませている。
+    if (error && error.authLost) return;
     var result = yakuGetResultTarget();
     if (result) {
       result.removeAttribute('aria-busy');
@@ -721,6 +825,7 @@
   function yakuDownload(jobId, button) {
     button.disabled = true;
     yakuFetch('/api/download?job_id=' + encodeURIComponent(jobId)).then(function (response) {
+      yakuCheckAuth(response);
       if (!response.ok) return response.text().then(function (text) { throw new Error(text || 'ダウンロードに失敗しました。'); });
       var disposition = response.headers.get('Content-Disposition') || '';
       var encodedMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
@@ -739,6 +844,7 @@
         window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
       });
     }).catch(function (error) {
+      if (error && error.authLost) return;
       window.alert(error.message || 'ダウンロードに失敗しました。');
     }).finally(function () { button.disabled = false; });
   }
@@ -750,14 +856,21 @@
       button.textContent = 'コピー済み';
       window.setTimeout(function () { button.textContent = original; }, 1400);
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done).catch(function () {});
+    var failed = function () {
+      button.textContent = 'コピーできませんでした';
+      button.setAttribute('title', '訳文を選択して Ctrl+C でコピーしてください。');
+      window.setTimeout(function () { button.textContent = original; button.removeAttribute('title'); }, 2400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done).catch(failed);
     else {
       var temp = document.createElement('textarea');
       temp.value = text;
       document.body.appendChild(temp);
       temp.select();
-      try { document.execCommand('copy'); done(); } catch (ignore) {}
+      var copied = false;
+      try { copied = document.execCommand('copy'); } catch (ignore) { copied = false; }
       temp.remove();
+      if (copied) done(); else failed();
     }
   }
 
@@ -881,6 +994,7 @@
         return;
       }
       if (element.matches('[data-yaku-reconnect]')) { yakuReconnectCopilot(element); return; }
+      if (element.matches('[data-yaku-reload]')) { window.location.reload(); return; }
       if (element.matches('[data-yaku-quit]')) { yakuQuit(element); return; }
       if (element.matches('.copy-button')) { yakuCopy(element); return; }
       if (element.matches('.cancel-button')) {
@@ -910,6 +1024,15 @@
           var note = document.createElement('div');
           note.innerHTML = html;
           holder.appendChild(note);
+        }).catch(function (error) {
+          if (error && error.authLost) return;
+          // 出力ファイルの移動・削除やジョブ保持期間切れでも、原因と次の行動を画面に出す。
+          var failedHolder = element.closest('.file-result-card') || element.parentNode;
+          var failedNote = document.createElement('div');
+          var kind = ['error', 'warning', 'info'].indexOf(error && error.kind) >= 0 ? error.kind : 'error';
+          var message = (error && error.message && !/^HTTP \d+$/.test(error.message)) ? error.message : '出力フォルダーを開けませんでした。';
+          failedNote.innerHTML = '<div class="alert alert-' + kind + '" role="alert">' + yakuEscape(message) + ' 出力ファイルを移動・削除した場合は、エクスプローラーで保存先を確認してください。</div>';
+          if (failedHolder) failedHolder.appendChild(failedNote);
         }).finally(function () { element.disabled = false; });
         return;
       }
@@ -956,6 +1079,7 @@
       };
       if (button) button.disabled = true;
       yakuJsonPost('/api/glossary/add', data).then(function (response) {
+        yakuCheckAuth(response);
         return response.text().then(function (html) { return { ok: response.ok, html: html }; });
       }).then(function (res) {
         if (res.ok && panel) {
@@ -966,6 +1090,7 @@
           result.innerHTML = res.html;
         }
       }).catch(function (error) {
+        if (error && error.authLost) return;
         if (result) result.innerHTML = '<div class="alert alert-error">' + yakuEscape(error.message) + '</div>';
       }).finally(function () { if (button) button.disabled = false; });
     });

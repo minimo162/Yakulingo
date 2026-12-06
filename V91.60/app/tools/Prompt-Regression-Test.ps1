@@ -8,6 +8,13 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# ログ（logs\yakulingo.log）や設定を実利用者のデータフォルダ（%USERPROFILE%\.yakulingo-ps）へ書かないよう、一時フォルダへ退避する。
+$script:SavedDataDir = $env:YAKULINGO_DATA_DIR
+$script:TestDataDir = Join-Path ([IO.Path]::GetTempPath()) ('yk_promptreg_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $script:TestDataDir -Force | Out-Null
+$env:YAKULINGO_DATA_DIR = $script:TestDataDir
+# 途中で例外が出ても環境変数を戻し、一時フォルダを消す（本体は字下げせずにこの try の中に置く）。
+try {
 $srcRoot = Join-Path $root 'src'
 . (Join-Path $root 'src\Paths.ps1')
 . (Join-Path $root 'src\Html.ps1')
@@ -421,3 +428,7 @@ Assert-YakuTrue -Condition ($uFull.Text.Contains('5,602 oku') -and $uFull.Text.C
 $uFullAudit = Test-YakuNumericIntegrity -SourceText $uFull.Text -TranslatedText 'Revenue was 5,602 oku. Fixed-cost improvement was 248 oku. xxx oku.' -Location 'file-regression-v9138-audit'
 Assert-YakuTrue -Condition ([bool]$uFullAudit.Ok -and [int]$uFullAudit.Checked -gt 0) -Message 'V91.38 full-width numeric audit failed'
 Write-Host 'V91.38 ratio, glossary, and full-width numeric preprocessing regression passed.' -ForegroundColor Green
+} finally {
+    $env:YAKULINGO_DATA_DIR = $script:SavedDataDir
+    try { Remove-Item -LiteralPath $script:TestDataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}

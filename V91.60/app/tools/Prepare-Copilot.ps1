@@ -142,9 +142,10 @@ try {
                     # non-conversation route; otherwise keep the old fallback.
                     $freshAfter = if ($fresh) { Get-YakuObjectPropertyValue -Object $fresh -Name 'after' -Default $null } else { $null }
                     $freshAfterReady = ($freshAfter -and (Get-YakuObjectPropertyValue -Object $freshAfter -Name 'inputReady' -Default $false) -eq $true)
+                    $freshAfterTempChat = ($freshAfter -and (Get-YakuObjectPropertyValue -Object $freshAfter -Name 'tempChatOn' -Default $false) -eq $true)
                     $freshAfterUrl = if ($freshAfter) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $freshAfter -Name 'url' -Default '') } else { '' }
                     $freshOk = ($fresh -and (Get-YakuObjectPropertyValue -Object $fresh -Name 'ok' -Default $false) -eq $true)
-                    if ($freshOk -and $freshAfterReady -and -not [string]::IsNullOrWhiteSpace($freshAfterUrl) -and $freshAfterUrl -notmatch '/(?:chat/)?conversation/') {
+                    if ($freshOk -and $freshAfterReady -and -not $freshAfterTempChat -and -not [string]::IsNullOrWhiteSpace($freshAfterUrl) -and $freshAfterUrl -notmatch '/(?:chat/)?conversation/') {
                         $freshAfterTitle = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $freshAfter -Name 'title' -Default '')
                         if (Write-YakuWarmupStatus -Mode 'ready' -Label '準備完了' -Class 'ok' -Detail $freshAfterUrl -Ready $true) {
                             Write-YakuLog "Copilot warmup ready from fresh-chat after state. url=$freshAfterUrl title=$freshAfterTitle" 'INFO'

@@ -38,6 +38,7 @@ function Get-YakuFixTypeLabel {
         'negation'  { return '否定の欠落・反転の可能性' }
         'condition' { return '条件・比較の変化の可能性' }
         'direction' { return '増減・符号の逆転の可能性' }
+        'audit_unverified' { return '監査応答未確認' }
         default     { return '内容の確認が必要' }
     }
 }
@@ -45,6 +46,9 @@ function Get-YakuFixTypeLabel {
 function Format-YakuAuditNote {
     # S4 に表示する「別パス監査からの確認依頼」。種別は日本語化し、伏せ字は実値へ戻し、内部タグ・制御記号は除去する。
     param([AllowNull()][string]$FixType, [AllowNull()][string]$Note, $Map = $null)
+    if (([string]$FixType).Trim().ToLowerInvariant() -eq 'audit_unverified') {
+        return '別パス監査の応答形式を確認できなかったため手動確認が必要です'
+    }
     $t = [string]$Note
     if ($null -ne $Map) { $t = Restore-YakuNumericMask -Text $t -Map $Map }
     $t = [regex]::Replace($t, '⟪/?s\d+⟫', '')
@@ -536,7 +540,7 @@ function Invoke-YakuFileJobRun {
     } catch {
         $code = Get-YakuErrorCode $_
         Write-YakuLog ("file job stopped. job=$JobId code=$code " + $_.Exception.Message + ' ' + $_.ScriptStackTrace) 'WARN'
-        if ($code -in @('ERR_JOB_CANCELLED', 'ERR_COPILOT_UNREACHABLE', 'ERR_COPILOT_SIGNIN_REQUIRED')) {
+        if ($code -in @('ERR_JOB_CANCELLED', 'ERR_COPILOT_UNREACHABLE', 'ERR_COPILOT_SIGNIN_REQUIRED', 'ERR_COPILOT_LIMIT', 'ERR_COPILOT_CAPTCHA', 'ERR_COPILOT_BUSY', 'ERR_COPILOT_ERROR')) {
             $job.resumable = $true
             $job.currentPreview = ''
             if ($code -ne 'ERR_JOB_CANCELLED') { $job.error = [ordered]@{ code = $code; message = [string]$_.Exception.Data['YakuMessage']; detail = [string]$_.Exception.Data['YakuDetail']; meta = @{} } }

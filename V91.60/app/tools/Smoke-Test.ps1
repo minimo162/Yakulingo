@@ -2,6 +2,13 @@
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+# ログ（logs\yakulingo.log）や設定を実利用者のデータフォルダ（%USERPROFILE%\.yakulingo-ps）へ書かないよう、一時フォルダへ退避する。
+$script:SavedDataDir = $env:YAKULINGO_DATA_DIR
+$script:TestDataDir = Join-Path ([IO.Path]::GetTempPath()) ('yk_smoke_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $script:TestDataDir -Force | Out-Null
+$env:YAKULINGO_DATA_DIR = $script:TestDataDir
+# 途中で例外が出ても環境変数を戻し、一時フォルダを消す（本体は字下げせずにこの try の中に置く）。
+try {
 
 foreach ($name in @('Paths.ps1','Runtime.ps1','Settings.ps1','Html.ps1','EdgeLaunch.ps1','CopilotClient.ps1','PromptBuilder.ps1','FileProcessors.ps1','FileTranslation.ps1','Translation.ps1')) {
     . (Join-Path $root ('src\' + $name))
@@ -114,9 +121,17 @@ try {
 }
 
 Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/chat/') -Message 'approved Copilot URL must pass'
+Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/home') -Message '/home Copilot URL must pass'
+Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/home?auth=2') -Message '/home?auth=2 Copilot URL must pass'
+Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/chat/?auth=2') -Message '/chat/?auth=2 Copilot URL must pass'
+Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://copilot.cloud.microsoft/home?auth=2') -Message 'copilot.cloud.microsoft /home?auth=2 must pass'
+Assert-Yaku -Condition (Test-YakuCopilotUrl -Url 'https://copilot.cloud.microsoft/chat/') -Message 'copilot.cloud.microsoft /chat/ must pass'
+Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/')) -Message 'bare root path must fail'
 Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'http://m365.cloud.microsoft/chat/')) -Message 'HTTP Copilot URL must fail'
 Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft.evil.example/chat/')) -Message 'lookalike host must fail'
-Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/chat/?next=https://evil.example')) -Message 'query string must fail'
+Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/chat/?next=https://evil.example')) -Message 'open-redirect query string must fail'
+Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://m365.cloud.microsoft/home?redirect=https://evil.example')) -Message 'redirect query string must fail'
+Assert-Yaku -Condition (-not (Test-YakuCopilotUrl -Url 'https://user:pass@m365.cloud.microsoft/home')) -Message 'URL with userinfo must fail'
 Assert-Yaku -Condition (Test-YakuCopilotModelLabelMatch -Label 'GPT 5.6 Think deeper' -ModelPriority @('GPT 5.6 Think deeper','Opus')) -Message 'ready-state model label must match the configured primary model'
 Assert-Yaku -Condition (-not (Test-YakuCopilotModelLabelMatch -Label '' -ModelPriority @('GPT 5.6 Think deeper'))) -Message 'missing model label must fall back to the full selector path'
 Assert-Yaku -Condition (Test-YakuCopilotModelLabelMatch -Label 'GPT 6.0 Sol' -ModelPriority @('GPT 6.0 Sol')) -Message 'GPT 6.0 Sol label must match the new primary model'
@@ -371,10 +386,10 @@ Assert-Yaku -Condition ($appJs.Contains('yakuScrollCompletionIntoView') -and $ap
 Assert-Yaku -Condition ($appJs.Contains('yakuResultByTab') -and $appJs.Contains('if (!yakuTranslating)') -and $appJs.Contains('yakuActiveJobKind')) -Message 'text and file results must be retained separately while active job progress remains shared'
 Assert-Yaku -Condition ($copilot.Contains("`$sliceLimit = if (`$firstActivitySeen) { 3 } else { 2 }")) -Message 'active response completion polling must use three-second slices'
 Assert-Yaku -Condition ($copilot.Contains("reason:'already-fresh'") -and $copilot.Contains('const seenCandidatesThisRound = new Set();')) -Message 'fresh-chat and watcher duplicate work must be eliminated'
-Assert-Yaku -Condition ($copilot.Contains('FRESH_MAIN_TEXT_MAX = 4000') -and $copilot.Contains("reason:freshVerified ? 'fresh-state-confirmed' : 'fresh-state-not-confirmed'")) -Message 'fresh-chat acceptance must reject stale main content even when response selectors report zero'
+Assert-Yaku -Condition ($copilot.Contains('FRESH_MAIN_TEXT_MAX = 4000') -and $copilot.Contains('isHomeRoute(curUrl) || mainLen <= FRESH_MAIN_TEXT_MAX') -and $copilot.Contains("reason:freshVerified ? 'fresh-state-confirmed' : 'fresh-state-not-confirmed'")) -Message 'fresh-chat acceptance must enforce the 4000-char main content guard on non-/home routes even when response selectors report zero'
 Assert-Yaku -Condition ($copilot.Contains('Copilot input diagnostic log created:') -and $copilot.Contains('full-text diagnostics disabled for this request.')) -Message 'diagnostic paths must only be reported as created when full-text diagnostics are enabled'
-Assert-Yaku -Condition ($copilot.Contains('[int]$FirstActivityTimeoutMs = 10000') -and $copilot.Contains('$silentConfirmMs = 2000') -and $settingsSource.Contains('copilotFirstActivityTimeoutMs')) -Message 'Copilot silent-start watchdog must retain the configurable ten-second default plus two-second confirmation'
-Assert-Yaku -Condition ($copilot.Contains('[data-testid="loading-message"]') -and $copilot.Contains("kind:'stop-button-visible'") -and $copilot.Contains('misdetected:true')) -Message 'thinking UI and stop-button activity must prevent a false silent-start decision'
+Assert-Yaku -Condition ($copilot.Contains('[int]$FirstActivityTimeoutMs = 45000') -and $copilot.Contains('$silentConfirmMs = 2000') -and $settingsSource.Contains('copilotFirstActivityTimeoutMs')) -Message 'Copilot silent-start watchdog must retain the configurable 45-second default plus two-second confirmation'
+Assert-Yaku -Condition ($copilot.Contains('[data-testid="loading-message"]') -and $copilot.Contains("kind:'stop-button-visible'") -and $copilot.Contains('cot-')) -Message 'thinking UI, CoT panels, and stop-button activity must prevent a false silent-start decision'
 Assert-Yaku -Condition ($copilot.Contains('Copilot fresh chat diagnostic:') -and $copilot.Contains('Copilot fresh chat accepted.') -and $copilot.Contains('beforeResponseCount=') -and $copilot.Contains('afterResponseCount=')) -Message 'fresh-chat decisions must log compact before/after evidence'
 Assert-Yaku -Condition ($translationSource.Contains('silentStartFailures') -and $translationSource.Contains('COPILOT_SILENT_START_TIMEOUT')) -Message 'text translation must retry silent start once with a new request ID'
 Assert-Yaku -Condition ($translationSource.Contains('Text glossary occurrence audit:') -and $translationSource.Contains("event = 'text-glossary-occurrence-violation'") -and $translationSource.Contains('copilot-glossary-diagnostic-')) -Message 'text glossary violations must expose safe summaries and gated full diagnostics'
@@ -397,3 +412,7 @@ foreach ($file in $psFiles) {
 }
 
 Write-Host ("V64/V65/V66/V67/V68/V69/V70/V73/V74/V75/V76/V77/V78/V79/V80/V81/V82/V83/V84/V85/V86/V87/V87.1/V88/V89/V90/V90.1/V90.2/V90.3/V90.4/V90.5/V90.6/V90.7/V90.8/V90.9/V90.9.1/V91/V91.1/V91.2 smoke tests passed: {0}" -f $script:Passed) -ForegroundColor Green
+} finally {
+    $env:YAKULINGO_DATA_DIR = $script:SavedDataDir
+    try { Remove-Item -LiteralPath $script:TestDataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+}

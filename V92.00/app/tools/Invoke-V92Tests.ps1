@@ -488,10 +488,19 @@ function Invoke-V92Raw {
         foreach ($k in $hdr.Keys) { if ($null -ne $hdr[$k]) { [void]$h.Append("${k}: $($hdr[$k])`r`n") } }
         $len = if ($null -ne $Body) { $Body.Length } else { 0 }
         [void]$h.Append("Content-Length: $len`r`nConnection: close`r`n`r`n")
-        $hb = [Text.Encoding]::UTF8.GetBytes($h.ToString()); $s.Write($hb, 0, $hb.Length)
-        if ($len -gt 0) { $s.Write($Body, 0, $Body.Length) }
+        # ヘッダーと本文は 1 回で書き込む（分けると、本文を読まずに 403 等を返したサーバーの切断が RST になり、応答を読めないことがある）。
+        $hb = [Text.Encoding]::UTF8.GetBytes($h.ToString())
+        $req = New-Object byte[] ($hb.Length + $len)
+        [Array]::Copy($hb, 0, $req, 0, $hb.Length)
+        if ($len -gt 0) { [Array]::Copy($Body, 0, $req, $hb.Length, $len) }
+        $s.Write($req, 0, $req.Length)
         $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 65536
-        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        try {
+            while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        } catch [IO.IOException] {
+            # 応答を受け取り終えた後の接続リセットは許容する（応答ヘッダーが届いていなければ失敗として扱う）。
+            if ([Text.Encoding]::UTF8.GetString($ms.ToArray()).IndexOf("`r`n`r`n") -lt 0) { throw }
+        }
         $all = $ms.ToArray()
         $text = [Text.Encoding]::UTF8.GetString($all)
         $i = $text.IndexOf("`r`n`r`n")
@@ -771,6 +780,644 @@ function Invoke-V92T6 {
         $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'signin.html')
         $st = Get-YakuCopilotPageState -WsUrl $ws -Selectors $sel
         Assert-V92 'T6' 'パスワード入力欄・アカウント選択の DOM で signin_required を判定' ([bool]$st.signinRequired -and -not [bool]$st.composer)
+    } finally { Stop-V92HeadlessEdge $edge }
+    Invoke-V92T6CopilotCompat
+}
+
+function Invoke-V92T6CopilotCompat {
+    Write-Host 'T6+ 2026-12 Copilot 互換・監査回帰検査（オフラインヘッドレス Edge＋単体）' -ForegroundColor Cyan
+    $sel = Get-YakuSelectors
+
+    # ---- C92-04 / C92-18：入力検証（短文+末尾改行OK・長文末尾欠落NG・NBSP/ゼロ幅正規化）
+    $zw = ([char]0x200B) + ([char]0x200D) + ([char]0x2060) + ([char]0xFEFF)
+    $nbsp = [char]0x00A0
+    $mShort = Test-YakuPromptMatch -Expected '1234567890' -Actual ("1234567890`n`n")
+    $longBase = ('A' * 2950) + "`nYAKULINGO_END:r1234567890"
+    $longCut = 'A' * 2950
+    $mLongCut = Test-YakuPromptMatch -Expected $longBase -Actual $longCut
+    $mNbspZw = Test-YakuPromptMatch -Expected 'Hello World' -Actual ("Hello${nbsp}${zw}World`n")
+    $normReply = ConvertFrom-YakuCopilotReplyText ("A${zw}${nbsp}B")
+    $normCompact = Get-YakuCompactText ("A${zw}${nbsp} B`r`n")
+    Assert-V92 'T6' 'C92-04/C92-18：入力検証は短文+改行OK・末尾欠落は10%差以内でもNG・NBSP/U+2060/ゼロ幅を正規化' ($mShort -and -not $mLongCut -and $mNbspZw -and $normReply -eq 'A B' -and $normCompact -eq 'AB') "short=$mShort cut=$mLongCut nbsp=$mNbspZw norm=[$normReply] compact=[$normCompact]"
+
+    # ---- C92-02：終端マーカー単独行境界・プロンプトエコー除外
+    $inlineMarker = Get-YakuReplyBody -Text 'Output YAKULINGO_END:r1 after translation' -RequestId 'r1'
+    $echoPrompt = "ABSOLUTE RULES`n1. rule`nOUTPUT FORMAT`n[[ID:1]] <text>`nAfter the last item, output this line exactly:`nYAKULINGO_END:r1"
+    $echoRes = Get-YakuReplyBody -Text $echoPrompt -RequestId 'r1'
+    $validRes = Get-YakuReplyBody -Text "[[ID:1]] Good`nYAKULINGO_END:r1" -RequestId 'r1'
+    Assert-V92 'T6' 'C92-02：終端マーカーは単独行境界のみ受理し、文中の埋め込みとプロンプトエコーを拒否' ($null -eq $inlineMarker -and $null -eq $echoRes -and $validRes -eq '[[ID:1]] Good') "inline=[$inlineMarker] echo=[$echoRes] valid=[$validRes]"
+
+    # ---- C92-07 / C92-10 / C92-11 / C92-12 / C92-14 / C92-17：単体防御
+    $freshHost = Get-YakuFreshChatUrl -CurrentUrl 'https://copilot.cloud.microsoft/home?auth=2' -Selectors $sel
+    $authExtra = (Test-YakuAuthUrl -Url 'https://login.microsoft.com/oauth2' -Selectors $sel) -and (Test-YakuAuthUrl -Url 'https://account.microsoft.com/profile' -Selectors $sel) -and (Test-YakuAuthUrl -Url 'https://account.live.com/proofs' -Selectors $sel) -and (Test-YakuAuthUrl -Url 'https://aadcdn.msauth.net/app' -Selectors $sel)
+    $saveShared = $env:YAKULINGO_SHARED_ROOT
+    $unmountedOk = $false
+    try {
+        $env:YAKULINGO_SHARED_ROOT = 'Q:\nonexistent-drive\yakulingo'
+        $s2 = Get-YakuSelectors
+        $unmountedOk = ($null -ne $s2 -and @($s2.allowedHosts).Count -ge 2)
+    } catch { $unmountedOk = $false } finally { $env:YAKULINGO_SHARED_ROOT = $saveShared }
+    $savePort = $env:YAKULINGO_CDP_PORT
+    $portOk = $false
+    try {
+        $env:YAKULINGO_CDP_PORT = 'abc'
+        $pFallback = Get-YakuCdpPort
+        $env:YAKULINGO_CDP_PORT = ''
+        $pCfg = Get-YakuCdpPort -Config ([pscustomobject]@{ cdpPort = 9555 })
+        $portOk = ($pFallback -eq 9433 -and $pCfg -eq 9555)
+    } finally { $env:YAKULINGO_CDP_PORT = $savePort }
+    $cmdOk = (Test-YakuEdgeCommandLineMatchesProfile -CommandLine 'msedge.exe --remote-debugging-port=9433 --user-data-dir="D:\work\v92\edge-profile"' -ProfileDir 'D:\work\v92\edge-profile' -Port 9433) -and -not (Test-YakuEdgeCommandLineMatchesProfile -CommandLine 'msedge.exe --remote-debugging-port=9433 --user-data-dir="D:\other\edge-profile"' -ProfileDir 'D:\work\v92\edge-profile' -Port 9433)
+    $ccSrc = [IO.File]::ReadAllText((Join-Path $AppRoot 'src\CopilotClient.ps1'))
+    $proxyBypassOk = $ccSrc.Contains('$ws.Options.Proxy = $null')
+    Assert-V92 'T6' 'C92-07/10/11/12/14/17：信頼ホスト維持・追加認証ホスト・未マウントドライブ耐性・不正ポート耐性・厳密プロファイル照合・WSプロキシ無効化' ($freshHost -eq 'https://copilot.cloud.microsoft/chat/' -and $authExtra -and $unmountedOk -and $portOk -and $cmdOk -and $proxyBypassOk) "host=$freshHost auth=$authExtra drv=$unmountedOk port=$portOk cmd=$cmdOk proxy=$proxyBypassOk"
+
+    # ---- C92-16：Pass 2 監査の FramingOk=$false は半分割リトライ後に audit_unverified で全件要確認化
+    $script:c16Calls = 0
+    $p2Res = & {
+        function Invoke-YakuTranslatorTurn {
+            param($Shared, [string]$Prompt, [string]$RequestId, [string]$Kind = 'translate', [string]$Direction = 'ja_to_en', [scriptblock]$ShouldCancel = $null)
+            $script:c16Calls++
+            return 'Sorry, I could not follow the requested format.'
+        }
+        $pairs = @(
+            [pscustomobject]@{ Id = 1; Masked = '売上高は⟦#AAA⟧ oku'; Translation = 'Revenue is ⟦#AAA⟧ oku'; StyleIds = @() },
+            [pscustomobject]@{ Id = 2; Masked = '営業利益は⟦#BBB⟧ oku'; Translation = 'OP is ⟦#BBB⟧ oku'; StyleIds = @() }
+        )
+        Invoke-YakuPass2Audit -Shared @{ UseMock = $false } -Pairs $pairs -Direction 'ja_to_en'
+    }
+    $noteUnv = Format-YakuAuditNote -FixType 'audit_unverified' -Note '別パス監査の応答形式を確認できなかったため手動確認が必要です'
+    Assert-V92 'T6' 'C92-16：Pass 2 監査の形式破損時は半分割リトライ（計 3 回）後に全項目を Flagged / audit_unverified にする' ($script:c16Calls -eq 3 -and $p2Res.ContainsKey('1') -and $p2Res.ContainsKey('2') -and [bool]$p2Res['1'].Flagged -and [string]$p2Res['1'].FixType -eq 'audit_unverified' -and [bool]$p2Res['2'].Flagged -and $noteUnv -eq '別パス監査の応答形式を確認できなかったため手動確認が必要です') "calls=$($script:c16Calls) keys=$($p2Res.Keys -join ',') note=$noteUnv"
+
+    # ---- 実ヘッドレス Edge によるオフライン DOM / CDP 結合テスト
+    $dom = Join-Path $WorkDir 't6_compat'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $rec = '<script>window.__clicks=[];document.addEventListener("click",function(e){var b=e.target.closest("button,a,[role=button]");if(b){window.__clicks.push(b.getAttribute("aria-label")||b.textContent.trim());}},true);</script>'
+    $pages = @{
+        'wait_item.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-testid="markdown-reply">[[ID:1]] Path A\\B \[note\]<br>[[ID:2]] Profit (⟦#ABC⟧) oku<br>YAKULINGO_END:reqW1</div><div data-testid="markdown-reply">   </div></main></body></html>'
+        'wait_audit.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div id="cot-1-activity-panel">12s 間の推論</div><div data-testid="markdown-reply">[[FIX:1]] type=omission || Revised text<br>YAKULINGO_END:reqA1</div><div role="toolbar"><button>コピー</button><button>高評価</button></div></div></main></body></html>'
+        'echo_only.html' = '<html><head><meta charset="utf-8"></head><body><main><article><div data-content="user-message">ABSOLUTE RULES<br>OUTPUT FORMAT<br>YAKULINGO_END:reqE1</div></article></main></body></html>'
+        'echo_and_ai.html' = '<html><head><meta charset="utf-8"></head><body><main><article><div data-content="user-message">[[ID:1]] 売上<br>YAKULINGO_END:reqE2</div><div data-content="ai-message"><div id="cot-2-activity-panel">コーディングと実行</div>[[ID:1]] Revenue<br>YAKULINGO_END:reqE2<div role="toolbar"><button>コピー</button></div></div></article></main></body></html>'
+        'beforeunload_src.html' = '<html><head><meta charset="utf-8"></head><body><button id="act">act</button><script>window.__acted=false;document.getElementById("act").addEventListener("click",function(){window.__acted=true;});window.addEventListener("beforeunload",function(e){e.preventDefault();e.returnValue="";});</script></body></html>'
+        'beforeunload_dst.html' = '<html><head><meta charset="utf-8"></head><body><main id="dst">ARRIVED</main></body></html>'
+        'hidden_ancestors.html' = '<html><head><meta charset="utf-8"></head><body><script>Object.defineProperty(document,"visibilityState",{get:function(){return "hidden";},configurable:true});</script><div style="display:none"><input type="password"><button aria-label="停止">■</button></div><div hidden><button aria-label="送信">→</button></div><div aria-hidden="true"><button aria-label="応答を停止">■</button></div><div inert><button aria-label="Send">→</button></div><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+        'send_en_dialog.html' = "<html><head><meta charset=`"utf-8`"></head><body>$rec<div role=`"dialog`"><button>送信</button><button>Send</button></div><main><div id=`"m365-chat-editor-target-element`" contenteditable=`"true`" role=`"textbox`">body</div><button aria-label=`"Send message to Copilot`" class=`"fai-SendButton`">→</button></main></body></html>"
+        'send_retry_confirm.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox">prompt body</div><button id="sb" aria-label="送信">→</button></main><script>window.__sendClicks=0;document.getElementById("sb").addEventListener("click",function(){window.__sendClicks++;if(window.__sendClicks>=2){document.getElementById("m365-chat-editor-target-element").textContent="";}});</script></body></html>'
+        'temp_chat_on.html' = "<html><head><meta charset=`"utf-8`"></head><body>$rec<nav><button aria-label=`"一時的なチャット`" aria-pressed=`"true`">一時的</button></nav><main><div id=`"m365-chat-editor-target-element`" contenteditable=`"true`" role=`"textbox`"></div></main></body></html>"
+        'new_chat_traps.html' = "<html><head><meta charset=`"utf-8`"></head><body>$rec<nav><button aria-label=`"新規`" aria-haspopup=`"menu`">新規</button><div role=`"listitem`"><button>新規</button></div><a href=`"/chats/abc1234567`">新規</a></nav><main><div data-content=`"user-message`">Q</div><div data-testid=`"markdown-reply`">A</div><div id=`"m365-chat-editor-target-element`" contenteditable=`"true`" role=`"textbox`"></div></main></body></html>"
+        'lexical_paste_block.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox">古い残骸テキスト</div></main><script>document.getElementById("m365-chat-editor-target-element").addEventListener("paste",function(e){e.preventDefault();});</script></body></html>'
+        'shadow_dom.html' = '<html><head><meta charset="utf-8"></head><body><div id="host"></div><script>window.__shadowSent=false;var sr=document.getElementById("host").attachShadow({mode:"open"});sr.innerHTML="<div id=\"m365-chat-editor-target-element\" contenteditable=\"true\" role=\"textbox\">hi</div><button aria-label=\"Send message to Copilot\">Send</button><div data-testid=\"markdown-reply\">[[ID:1]] Shadow OK<br>YAKULINGO_END:reqS1</div>";sr.querySelector("button").addEventListener("click",function(){window.__shadowSent=true;});</script></body></html>'
+        'progress_and_stop.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="cot-1-activity-panel">12s 間の推論</div><button id="stp" aria-label="応答を停止">■</button></main><script>window.__stopped=0;document.getElementById("stp").addEventListener("click",function(){window.__stopped++;});</script></body></html>'
+        'notice_limit.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div></body></html>'
+        'notice_error.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">問題が発生しました。もう一度お試しください。</div></body></html>'
+        'notice_captcha.html' = "<html><head><meta charset=`"utf-8`"></head><body>$rec<div role=`"dialog`">セキュリティ確認：人間であることを確認してください。<button>Verify</button></div></body></html>"
+        'no_start.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+    }
+    foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
+
+    $edge = Start-V92HeadlessEdge
+    try {
+        $url = { param($n) ([Uri](Join-Path $dom $n)).AbsoluteUri }
+
+        # C92-01 + C92-02：Wait-YakuCopilotReply → ConvertFrom-YakuItemResponse（末尾空ノード回避＋\\二重アンエスケープ防止）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'wait_item.html')
+        $rawW = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqW1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $parsedW = ConvertFrom-YakuItemResponse -Text $rawW -RequestId 'reqW1'
+        Assert-V92 'T6' 'C92-01/C92-02：Wait-YakuCopilotReply→ConvertFrom-YakuItemResponse 結合・末尾空ノード回避・\\ 二重アンエスケープ防止' ($parsedW.FramingOk -and $parsedW.Items['1'] -eq 'Path A\B [note]' -and $parsedW.Items['2'] -eq 'Profit (⟦#ABC⟧) oku') "framing=$($parsedW.FramingOk) 1=[$($parsedW.Items['1'])] 2=[$($parsedW.Items['2'])]"
+
+        # C92-01 + C92-02：Wait-YakuCopilotReply → ConvertFrom-YakuAuditResponse ＋ 推論パネル/ツールバー除外
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'wait_audit.html')
+        $rawA = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqA1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $parsedA = ConvertFrom-YakuAuditResponse -Text $rawA -RequestId 'reqA1'
+        Assert-V92 'T6' 'C92-01/C92-02：Wait-YakuCopilotReply→ConvertFrom-YakuAuditResponse 結合・推論パネル/ツールバー除外' ($parsedA.FramingOk -and $parsedA.Fixes.ContainsKey('1') -and $parsedA.Fixes['1'].Text -eq 'Revised text' -and $rawA -notmatch '間の推論|コピー|高評価') "framing=$($parsedA.FramingOk) raw=[$rawA]"
+
+        # C92-02：プロンプトエコー（user-message のみ／user-message+ai-message 共存・直接コンテナ除外）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'echo_only.html')
+        $reOnly = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'echo_and_ai.html')
+        $reBoth = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $parsedE = ConvertFrom-YakuItemResponse -Text ([string]$reBoth.text) -RequestId 'reqE2'
+        Assert-V92 'T6' 'C92-02：article 内 user-message のプロンプトエコーを誤一致せず、ai-message 本文のみ抽出（推論・ツールバー除外）' ((-not [bool]$reOnly.found) -and [bool]$reBoth.found -and $parsedE.FramingOk -and $parsedE.Items['1'] -eq 'Revenue' -and ([string]$reBoth.text) -notmatch 'コーディングと実行|コピー|売上') "only=$($reOnly.found) both=$($reBoth.text)"
+
+        # C92-03：beforeunload 付きページを Invoke-YakuCdpNavigate で 5 秒以内に遷移
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'beforeunload_src.html')
+        $null = Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("act").click(); true'
+        $swNav = [Diagnostics.Stopwatch]::StartNew()
+        $null = Invoke-YakuCdpNavigate -WsUrl $ws -Url (& $url 'beforeunload_dst.html') -TimeoutSeconds 10
+        $dlNav = (Get-Date).AddSeconds(5)
+        $arrived = $false
+        while ((Get-Date) -lt $dlNav) {
+            try { if ((Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("dst") ? document.getElementById("dst").textContent : ""') -eq 'ARRIVED') { $arrived = $true; break } } catch {}
+            Start-Sleep -Milliseconds 150
+        }
+        $swNav.Stop()
+        Assert-V92 'T6' 'C92-03：beforeunload ダイアログ発火ページを Page.enable＋自動承認で 5 秒以内に遷移完了' ($arrived -and $swNav.Elapsed.TotalSeconds -lt 5.5) "arrived=$arrived sec=$($swNav.Elapsed.TotalSeconds)"
+
+        # C92-05：最小化相当（visibilityState=hidden）でも非表示祖先配下の password/停止/送信を可視扱いしない
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'hidden_ancestors.html')
+        $stHid = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        Assert-V92 'T6' 'C92-05：visibilityState=hidden でも display:none/hidden/aria-hidden/inert 祖先配下を不可視判定（通常入力欄のみ検出）' ([string]::IsNullOrEmpty([string]$stHid.signinDom) -and -not [bool]$stHid.stop -and -not [bool]$stHid.send -and [bool]$stHid.composer) ("signin=$($stHid.signinDom) stop=$($stHid.stop) send=$($stHid.send) comp=$($stHid.composer)")
+
+        # C92-06：英語 UI 送信ボタン＋ダイアログ内「送信」除外＋送信成立確認と 1 回再試行
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'send_en_dialog.html')
+        $seEn = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.send(false)' -Selectors $sel
+        $clEn = Invoke-YakuCdpEval -WsUrl $ws -Expression 'JSON.stringify(window.__clicks)'
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'send_retry_confirm.html')
+        $seRetry = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel -VerifySend -ConfirmWaitMs 800
+        $retryCnt = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__sendClicks')
+        Assert-V92 'T6' 'C92-06：英語 UI 送信ボタン検出・dialog 内送信除外・1回目空振り時に 1 回再試行して送信成立確認' ([bool]$seEn.ok -and $clEn -eq '["Send message to Copilot"]' -and [bool]$seRetry.ok -and [bool]$seRetry.confirmed -and [bool]$seRetry.retried -and $retryCnt -eq 2) "en=$($seEn.label)/$clEn retry=$($seRetry.ok)/$($seRetry.confirmed)/$retryCnt"
+
+        # C92-07：一時チャット ON 非通過＋aria-haspopup / listitem / 会話リンクの「新規」除外
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_on.html')
+        $stTc = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $frTc = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.fresh(true)' -Selectors $sel
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'new_chat_traps.html')
+        $frTrap = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.fresh(false)' -Selectors $sel
+        $clTrap = Invoke-YakuCdpEval -WsUrl $ws -Expression 'JSON.stringify(window.__clicks)'
+        Assert-V92 'T6' 'C92-07：一時チャット ON は already_fresh にせず、aria-haspopup/listitem/会話リンクの「新規」を除外して navigate を選択' ([bool]$stTc.tempChatActive -and [string]$frTc.action -ne 'already_fresh' -and [string]$frTrap.action -eq 'navigate' -and $clTrap -eq '[]') "tc=$($stTc.tempChatActive)/$($frTc.action) trap=$($frTrap.action)/$clTrap"
+
+        # C92-04：paste 拒否 Lexical 相当で残骸クリア＋サロゲートペア境界跨ぎ 6100 字チャンク投入
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'lexical_paste_block.html')
+        $emoji = [char]::ConvertFromUtf32(0x1F600)
+        $bigPrompt = ('X' * 2999) + $emoji + ('Y' * 3099) + "`nYAKULINGO_END:reqBig1"
+        $setOk = Set-YakuCopilotPrompt -WsUrl $ws -Prompt $bigPrompt -Selectors $sel
+        $gotText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
+        Assert-V92 'T6' 'C92-04：paste 拒否 contenteditable で既存残骸をクリアしサロゲート境界跨ぎ 6,100 字チャンク投入が完全一致' ($setOk -and (Test-YakuPromptMatch -Expected $bigPrompt -Actual $gotText) -and -not $gotText.Contains('古い残骸')) "setOk=$setOk gotLen=$($gotText.Length)"
+
+        # C92-09：open Shadow DOM 内の composer / 送信ボタン / markdown-reply 検出
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'shadow_dom.html')
+        $stSh = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $snSh = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.send(false)' -Selectors $sel
+        $rpSh = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $shSent = [bool](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__shadowSent')
+        Assert-V92 'T6' 'C92-09：open Shadow DOM 内の入力欄・送信ボタン・応答ノードを検出・操作' ([bool]$stSh.composer -and [bool]$snSh.ok -and $shSent -and [bool]$rpSh.found -and ([string]$rpSh.text).Contains('Shadow OK')) "comp=$($stSh.composer) send=$($snSh.ok)/$shSent reply=$($rpSh.text)"
+
+        # C92-08：進捗パネル＋応答を停止検知（早期無応答誤打ち切りなし）・キャンセル時 Stop 押下・上限/エラー/CAPTCHA 分類
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'progress_and_stop.html')
+        $rpPr = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $cancelCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqP1' -Selectors $sel -TimeoutSeconds 5 -NoStartSeconds 1 -PollMs 150 -ShouldCancel { $true } } catch { $cancelCode = Get-YakuErrorCode $_ }
+        $stoppedCnt = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__stopped')
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_limit.html')
+        $limCode = ''; try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqL1' -Selectors $sel -TimeoutSeconds 5 -PollMs 150 } catch { $limCode = Get-YakuErrorCode $_ }
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_error.html')
+        $errCode = ''; try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqEr1' -Selectors $sel -TimeoutSeconds 5 -PollMs 150 } catch { $errCode = Get-YakuErrorCode $_ }
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_captcha.html')
+        $capCode = ''; try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqC1' -Selectors $sel -TimeoutSeconds 5 -PollMs 150 } catch { $capCode = Get-YakuErrorCode $_ }
+        $capClicks = Invoke-YakuCdpEval -WsUrl $ws -Expression 'JSON.stringify(window.__clicks)'
+        Assert-V92 'T6' 'C92-08：進捗パネル/応答を停止検知・キャンセル時 Stop 押下・上限/エラー/CAPTCHA 即時分類（CAPTCHA 非操作）' ([bool]$rpPr.generating -and [bool]$rpPr.progress -and $cancelCode -eq 'ERR_JOB_CANCELLED' -and $stoppedCnt -eq 1 -and $limCode -eq 'ERR_COPILOT_LIMIT' -and $errCode -eq 'ERR_COPILOT_ERROR' -and $capCode -eq 'ERR_COPILOT_CAPTCHA' -and $capClicks -eq '[]') "gen=$($rpPr.generating) prog=$($rpPr.progress) cancel=$cancelCode stop=$stoppedCnt lim=$limCode err=$errCode cap=$capCode clicks=$capClicks"
+
+        # C92-08（続）：進捗中は初動無応答で誤打ち切りせずタイムアウト時 Stop 押下／完全無応答のみ初動打ち切り／一時 CDP 失敗耐性
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'progress_and_stop.html')
+        $progToMsg = ''; try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqP2' -Selectors $sel -TimeoutSeconds 2 -NoStartSeconds 1 -PollMs 150 } catch { $progToMsg = $_.Exception.Message }
+        $progStopCnt = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__stopped')
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'no_start.html')
+        $swNs = [Diagnostics.Stopwatch]::StartNew()
+        $nsMsg = ''; try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqNS' -Selectors $sel -TimeoutSeconds 10 -NoStartSeconds 1 -PollMs 150 } catch { $nsMsg = $_.Exception.Message }
+        $swNs.Stop()
+        $script:flakyN = 0
+        $flakyOut = & {
+            function Invoke-YakuCopilotDom {
+                param([string]$WsUrl, [string]$Call, $Selectors = $null, [int]$TimeoutSeconds = 20)
+                $script:flakyN++
+                if ($script:flakyN -le 2) { throw 'transient cdp glitch' }
+                return [pscustomobject]@{ found = $true; text = "[[ID:1]] OK`nYAKULINGO_END:reqF1"; stop = $false; generating = $false; progress = $false; notice = [pscustomobject]@{ kind = ''; text = '' }; url = 'https://m365.cloud.microsoft/home'; signinDom = '' }
+            }
+            Wait-YakuCopilotReply -WsUrl 'ws://x' -RequestId 'reqF1' -Selectors $sel -TimeoutSeconds 10 -PollMs 50 -MaxEvalErrors 5
+        }
+        $legacySel = [pscustomobject]@{
+            allowedHosts = @('m365.cloud.microsoft'); allowedPathRegex = '^/(home|chat)(/.*)?$'; authHosts = @('login.microsoftonline.com')
+            composerSelectors = @('#m365-chat-editor-target-element'); newChatExactLabels = @('新しいチャット'); newChatExcludeRegex = '一時的'
+            sendButtonExactLabels = @('送信'); sendButtonExcludeRegex = 'フィードバック'; stopGeneratingLabels = @('停止')
+            assistantMessageSelectors = @("[data-content='ai-message']", "[data-testid='markdown-reply']"); userMessageSelectors = @("[data-testid='user-message']")
+            signinDomSelectors = @("input[type='password']")
+        }
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'wait_audit.html')
+        $legReply = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $legacySel
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_limit.html')
+        $legLim = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $legacySel
+        Assert-V92 'T6' 'C92-08/互換：進捗中は初動誤打ち切りせずタイムアウト時 Stop・無応答のみ早期打ち切り・一時 CDP 失敗耐性・旧 selectors.json 互換' ($progToMsg -notmatch '初動無応答' -and $progStopCnt -ge 1 -and $nsMsg -match '初動無応答' -and $swNs.Elapsed.TotalSeconds -lt 4.5 -and $flakyOut.Contains('YAKULINGO_END:reqF1') -and ([string]$legReply.text) -notmatch '間の推論|コピー' -and [string]$legLim.notice.kind -eq 'limit') "progMsg=$progToMsg stop=$progStopCnt nsMsg=$nsMsg sec=$($swNs.Elapsed.TotalSeconds) legLim=$($legLim.notice.kind)"
+    } finally { Stop-V92HeadlessEdge $edge }
+    Invoke-V92T6XReview
+}
+
+function Invoke-V92T6XReview {
+    Write-Host 'T6+ クロスレビュー（X92-01〜13）回帰検査（オフラインヘッドレス Edge＋単体）' -ForegroundColor Cyan
+    $sel = Get-YakuSelectors
+
+    # ---- X92-04：終端マーカーの軽い装飾許容・文中埋め込み拒否・別ID接頭辞拒否
+    $mDot = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4." -RequestId 'r4'
+    $mJpDot = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4。" -RequestId 'r4'
+    $mFoot1 = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4 [1]" -RequestId 'r4'
+    $mFoot2 = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r4¹" -RequestId 'r4'
+    $mQuote = Get-YakuReplyBody -Text "[[ID:1]] OK`n> 「YAKULINGO_END:r4」" -RequestId 'r4'
+    $mInline = Get-YakuReplyBody -Text 'Please output YAKULINGO_END:r4 at the end.' -RequestId 'r4'
+    $mPrefix = Get-YakuReplyBody -Text "[[ID:1]] OK`nYAKULINGO_END:r42" -RequestId 'r4'
+    Assert-V92 'T6' 'X92-04：終端マーカーは句点・注番号・引用括弧の軽い装飾を許容し、文中埋め込み・別ID接頭辞は拒否' ($mDot -eq '[[ID:1]] OK' -and $mJpDot -eq '[[ID:1]] OK' -and $mFoot1 -eq '[[ID:1]] OK' -and $mFoot2 -eq '[[ID:1]] OK' -and $mQuote -eq '[[ID:1]] OK' -and $null -eq $mInline -and $null -eq $mPrefix) "dot=[$mDot] jp=[$mJpDot] f1=[$mFoot1] f2=[$mFoot2] q=[$mQuote] inl=[$mInline] pfx=[$mPrefix]"
+
+    # ---- X92-05（単体）：送信できたが状態を読めないときは再試行しない
+    $script:xrSendCount = 0
+    $unreadableSend = & {
+        function Invoke-YakuCopilotDom {
+            param([string]$WsUrl, [string]$Call, $Selectors = $null, [int]$TimeoutSeconds = 20)
+            if ($Call -eq 'L.send(false)') {
+                $script:xrSendCount++
+                return [pscustomobject]@{ ok = $true; label = '送信'; x = 100; y = 100; inTop = $true; hitOk = $true }
+            }
+            if ($Call -eq 'L.state()') { throw 'execution context destroyed' }
+            return $null
+        }
+        Send-YakuCopilotPrompt -WsUrl 'ws://x' -Selectors $sel -VerifySend -ConfirmWaitMs 400 -ExpectedPrompt 'hello'
+    }
+    Assert-V92 'T6' 'X92-05：送信後に L.state() を読めないときは再試行せずクリック 1 回で止める' (-not [bool]$unreadableSend.ok -and -not [bool]$unreadableSend.retried -and $script:xrSendCount -eq 1) "ok=$($unreadableSend.ok) retried=$($unreadableSend.retried) calls=$($script:xrSendCount)"
+
+    # ---- X92-13：settings.default.json に noStartTimeoutSeconds・responseStableAcceptSeconds が定義されている
+    $defCfg = [IO.File]::ReadAllText((Join-Path $AppRoot 'config\settings.default.json')) | ConvertFrom-Json
+    Assert-V92 'T6' 'X92-13/02：settings.default.json に noStartTimeoutSeconds・responseStableAcceptSeconds を保持' ([int]$defCfg.noStartTimeoutSeconds -eq 60 -and [int]$defCfg.responseStableAcceptSeconds -eq 30) "noStart=$($defCfg.noStartTimeoutSeconds) stable=$($defCfg.responseStableAcceptSeconds)"
+
+    # ---- 実ヘッドレス Edge 結合テスト
+    $dom = Join-Path $WorkDir 't6_xreview'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $pages = @{
+        'gen_false_pos.html' = '<html><head><meta charset="utf-8"></head><body><script>Object.defineProperty(document,"visibilityState",{get:function(){return "hidden";},configurable:true});</script><aside class="sidebar" aria-busy="true">loading</aside><div data-state="streaming" style="opacity:0;width:40px;height:20px">hidden</div><div data-testid="loading-message" style="width:0;height:0;overflow:hidden">zero</div><main><div data-testid="markdown-reply">[[ID:1]] Revenue OK<br>YAKULINGO_END:reqG1</div><button aria-label="送信"><span class="fai-SendButton__stopBackground"></span>→</button></main></body></html>'
+        'gen_stuck_stable.html' = '<html><head><meta charset="utf-8"></head><body><main><div class="turn" aria-busy="true"><div data-testid="markdown-reply">[[ID:1]] Stable Reply<br>YAKULINGO_END:reqG2</div></div><button id="stp" aria-label="応答を停止"><span class="fai-SendButton__stopBackground"></span>■</button></main><script>window.__stpClicks=0;document.getElementById("stp").addEventListener("click",function(){window.__stpClicks++;});</script></body></html>'
+        'notice_in_reply_status.html' = '<html><head><meta charset="utf-8"></head><body><div role="status">[[ID:1]] 予算の上限に達したため調整が必要です。</div><main><div data-testid="user-message"><div role="alert">エラーが発生しました</div></div><div data-testid="markdown-reply"><div role="status">[[ID:1]] 予算の上限に達したため調整が必要です。エラーが発生しました。</div><br>YAKULINGO_END:reqN1</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"><span class="ErrorBox">問題が発生しました</span></div></main></body></html>'
+        'notice_completed_with_banner.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div><main><div data-testid="markdown-reply">[[ID:1]] Completed OK<br>YAKULINGO_END:reqN2</div></main></body></html>'
+        'notice_baseline.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert" id="oldErr">問題が発生しました。</div><main id="m"></main><script>setTimeout(function(){var d=document.createElement("div");d.setAttribute("data-testid","markdown-reply");d.innerHTML="[[ID:1]] After Baseline<br>YAKULINGO_END:reqN3";document.getElementById("m").appendChild(d);},350);</script></body></html>'
+        'send_no_stop_click.html' = '<html><head><meta charset="utf-8"></head><body><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox">different text</div><button id="actBtn" aria-label="送信">→</button></main><script>window.__sendHits=0;window.__stopHits=0;var b=document.getElementById("actBtn");b.addEventListener("click",function(){if(b.getAttribute("aria-label")==="送信"){window.__sendHits++;b.setAttribute("aria-label","応答を停止");b.textContent="■";}else{window.__stopHits++;}});</script></body></html>'
+        'focus_blocked_overlay.html' = '<html><head><meta charset="utf-8"></head><body><input id="other" type="text" value="KEEP_ME"><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:80px;">OLD</div></main><div id="overlay" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.1);">overlay</div><script>window.__overlayClicks=0;var ov=document.getElementById("overlay");ov.addEventListener("mousedown",function(){window.__overlayClicks++;});ov.addEventListener("click",function(){window.__overlayClicks++;});var other=document.getElementById("other");other.focus();var comp=document.getElementById("m365-chat-editor-target-element");comp.focus=function(){other.focus();};comp.addEventListener("focus",function(){other.focus();});</script></body></html>'
+        'temp_chat_off_banner.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="false">一時的</button></nav><div role="note">一時的なチャットを使うと履歴が残りません</div><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+        'temp_chat_stuck.html' = '<html><head><meta charset="utf-8"></head><body><nav><button aria-label="一時的なチャット" aria-pressed="true" disabled>一時的</button></nav><main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></main></body></html>'
+        'pre_limit_banner.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;window.__sendClicks=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規" onclick="var u=document.querySelector(''[data-testid=user-message]'');if(u){u.parentNode.removeChild(u);}">新規</button></nav><div role="alert">メッセージの利用上限に達しました。しばらく時間を空けてください。</div><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信" onclick="window.__sendClicks++;">→</button></main></body></html>'
+        'pre_captcha.html' = '<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script><nav><button aria-label="新規">新規</button></nav><iframe src="about:blank#captcha" style="width:240px;height:120px;"></iframe><main><div data-testid="user-message">前の質問</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:60px;"></div><button aria-label="送信">→</button></main></body></html>'
+        'baseline_toast_reply_limit.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">利用の上限に達しました。時間を空けてから再度お試しください。</div></div></main></body></html>'
+        'baseline_toast_reply_error.html' = '<html><head><meta charset="utf-8"></head><body><div role="alert">前の通信で問題が発生しました。</div><main><div data-content="ai-message"><div data-testid="markdown-reply">申し訳ありません。エラーが発生しました。</div></div></main></body></html>'
+        'hidden_zero_stop_second.html' = '<html><head><meta charset="utf-8"></head><body><script>Object.defineProperty(document,"visibilityState",{get:function(){return "hidden";},configurable:true});</script><main><button style="width:0;height:0;padding:0;border:0">ダミー1</button><button aria-label="応答を停止" style="width:0;height:0;padding:0;border:0">■</button></main></body></html>'
+        'turn_alert_outside_body.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div data-testid="markdown-reply">[[ID:1]] 途中までの訳文です</div><div role="alert">問題が発生しました。もう一度お試しください。</div></div></main></body></html>'
+        'incomplete_stopped.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div data-testid="markdown-reply">[[ID:1]] 終端マーカーなしで止まった本文</div></div></main></body></html>'
+    }
+    foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
+
+    $edge = Start-V92HeadlessEdge
+    try {
+        $url = { param($n) ([Uri](Join-Path $dom $n)).AbsoluteUri }
+
+        # X92-01：3 秒を超える CDP 応答（遅延 127.0.0.1 HTTP への Page.navigate ＋ 3.6 秒 awaitPromise）とタイムアウト時のコード付き例外＋実 WS Proxy=$null
+        $slowPort = Get-V92FreePort
+        $slowListener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $slowPort)
+        $slowListener.Start()
+        $slowPs = [PowerShell]::Create()
+        [void]$slowPs.AddScript({
+            param($l)
+            $clients = New-Object System.Collections.Generic.List[object]
+            try {
+                $dl = (Get-Date).AddSeconds(20)
+                $served = $false
+                while ((Get-Date) -lt $dl -and -not $served) {
+                    while ($l.Pending()) {
+                        $clients.Add($l.AcceptTcpClient())
+                    }
+                    for ($ci = $clients.Count - 1; $ci -ge 0; $ci--) {
+                        $c = $clients[$ci]
+                        if (-not $c.Connected) {
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
+                        if ($c.Available -le 0) { continue }
+                        $s = $c.GetStream(); $buf = New-Object byte[] 4096
+                        $n = $s.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) {
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
+                        $reqText = [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                        if ($reqText -match '^GET\s+/favicon\.ico') {
+                            $nf = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+                            try { $s.Write($nf, 0, $nf.Length); $s.Flush() } catch {}
+                            try { $c.Close() } catch {}
+                            $clients.RemoveAt($ci)
+                            continue
+                        }
+                        Start-Sleep -Milliseconds 3600
+                        $body = '<html><head><meta charset="utf-8"></head><body><main id="slow">SLOW_NAV_OK</main></body></html>'
+                        $bb = [Text.Encoding]::UTF8.GetBytes($body)
+                        $hdr = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($bb.Length)`r`nConnection: close`r`n`r`n")
+                        $s.Write($hdr, 0, $hdr.Length); $s.Write($bb, 0, $bb.Length); $s.Flush()
+                        try { $c.Close() } catch {}
+                        $clients.RemoveAt($ci)
+                        $served = $true
+                        break
+                    }
+                    if (-not $served) { Start-Sleep -Milliseconds 20 }
+                }
+            } finally {
+                foreach ($c in $clients) { try { $c.Close() } catch {} }
+                try { $l.Stop() } catch {}
+            }
+        }).AddArgument($slowListener)
+        $slowHandle = $slowPs.BeginInvoke()
+        $ws = [string]$edge.Ws
+        $navSlowOk = $false; $navSlowVal = ''
+        try {
+            $null = Invoke-YakuCdpNavigate -WsUrl $ws -Url ("http://127.0.0.1:$slowPort/") -TimeoutSeconds 15
+            $dlSlow = (Get-Date).AddSeconds(8)
+            while ((Get-Date) -lt $dlSlow) {
+                try { $navSlowVal = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("slow") ? document.getElementById("slow").textContent : ""') } catch {}
+                if ($navSlowVal -eq 'SLOW_NAV_OK') { $navSlowOk = $true; break }
+                Start-Sleep -Milliseconds 150
+            }
+        } finally { try { $slowPs.EndInvoke($slowHandle) | Out-Null } catch {}; $slowPs.Dispose(); try { $slowListener.Stop() } catch {} }
+        $eval4s = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("PROMISE_4S_OK"); }, 3600); })' -TimeoutSeconds 15)
+        $toCode = ''
+        try { $null = Invoke-YakuCdpEval -WsUrl $ws -Expression 'new Promise(function(r){ setTimeout(function(){ r("LATE"); }, 8000); })' -TimeoutSeconds 2 } catch { $toCode = Get-YakuErrorCode $_ }
+        $wsProxyNull = $false
+        $cws = Connect-YakuWebSocket -Url $ws -TimeoutSeconds 5
+        try { $wsProxyNull = ($null -eq $cws.Options.Proxy) } finally { try { $cws.Dispose() } catch {} }
+        Assert-V92 'T6' 'X92-01：3 秒超の Page.navigate・awaitPromise が Aborted せず完了し、タイムアウト時は ERR_COPILOT_UNREACHABLE・WS Proxy=$null' ($navSlowOk -and $eval4s -eq 'PROMISE_4S_OK' -and $toCode -eq 'ERR_COPILOT_UNREACHABLE' -and $wsProxyNull) "nav=$navSlowOk($navSlowVal) eval4s=$eval4s toCode=$toCode proxyNull=$wsProxyNull"
+
+        # X92-02：待機中 stopBackground・外部 aria-busy・opacity:0・実寸 0 で誤検知しない／生成中固着でも安定 N 秒で受理
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'gen_false_pos.html')
+        $rpFp = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $rawFp = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqG1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'gen_stuck_stable.html')
+        $rpStuck = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $swSt = [Diagnostics.Stopwatch]::StartNew()
+        $rawStuck = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqG2' -Selectors $sel -TimeoutSeconds 12 -StableAcceptSeconds 2 -PollMs 200
+        $swSt.Stop()
+        Assert-V92 'T6' 'X92-02：待機中 stopBackground・無関係 aria-busy・opacity:0・実寸 0 を生成中誤検知せず、生成中固着でも本文安定で受理' ((-not [bool]$rpFp.generating) -and $rawFp.Contains('Revenue OK') -and [bool]$rpStuck.generating -and $rawStuck.Contains('Stable Reply') -and $swSt.Elapsed.TotalSeconds -lt 8) "fpGen=$($rpFp.generating) stuckGen=$($rpStuck.generating) sec=$($swSt.Elapsed.TotalSeconds)"
+
+        # X92-03：role=status/本文/入力欄内の「上限に達し」「エラーが発生しました」を誤検知しない・完了済みなら外部バナーより優先・送信前 baseline notice を無視
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_in_reply_status.html')
+        $rpN1 = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $rawN1 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN1' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_completed_with_banner.html')
+        $rawN2 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN2' -Selectors $sel -TimeoutSeconds 10 -PollMs 150
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'notice_baseline.html')
+        $rawN3 = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'reqN3' -Selectors $sel -TimeoutSeconds 10 -PollMs 150 -BaselineNotices @('error|問題が発生しました。')
+        Assert-V92 'T6' 'X92-03：role=status・応答/ユーザー/入力欄内の異常語句を無視し、完了済み応答は外部バナーに優先・送信前既存 notice を無視' ([string]$rpN1.notice.kind -eq '' -and $rawN1.Contains('予算の上限に達したため') -and $rawN2.Contains('Completed OK') -and $rawN3.Contains('After Baseline')) "n1Kind=$($rpN1.notice.kind) n1Ok=$($rawN1.Contains('予算の上限')) n2Ok=$($rawN2.Contains('Completed OK')) n3Ok=$($rawN3.Contains('After Baseline'))"
+
+        # X92-05（実 Edge）：入力欄不一致かつ送信→停止へ切替済みなら再試行せず停止ボタンを押さない
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'send_no_stop_click.html')
+        $seSafe = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel -VerifySend -ConfirmWaitMs 500 -ExpectedPrompt 'expected prompt'
+        $stopHits = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__stopHits')
+        $sendHits = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__sendHits')
+        Assert-V92 'T6' 'X92-05：送信ボタンが停止へ変化・入力欄不一致時は再試行せず停止ボタンを誤クリックしない' (-not [bool]$seSafe.retried -and $sendHits -eq 1 -and $stopHits -eq 0) "ok=$($seSafe.ok) retried=$($seSafe.retried) send=$sendHits stop=$stopHits"
+
+        # X92-06：フォーカス獲得不能＋オーバーレイ被覆時は座標クリック・消去キー・insertText を一切送らず失敗を返す
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'focus_blocked_overlay.html')
+        $setBlocked = Set-YakuCopilotPrompt -WsUrl $ws -Prompt 'SHOULD_NOT_LEAK' -Selectors $sel
+        $otherVal = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("other").value')
+        $ovClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__overlayClicks')
+        Assert-V92 'T6' 'X92-06：フォーカス未確立・オーバーレイ重畳時は座標クリック・消去キー・insertText を送らず失敗を返す' (-not $setBlocked -and $otherVal -eq 'KEEP_ME' -and $ovClicks -eq 0) "set=$setBlocked other=[$otherVal] ovClicks=$ovClicks"
+
+        # X92-08：一時チャットトグル未押下なら説明バナーを無視／遷移後も ON のままなら専用メッセージで停止
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $stTcOff = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $frTcOff = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.fresh(true)' -Selectors $sel
+        $stuckUrl = & $url 'temp_chat_stuck.html'
+        $ws = Get-V92EdgePage -Edge $edge -Url $stuckUrl
+        $selStuck = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selStuck.entryUrl = $stuckUrl
+        $tcErrMsg = ''; $tcErrCode = ''
+        try { $null = Invoke-YakuCopilotFreshChat -WsUrl $ws -Selectors $selStuck -NavWaitSeconds 2 } catch { $tcErrCode = Get-YakuErrorCode $_; $tcErrMsg = $_.Exception.Message }
+        Assert-V92 'T6' 'X92-08：未押下トグルがあれば説明バナーを無視して already_fresh／遷移後も一時チャット ON 維持時は専用メッセージ' ((-not [bool]$stTcOff.tempChatActive) -and [string]$frTcOff.action -eq 'already_fresh' -and $tcErrCode -eq 'ERR_COPILOT_UNREACHABLE' -and $tcErrMsg -match '一時的なチャット' -and $tcErrMsg -match 'オフ') "off=$($stTcOff.tempChatActive)/$($frTcOff.action) code=$tcErrCode msg=$tcErrMsg"
+
+        # X92-09：DOM ライブラリキャッシュキーに JS 本体ハッシュを含み、旧 JS キャッシュを上書き更新する
+        $libSrc = Get-YakuCopilotDomLibrary -Selectors $sel
+        $mVer = [regex]::Match($libSrc, '"__v":"(v3:[0-9a-f]{16}:[0-9a-f]{16})"')
+        $selHashOnly = if ($mVer.Success) { $mVer.Groups[1].Value.Split(':')[2] } else { '' }
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $null = Invoke-YakuCdpEval -WsUrl $ws -Expression ("window.__yakuDom={v:'v3:0000000000000000:" + $selHashOnly + "',state:function(){return {stale:true};}}; true")
+        $stFreshLib = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $notStale = -not ($stFreshLib.PSObject.Properties.Name -contains 'stale') -and [bool]$stFreshLib.composer
+        Assert-V92 'T6' 'X92-09：DOM ライブラリ __v に JS 本体ハッシュを含み、同一 selectors でも旧 JS キャッシュを無効化する' ($mVer.Success -and $notStale) "ver=$($mVer.Groups[1].Value) notStale=$notStale"
+
+        # X92-10：TargetId 固定再接続は元タブ消失時に新タブを作らず即 ERR_COPILOT_UNREACHABLE で終了
+        $beforeTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
+        $goneCode = ''; $goneDetail = ''
+        try {
+            $null = Wait-YakuCopilotReply -WsUrl 'ws://127.0.0.1:1/bad' -RequestId 'rT10' -Selectors $sel -TimeoutSeconds 10 -PollMs 100 -MaxEvalErrors 5 -Port $edge.Port -TargetId 'NONEXISTENT_TARGET_ID'
+        } catch {
+            $goneCode = Get-YakuErrorCode $_
+            $goneDetail = [string]$_.Exception.Data['YakuDetail']
+        }
+        $afterTabs = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { Test-YakuUserPageTarget -Target $_ }).Count
+        Assert-V92 'T6' 'X92-10：TargetId 指定時は元タブ消失を即 ERR_COPILOT_UNREACHABLE にし新規タブを作らない' ($goneCode -eq 'ERR_COPILOT_UNREACHABLE' -and $goneDetail -like 'target gone:*' -and $afterTabs -eq $beforeTabs) "code=$goneCode detail=$goneDetail tabs=$beforeTabs->$afterTabs"
+
+        # R2-01/R2-06(a)＋R3-01：会話の外に上限バナー → 新しいチャットを開いた後（会話 0 件）の確認で、入力・送信せず ERR_COPILOT_LIMIT
+        # （R3-01 の設計変更により、新規チャット確立前は上限を判定しない。「新規」クリック 1 回のみ許容）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_limit_banner.html')
+        $preLimCode = ''
+        $wsForTurn = $ws
+        $selTurnLocal = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selTurnLocal.entryUrl = (& $url 'temp_chat_off_banner.html')
+        try {
+            & {
+                function Get-YakuSelectors { return $selTurnLocal }
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'pre-lim'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/home' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                $null = Invoke-YakuCopilotTurn -Prompt 'DO_NOT_TYPE_LIMIT' -RequestId 'rPreLim' -TimeoutSeconds 10 -Port $edge.Port
+            }
+        } catch { $preLimCode = Get-YakuErrorCode $_ }
+        $preLimClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__clicks')
+        $preLimSends = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__sendClicks')
+        $preLimInputs = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__inputs')
+        $preLimText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
+        Assert-V92 'T6' 'R2-01/06(a)・R3-01(2)：新しいチャット確立後の空画面に上限バナー → 入力・送信 0 回で ERR_COPILOT_LIMIT（クリックは「新規」1 回のみ）' ($preLimCode -eq 'ERR_COPILOT_LIMIT' -and $preLimClicks -eq 1 -and $preLimSends -eq 0 -and $preLimInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preLimText)) "code=$preLimCode clicks=$preLimClicks sends=$preLimSends inputs=$preLimInputs text=[$preLimText]"
+
+        # R2-01/R2-06(b)：CAPTCHA が送信前から見えている → クリック/入力 0 回で ERR_COPILOT_CAPTCHA
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'pre_captcha.html')
+        $preCapCode = ''
+        $wsForTurn = $ws
+        try {
+            & {
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'pre-cap'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/home' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                $null = Invoke-YakuCopilotTurn -Prompt 'DO_NOT_TYPE_CAPTCHA' -RequestId 'rPreCap' -TimeoutSeconds 10 -Port $edge.Port
+            }
+        } catch { $preCapCode = Get-YakuErrorCode $_ }
+        $preCapClicks = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__clicks')
+        $preCapInputs = [int](Invoke-YakuCdpEval -WsUrl $ws -Expression 'window.__inputs')
+        $preCapText = [string](Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readText()' -Selectors $sel)
+        Assert-V92 'T6' 'R2-01/06(b)：送信前から CAPTCHA が見えているときはクリック/入力 0 回で即 ERR_COPILOT_CAPTCHA' ($preCapCode -eq 'ERR_COPILOT_CAPTCHA' -and $preCapClicks -eq 0 -and $preCapInputs -eq 0 -and [string]::IsNullOrWhiteSpace($preCapText)) "code=$preCapCode clicks=$preCapClicks inputs=$preCapInputs text=[$preCapText]"
+
+        # R2-01/R2-06(c)：基準に無関係なエラートーストがある状態で応答本文が上限/エラー文言 → 5 秒以内に LIMIT/ERROR
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'baseline_toast_reply_limit.html')
+        $swBlLim = [Diagnostics.Stopwatch]::StartNew()
+        $blLimCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rBlLim' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 -BaselineNotices @('error|前の通信で問題が発生しました。') } catch { $blLimCode = Get-YakuErrorCode $_ }
+        $swBlLim.Stop()
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'baseline_toast_reply_error.html')
+        $swBlErr = [Diagnostics.Stopwatch]::StartNew()
+        $blErrCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rBlErr' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 -BaselineNotices @('error|前の通信で問題が発生しました。') } catch { $blErrCode = Get-YakuErrorCode $_ }
+        $swBlErr.Stop()
+        Assert-V92 'T6' 'R2-01/06(c)：基準トースト残存時でも応答本文の上限/エラー文言を 5 秒以内に ERR_COPILOT_LIMIT/ERROR で検知' ($blLimCode -eq 'ERR_COPILOT_LIMIT' -and $swBlLim.Elapsed.TotalSeconds -lt 5 -and $blErrCode -eq 'ERR_COPILOT_ERROR' -and $swBlErr.Elapsed.TotalSeconds -lt 5) "lim=$blLimCode($([Math]::Round($swBlLim.Elapsed.TotalSeconds,2))s) err=$blErrCode($([Math]::Round($swBlErr.Elapsed.TotalSeconds,2))s)"
+
+        # R2-03/R2-06(d)：visibilityState=hidden・実寸 0・停止ボタンが 2 番目以降でも stopBtn を検出
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'hidden_zero_stop_second.html')
+        $stHid = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $rpHid = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        Assert-V92 'T6' 'R2-03/06(d)：visibilityState=hidden・実寸 0・2 番目以降の停止ボタンでも stop/generating を検出' ([bool]$stHid.stop -and [bool]$stHid.generating -and [bool]$rpHid.stop -and [bool]$rpHid.generating) "stStop=$($stHid.stop) stGen=$($stHid.generating) rpStop=$($rpHid.stop) rpGen=$($rpHid.generating)"
+
+        # R2-06(e)：同一ソケットでタイムアウト後に続けて要求を出しても応答を取り違えない
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'temp_chat_off_banner.html')
+        $reuseWs = Connect-YakuWebSocket -Url $ws -TimeoutSeconds 5
+        $r1Code = ''; $r2Val = ''; $r3Val = ''
+        try {
+            try { $null = Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression 'new Promise(function(r){ setTimeout(function(){ r("STALE_FIRST"); }, 1400); })' -TimeoutSeconds 1 } catch { $r1Code = Get-YakuErrorCode $_ }
+            Start-Sleep -Milliseconds 1600
+            $r2Val = [string](Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression '"FRESH_SECOND"' -TimeoutSeconds 5)
+            $r3Val = [string](Invoke-YakuCdpEvalOnSocket -WebSocket $reuseWs -Expression '"THIRD_OK"' -TimeoutSeconds 5)
+        } finally { try { $reuseWs.Dispose() } catch {} }
+        Assert-V92 'T6' 'R2-06(e)：同一ソケットでタイムアウト後に続けて要求を出しても遅延応答を取り違えない' ($r1Code -eq 'ERR_COPILOT_UNREACHABLE' -and $r2Val -eq 'FRESH_SECOND' -and $r3Val -eq 'THIRD_OK') "r1=$r1Code r2=[$r2Val] r3=[$r3Val]"
+
+        # R2-02/R2-06(f)：ターン内・本文外の role=alert を検知＆終端マーカー無し途中停止を早期打ち切り
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'turn_alert_outside_body.html')
+        $rpTurnAlert = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $swTa = [Diagnostics.Stopwatch]::StartNew()
+        $taCode = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rTa1' -Selectors $sel -TimeoutSeconds 12 -PollMs 150 } catch { $taCode = Get-YakuErrorCode $_ }
+        $swTa.Stop()
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'incomplete_stopped.html')
+        $swInc = [Diagnostics.Stopwatch]::StartNew()
+        $incCode = ''; $incDetail = ''
+        try { $null = Wait-YakuCopilotReply -WsUrl $ws -RequestId 'rInc1' -Selectors $sel -TimeoutSeconds 12 -IncompleteStopSeconds 2 -PollMs 150 } catch { $incCode = Get-YakuErrorCode $_; $incDetail = [string]$_.Exception.Data['YakuDetail'] }
+        $swInc.Stop()
+        Assert-V92 'T6' 'R2-02/06(f)：ターン内・本文外の role=alert を検知し、終端マーカー無し途中停止を設定秒で早期打ち切り' ([string]$rpTurnAlert.notice.kind -eq 'error' -and $taCode -eq 'ERR_COPILOT_ERROR' -and $swTa.Elapsed.TotalSeconds -lt 5 -and $incCode -eq 'ERR_COPILOT_UNREACHABLE' -and $incDetail -eq 'incomplete_output_stopped' -and $swInc.Elapsed.TotalSeconds -lt 6) "taKind=$($rpTurnAlert.notice.kind) taCode=$taCode incCode=$incCode detail=$incDetail incSec=$([Math]::Round($swInc.Elapsed.TotalSeconds,2))"
+    } finally { Stop-V92HeadlessEdge $edge }
+    Invoke-V92T6Round3
+}
+
+function Invoke-V92T6Round3 {
+    Write-Host 'T6+ R3 回帰：送信前ゲートの順序・上限の正規表現・推論パネル除外（R3-01/03/06）' -ForegroundColor Cyan
+    $sel = Get-YakuSelectors
+
+    # ---- B：上限の正規表現は「達した」意味だけに一致し、selectors.json と JS 既定値（旧 selectors.json 互換）を揃える
+    $libSrc = Get-YakuCopilotDomLibrary -Selectors $sel
+    $mDef = [regex]::Match($libSrc, 'limitNoticeRegex:"([^"]+)"')
+    $defRe = if ($mDef.Success) { $mDef.Groups[1].Value } else { '' }
+    $jsonRe = [string]$sel.limitNoticeRegex
+    $hitTexts = @('メッセージの利用上限に達しました。', '本日のチャットの上限に達しています。', '週次の上限に達しました', "You've reached your daily limit.", 'Usage limit reached.', 'Message limit exceeded.', 'You have exceeded your weekly quota.', 'Too many requests')
+    $missTexts = @('週次の上限に近づいています', 'メッセージの上限に近づいています。残り 5 件です', 'もうすぐ上限に達しそうです', '利用の上限について', 'You are approaching your weekly limit', "You've almost reached your limit", 'usage cap: 5 remaining', '残り 3 件')
+    $netBad = @()
+    foreach ($t in $hitTexts) { if (-not [regex]::IsMatch($t, $jsonRe, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $netBad += "miss:$t" } }
+    foreach ($t in $missTexts) { if ([regex]::IsMatch($t, $jsonRe, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $netBad += "hit:$t" } }
+    Assert-V92 'T6' 'R3-B：上限の正規表現は「達した」文言だけに一致し「近づいています」「残り N 件」「approaching」等の警告に一致しない（JS 既定値と selectors.json が同一）' ($mDef.Success -and $defRe -eq $jsonRe -and $netBad.Count -eq 0) ("same=$($defRe -eq $jsonRe) bad=" + ($netBad -join ' / '))
+
+    # ---- R3-06：settings.default.json に incompleteStopTimeoutSeconds を明示
+    $defCfg = [IO.File]::ReadAllText((Join-Path $AppRoot 'config\settings.default.json')) | ConvertFrom-Json
+    Assert-V92 'T6' 'R3-06：settings.default.json に incompleteStopTimeoutSeconds=45 を保持' ([int]$defCfg.incompleteStopTimeoutSeconds -eq 45) "value=$($defCfg.incompleteStopTimeoutSeconds)"
+
+    # ---- 実ヘッドレス Edge：Invoke-YakuCopilotTurn を通しで実行するモック Copilot 画面
+    $dom = Join-Path $WorkDir 't6_round3'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $mkJobPage = {
+        param([string]$Banner, [string]$OldConv, [string]$Panel)
+        $panelJson = ConvertTo-Json -InputObject ([string]$Panel) -Compress
+        return ('<html><head><meta charset="utf-8"></head><body><script>window.__clicks=0;window.__inputs=0;window.__newClicks=0;window.__sendClicks=0;window.__navMarker=1;document.addEventListener("click",function(){window.__clicks++;},true);document.addEventListener("input",function(){window.__inputs++;},true);document.addEventListener("keydown",function(){window.__inputs++;},true);</script>' +
+            '<nav><button id="nb" aria-label="新規">新規</button></nav>' + $Banner +
+            '<main id="conv">' + $OldConv + '</main>' +
+            '<textarea id="m365-chat-editor-target-element" placeholder="メッセージ" style="width:400px;height:60px"></textarea><button id="sb" aria-label="送信">→</button>' +
+            '<script>var PANEL=' + $panelJson + ';' +
+            'document.getElementById("nb").addEventListener("click",function(){window.__newClicks++;document.getElementById("conv").innerHTML="";});' +
+            'document.getElementById("sb").addEventListener("click",function(){window.__sendClicks++;var ta=document.getElementById("m365-chat-editor-target-element");var p=ta.value;ta.value="";' +
+            'var m=/REQ=([A-Za-z0-9]+)/.exec(p);var rid=m?m[1]:"none";var conv=document.getElementById("conv");' +
+            'var u=document.createElement("div");u.setAttribute("data-testid","user-message");u.textContent=p;conv.appendChild(u);' +
+            'var a=document.createElement("div");a.setAttribute("data-content","ai-message");if(PANEL){a.innerHTML=PANEL+''<div data-testid="markdown-reply">[[ID:1]] 途中まで</div>'';}conv.appendChild(a);' +
+            'setTimeout(function(){var b=a.querySelector("[data-testid=markdown-reply]");if(!b){b=document.createElement("div");b.setAttribute("data-testid","markdown-reply");a.appendChild(b);}b.innerHTML="[[ID:1]] OK "+rid+"<br>YAKULINGO_END:"+rid;},(PANEL?2600:700));});' +
+            '</script></body></html>')
+    }
+    $staleConv = '<div data-testid="user-message">前の質問</div><div data-content="ai-message"><div data-testid="markdown-reply">前の回答です</div><div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div><div role="status">セキュリティ確認が完了しました</div></div>'
+    $plainConv = '<div data-testid="user-message">前の質問</div><div data-content="ai-message"><div data-testid="markdown-reply">前の回答です</div></div>'
+    $limitBanner = '<div role="alert">メッセージの利用上限に達しました。しばらくしてからお試しください。</div>'
+    $warnBanner = '<div role="alert" class="UsageBanner">週次の上限に近づいています。残り 5 件です。</div><div role="status" data-testid="usage-banner">You are approaching your weekly limit. You&#39;ve almost reached your limit.</div>'
+    $captchaModal = '<div role="dialog" aria-modal="true">セキュリティ確認：人間であることを確認してください。<button>確認する</button></div>'
+    $panelQuote = '<div id="cot-7-activity-panel" role="status">「メッセージの利用上限に達しました」を英訳しています。<div role="alert">セキュリティ確認が必要です</div><span aria-live="assertive">You have reached your daily limit</span></div>'
+    $pages = @{
+        'r3_stale_limit_in_turn.html' = (& $mkJobPage '' $staleConv '')
+        'r3_empty_limit.html' = (& $mkJobPage $limitBanner '' '')
+        'r3_warning_banner.html' = (& $mkJobPage $warnBanner $plainConv '')
+        'r3_panel_quote.html' = (& $mkJobPage '' $plainConv $panelQuote)
+        'r3_pre_captcha_modal.html' = (& $mkJobPage $captchaModal $plainConv '')
+        'r3_panel_static.html' = '<html><head><meta charset="utf-8"></head><body><main><div data-content="ai-message"><div id="cot-3-activity-panel" role="status">「メッセージの利用上限に達しました」を英訳する。セキュリティ確認の語も含む</div></div></main><div data-testid="chain-of-thought-x" role="status">上限に達しました を訳す（captcha）</div><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></body></html>'
+        'r3_blank.html' = '<html><head><meta charset="utf-8"></head><body><main></main><div id="m365-chat-editor-target-element" contenteditable="true" role="textbox"></div></body></html>'
+    }
+    foreach ($k in $pages.Keys) { [IO.File]::WriteAllText((Join-Path $dom $k), $pages[$k], (New-Object Text.UTF8Encoding($false))) }
+
+    $edge = Start-V92HeadlessEdge
+    try {
+        $url = { param($n) ([Uri](Join-Path $dom $n)).AbsoluteUri }
+        # 新しいチャットを開けなかった場合の遷移先もローカルの空ページにして、実 Copilot へ接続しない。
+        $selLocal = $sel | ConvertTo-Json -Depth 6 | ConvertFrom-Json
+        $selLocal.entryUrl = (& $url 'r3_blank.html')
+        $runTurn = {
+            param([string]$TurnWs, [string]$Prompt, [string]$Rid)
+            $wsForTurn = $TurnWs
+            & {
+                function Get-YakuSelectors { return $selLocal }
+                function Start-YakuCopilotEdge { param($Port, $Selectors) return $true }
+                function Select-YakuCopilotTarget { param($Port, $Selectors) return [pscustomobject]@{ id = 'r3-turn'; webSocketDebuggerUrl = $wsForTurn; url = 'https://m365.cloud.microsoft/chat/' } }
+                function Test-YakuCopilotUrl { param($Url, $Selectors) return $true }
+                Invoke-YakuCopilotTurn -Prompt $Prompt -RequestId $Rid -TimeoutSeconds 20 -Port $edge.Port -NoStartSeconds 10
+            }
+        }
+        $runSafe = {
+            param([string]$TurnWs, [string]$Prompt, [string]$Rid)
+            $o = [pscustomobject]@{ Text = ''; Code = ''; Msg = '' }
+            try { $o.Text = ((& $runTurn $TurnWs $Prompt $Rid) | ForEach-Object { [string]$_ }) -join "`n" } catch { $o.Code = Get-YakuErrorCode $_; $o.Msg = $_.Exception.Message }
+            return $o
+        }
+        $evalInt = { param([string]$W, [string]$Expr) return [int](Invoke-YakuCdpEval -WsUrl $W -Expression $Expr) }
+
+        # (1) R3-01：前の会話の吹き出し内に上限通知が残っていても停止せず、新しいチャットを開いて翻訳が完了する（連続 2 ジョブ）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_stale_limit_in_turn.html')
+        $stStale = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.state()' -Selectors $sel
+        $staleNotices = @($stStale.notices | Where-Object { $null -ne $_ }).Count
+        $j1 = & $runSafe $ws 'Translate this. REQ=rR3a' 'rR3a'
+        # ジョブ 1 の吹き出しに上限通知（本文の外）が残った状態を再現してからジョブ 2 を流す
+        $null = Invoke-YakuCdpEval -WsUrl $ws -Expression '(function(){var as=document.querySelectorAll("[data-content=ai-message]");var a=as[as.length-1];var d=document.createElement("div");d.setAttribute("role","alert");d.textContent="メッセージの利用上限に達しました。しばらくしてからお試しください。";a.appendChild(d);return as.length;})()'
+        $j2 = & $runSafe $ws 'Translate this. REQ=rR3b' 'rR3b'
+        $s1New = & $evalInt $ws 'window.__newClicks'
+        $s1Send = & $evalInt $ws 'window.__sendClicks'
+        Assert-V92 'T6' 'R3-01(1)：前の会話の吹き出し内に上限通知が残っていても停止せず新しいチャットを開き、連続 2 ジョブとも翻訳が完了する' ($staleNotices -eq 0 -and $j1.Text.Contains('YAKULINGO_END:rR3a') -and $j2.Text.Contains('YAKULINGO_END:rR3b') -and $s1New -eq 2 -and $s1Send -eq 2) "stateNotices=$staleNotices j1=[$($j1.Code) $($j1.Msg)] j2=[$($j2.Code) $($j2.Msg)] new=$s1New send=$s1Send"
+
+        # (2) R3-01：新しいチャット確立後の空画面（会話 0 件）に本物の上限バナー → 入力・送信 0 回で ERR_COPILOT_LIMIT
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_empty_limit.html')
+        $j3 = & $runSafe $ws 'Translate this. REQ=rR3c' 'rR3c'
+        $s2Clicks = & $evalInt $ws 'window.__clicks'
+        $s2Inputs = & $evalInt $ws 'window.__inputs'
+        $s2Send = & $evalInt $ws 'window.__sendClicks'
+        $s2Val = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'document.getElementById("m365-chat-editor-target-element").value')
+        Assert-V92 'T6' 'R3-01(2)：会話 0 件の画面に上限バナー → クリック・入力・送信 0 回で ERR_COPILOT_LIMIT' ($j3.Code -eq 'ERR_COPILOT_LIMIT' -and $s2Clicks -eq 0 -and $s2Inputs -eq 0 -and $s2Send -eq 0 -and [string]::IsNullOrEmpty($s2Val)) "code=$($j3.Code) clicks=$s2Clicks inputs=$s2Inputs send=$s2Send val=[$s2Val]"
+
+        # (3) R3-B：「週次の上限に近づいています」等の常設警告バナーがあっても翻訳が完了する
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_warning_banner.html')
+        $j4 = & $runSafe $ws 'Translate this. REQ=rR3d' 'rR3d'
+        Assert-V92 'T6' 'R3-B(3)：「週次の上限に近づいています」「approaching your weekly limit」等の常設警告バナーがあっても翻訳が完了する' ($j4.Text.Contains('YAKULINGO_END:rR3d') -and [string]::IsNullOrEmpty($j4.Code)) "code=$($j4.Code) msg=$($j4.Msg)"
+
+        # (4) R3-03：推論パネル内に「上限に達しました」「セキュリティ確認」の引用があっても誤停止しない
+        #     （モックはパネル＋途中本文（終端マーカー無し）の状態を約 2.6 秒続けてから完成本文を出すので、待機中のポーリングがその画面を必ず評価する）
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_panel_static.html')
+        $rpPanel = Invoke-YakuCopilotDom -WsUrl $ws -Call 'L.readReply()' -Selectors $sel
+        $panelNotices = @($rpPanel.notices | Where-Object { $null -ne $_ }).Count
+        $ws = Get-V92EdgePage -Edge $edge -Url (& $url 'r3_panel_quote.html')
+        $j5 = & $runSafe $ws 'Translate this. REQ=rR3e' 'rR3e'
+        Assert-V92 'T6' 'R3-03(4)：推論パネル内の「上限に達しました」「セキュリティ確認」引用（role=status/alert/aria-live）で誤停止せず翻訳が完了する' ($panelNotices -eq 0 -and $j5.Text.Contains('YAKULINGO_END:rR3e') -and [string]::IsNullOrEmpty($j5.Code)) "panelNotices=$panelNotices code=$($j5.Code) msg=$($j5.Msg)"
+
+        # (5) R3-01：新しいチャット確立前に CAPTCHA モーダル → クリック・遷移・入力 0 回で ERR_COPILOT_CAPTCHA
+        $capUrl = & $url 'r3_pre_captcha_modal.html'
+        $ws = Get-V92EdgePage -Edge $edge -Url $capUrl
+        $j6 = & $runSafe $ws 'Translate this. REQ=rR3f' 'rR3f'
+        $s5Clicks = & $evalInt $ws 'window.__clicks'
+        $s5Inputs = & $evalInt $ws 'window.__inputs'
+        $s5Nav = & $evalInt $ws '(window.__navMarker===1&&document.querySelectorAll("[data-testid=user-message]").length===1)?1:0'
+        $s5Href = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression 'location.href')
+        Assert-V92 'T6' 'R3-01(5)：新しいチャット確立前の CAPTCHA モーダル → クリック・遷移・入力 0 回で ERR_COPILOT_CAPTCHA' ($j6.Code -eq 'ERR_COPILOT_CAPTCHA' -and $s5Clicks -eq 0 -and $s5Inputs -eq 0 -and $s5Nav -eq 1 -and $s5Href -eq $capUrl) "code=$($j6.Code) clicks=$s5Clicks inputs=$s5Inputs same=$s5Nav href=$s5Href"
+
+        # R3-B（JS 実行系）：既定値の正規表現を Edge 上でも評価し、.NET と同じ一致結果になる
+        $jsBad = [string](Invoke-YakuCdpEval -WsUrl $ws -Expression ('(function(){var re=new RegExp(' + (ConvertTo-Json -InputObject $defRe -Compress) + ',"i");var h=' + (ConvertTo-Json -InputObject $hitTexts -Compress) + ';var m=' + (ConvertTo-Json -InputObject $missTexts -Compress) + ';var bad=[];h.forEach(function(t){if(!re.test(t))bad.push("miss:"+t);});m.forEach(function(t){if(re.test(t))bad.push("hit:"+t);});return JSON.stringify(bad);})()'))
+        Assert-V92 'T6' 'R3-B（JS）：Edge 上の JS 正規表現でも「達した」文言のみ一致し警告文に一致しない' ($jsBad -eq '[]') "bad=$jsBad"
     } finally { Stop-V92HeadlessEdge $edge }
 }
 
@@ -1287,15 +1934,249 @@ function Invoke-V92T6Gate3 {
         $sent = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel
         $clicks = Invoke-YakuCdpEval -WsUrl $ws -Expression 'JSON.stringify(window.__clicks)'
         $env:YAKULINGO_CDP_PORT = [string]$edge.Port
-        $before = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { $_.type -eq 'page' }).Count
+        # 起動直後のヘッドレス Edge は内部ページ（edge:// 等）を遅れて開くことがあり、単純なタブ数比較は揺れる。
+        # 一覧が落ち着くのを待ってから、状態確認の前後で「増えた利用者ページ」（edge://・chrome://・devtools:// 等の内部ページを除く）を ID で比べる。
+        $isUserPage = { param($t) $t.type -eq 'page' -and -not ([string]$t.url -match '^(edge|chrome|devtools|chrome-extension|extension|edge-extension)://') }
+        $snapIds = { @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ } | ForEach-Object { [string]$_.id } | Sort-Object) -join ',' }
+        $prevIds = & $snapIds; $settleDl = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $settleDl) { Start-Sleep -Milliseconds 500; $curIds = & $snapIds; if ($curIds -eq $prevIds) { break }; $prevIds = $curIds }
+        $beforeTargets = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ })
+        $before = $beforeTargets.Count
         $sts = @(); for ($i = 0; $i -lt 3; $i++) { $sts += [string](Get-YakuCopilotStatus -NoLaunch).state }
-        $after = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { $_.type -eq 'page' }).Count
-        Assert-V92 'T6' 'ゲート③ HIGH-4（実 Edge）：無効→有効になる送信ボタンを待って 1 回だけ押す・状態確認を繰り返してもタブ数不変' ($sent.ok -and [int]$sent.waitedMs -ge 250 -and $clicks -eq '["送信"]' -and $before -ge 1 -and $after -eq $before -and @($sts | Where-Object { $_ -eq 'error' }).Count -eq 0) ("waited=$($sent.waitedMs) clicks=$clicks pages=$before->$after states=" + ($sts -join ','))
+        $afterTargets = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ })
+        $after = $afterTargets.Count
+        $beforeIdSet = @($beforeTargets | ForEach-Object { [string]$_.id })
+        $added = @($afterTargets | Where-Object { $beforeIdSet -notcontains [string]$_.id })
+        Assert-V92 'T6' 'ゲート③ HIGH-4（実 Edge）：無効→有効になる送信ボタンを待って 1 回だけ押す・状態確認を繰り返しても利用者ページ（タブ）が増えない' ($sent.ok -and [int]$sent.waitedMs -ge 250 -and $clicks -eq '["送信"]' -and $before -ge 1 -and $added.Count -eq 0 -and @($sts | Where-Object { $_ -eq 'error' }).Count -eq 0) ("waited=$($sent.waitedMs) clicks=$clicks pages=$before->$after added=" + (@($added | ForEach-Object { [string]$_.url }) -join '|') + " states=" + ($sts -join ','))
     } finally { $env:YAKULINGO_CDP_PORT = $saveCdp; Stop-V92HeadlessEdge $edge }
+}
+
+# ======================================================================== 総合レビュー（G-01/02/06/09/11/13・Copilot エラーコード）の回帰
+function Invoke-V92RawStream {
+    # ヘッダーと本文を自前で組み立てて送る（Content-Length の省略・途中切断・同時送信の検査用）。
+    param([int]$Port, [string]$Head, [byte[]]$Body = $null, [switch]$HalfClose, [switch]$NoRead)
+    $client = New-Object Net.Sockets.TcpClient
+    $client.ReceiveTimeout = 120000; $client.SendTimeout = 120000
+    $client.Connect('127.0.0.1', $Port)
+    $s = $client.GetStream()
+    $hb = [Text.Encoding]::ASCII.GetBytes($Head); $s.Write($hb, 0, $hb.Length)
+    if ($null -ne $Body -and $Body.Length -gt 0) { $s.Write($Body, 0, $Body.Length) }
+    $s.Flush()
+    if ($HalfClose) { $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) }
+    $c = [pscustomobject]@{ Client = $client; Stream = $s }
+    if ($NoRead) { return $c }
+    return (Read-V92RawResponse $c)
+}
+function Read-V92RawResponse {
+    param($C)
+    try {
+        $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 65536
+        while (($n = $C.Stream.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+        $i = $text.IndexOf("`r`n`r`n")
+        $status = [int]([regex]::Match($text, '^HTTP/1\.1 (\d{3})').Groups[1].Value)
+        $bodyText = if ($i -ge 0) { $text.Substring($i + 4) } else { '' }
+        $json = $null; try { if ($bodyText.TrimStart().StartsWith('{')) { $json = $bodyText | ConvertFrom-Json } } catch {}
+        return [pscustomobject]@{ Status = $status; Body = $bodyText; Json = $json }
+    } finally { $C.Client.Close() }
+}
+function New-V92ApiHead {
+    param([int]$Port, [string]$Token, [string]$Path, [hashtable]$Extra = @{}, [long]$ContentLength = -1)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("POST $Path HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nX-Yaku-Session: $Token`r`nOrigin: http://127.0.0.1:$Port`r`nSec-Fetch-Site: same-origin`r`n")
+    foreach ($k in $Extra.Keys) { [void]$sb.Append("${k}: $($Extra[$k])`r`n") }
+    if ($ContentLength -ge 0) { [void]$sb.Append("Content-Length: $ContentLength`r`n") }
+    [void]$sb.Append("Connection: close`r`n`r`n")
+    return $sb.ToString()
+}
+
+function Invoke-V92T5Review {
+    Write-Host 'T5+ 総合レビュー回帰：設定分離・開くパスの制限・開始競合・アップロード検証・Copilot エラー表示' -ForegroundColor Cyan
+    $work = Join-Path $WorkDir 't5r'; New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $www = Join-Path $WorkDir 'www_fixture'
+    if (-not (Test-Path -LiteralPath (Join-Path $www 'index.html'))) {
+        New-Item -ItemType Directory -Path $www -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $www 'index.html'), "<!doctype html><html><head><meta charset=`"utf-8`"><title>Yakulingo</title><script id=`"yaku-boot`">`n/*__YAKU_BOOT_INJECT__*/`n</script></head><body>fixture</body></html>", (New-Object Text.UTF8Encoding($false)))
+    }
+    # ---- G-01：V91.60 形式の user_settings.json を置いた状態で V92 の設定を保存しても、V91.60 の設定が残る
+    $data = Join-Path $WorkDir 't5r_data'
+    New-Item -ItemType Directory -Path (Join-Path $data 'config') -Force | Out-Null
+    $v91Settings = Join-Path $data 'config\user_settings.json'
+    [IO.File]::WriteAllText($v91Settings, '{"edge_debug_port":9555,"copilotFirstActivityTimeoutMs":60000}', (New-Object Text.UTF8Encoding($true)))
+    $v91Before = [IO.File]::ReadAllBytes($v91Settings)
+    $src = Join-Path $work 'race_src.xlsx'; Copy-Item $script:Fixtures.English $src -Force
+    $srv = Start-V92Server -Name 't5r' -DelayMs 1500
+    try {
+        $P = $srv.Port; $T = $srv.Token
+        $set = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/settings' -Object @{ direction = 'en_to_ja'; unitMode = 'bn' }
+        $v92Path = Join-Path $data 'config\user_settings.v92.json'
+        $v92 = Read-YakuJsonFile -Path $v92Path
+        $v91After = [IO.File]::ReadAllBytes($v91Settings)
+        $sameBytes = ([Convert]::ToBase64String($v91Before) -eq [Convert]::ToBase64String($v91After))
+        $v91Root = Join-Path $RepoRoot 'V91.60\app'
+        $v91Port = ''
+        if (Test-Path -LiteralPath (Join-Path $v91Root 'src\Settings.ps1')) {
+            $probeRoot = Join-Path $work 'v91root'; New-Item -ItemType Directory -Path (Join-Path $probeRoot 'config') -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $v91Root 'config\settings.template.json') -Destination (Join-Path $probeRoot 'config\settings.template.json') -Force
+            $probe = Join-Path $work 'v91_read.ps1'
+            $code = "`$ErrorActionPreference = 'Stop'`r`n`$env:YAKULINGO_DATA_DIR = '" + $data.Replace("'", "''") + "'`r`nforeach (`$n in @('Paths.ps1','Runtime.ps1','Html.ps1','Settings.ps1')) { . (Join-Path '" + (Join-Path $v91Root 'src').Replace("'", "''") + "' `$n) }`r`n`$s = Read-YakuSettings -Root '" + $probeRoot.Replace("'", "''") + "'`r`n'PORT=' + [string]`$s.edge_debug_port`r`n"
+            [IO.File]::WriteAllText($probe, $code, (New-Object Text.UTF8Encoding($true)))
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1
+            $v91Port = [string](@($out | Where-Object { "$_" -like 'PORT=*' }) | Select-Object -First 1)
+        } else { $v91Port = 'PORT=9555' }
+        Assert-V92 'T5' 'G-01：V92 の設定は user_settings.v92.json に保存し、V91.60 の user_settings.json（edge_debug_port=9555 等）を書き換えない' ($set.Status -eq 200 -and $null -ne $v92 -and [string]$v92.direction -eq 'en_to_ja' -and [string]$v92.unitMode -eq 'bn' -and $sameBytes -and $v91Port -eq 'PORT=9555' -and (Get-YakuUserSettingsPath).EndsWith('user_settings.v92.json')) ("v92=" + ($v92 | ConvertTo-Json -Compress) + " same=$sameBytes v91=$v91Port")
+
+        # ---- G-09：途中切断・0 バイト・長さ不明のアップロードを拒否し、staging に残さない
+        $staging = Join-Path $data 'staging'
+        $countUp = { @(Get-ChildItem -LiteralPath $staging -Directory -Filter 'up_*' -ErrorAction SilentlyContinue).Count }
+        $before = & $countUp
+        $nameHdr = @{ 'X-Yaku-File-Name' = 'cut.xlsx'; 'Content-Type' = 'application/octet-stream' }
+        $cut = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr -ContentLength 1000) -Body ([byte[]](1..10)) -HalfClose
+        $afterCut = & $countUp
+        $zero = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr -ContentLength 0)
+        $noLen = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr) -HalfClose
+        $chunk = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra @{ 'X-Yaku-File-Name' = 'c.xlsx'; 'Transfer-Encoding' = 'chunked' }) -Body ([Text.Encoding]::ASCII.GetBytes("5`r`nhello`r`n0`r`n`r`n")) -HalfClose
+        $okBytes = [IO.File]::ReadAllBytes($src)
+        $good = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra @{ 'X-Yaku-File-Name' = 'good.xlsx' } -ContentLength $okBytes.Length) -Body $okBytes
+        $goodFile = if ($good.Json -and $good.Json.source) { Join-Path (Join-Path $staging ([string]$good.Json.source.uploadId)) 'good.xlsx' } else { '' }
+        Assert-V92 'T5' 'G-09：Content-Length 未満で切断→400 ERR_FILE_CORRUPT・staging に残さない／0 バイト→400／長さ不明・chunked→411／正常アップロードは全バイト保存' ($cut.Status -eq 400 -and $cut.Json.error.code -eq 'ERR_FILE_CORRUPT' -and $afterCut -eq $before -and $zero.Status -eq 400 -and $zero.Json.error.code -eq 'ERR_FILE_CORRUPT' -and $noLen.Status -eq 411 -and $chunk.Status -eq 411 -and $good.Status -eq 200 -and $goodFile -and (Test-Path -LiteralPath $goodFile) -and (Get-Item -LiteralPath $goodFile).Length -eq $okBytes.Length) ("cut=$($cut.Status)/$($cut.Json.error.code) staging=$before->$afterCut zero=$($zero.Status) noLen=$($noLen.Status) chunk=$($chunk.Status) good=$($good.Status)")
+
+        # ---- G-06：/api/jobs/file を 2 本同時に送ると、片方だけ開始し、もう片方は 409 ERR_JOB_ALREADY_RUNNING
+        $ins = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/files/inspect' -Object @{ sources = @(@{ kind = 'local_path'; path = $src }) }
+        $sheets = @($ins.Json.files[0].sheets | Where-Object { $_.defaultSelected } | ForEach-Object { $_.name })
+        $jobBody = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @{ inspectId = $ins.Json.inspectId; selectedSheetsByFile = @{ f_01 = $sheets }; direction = 'auto'; unitMode = 'oku'; overflowMode = 'wrap_and_report' } -Depth 10 -Compress))
+        $jh = New-V92ApiHead -Port $P -Token $T -Path '/api/jobs/file' -Extra @{ 'Content-Type' = 'application/json' } -ContentLength $jobBody.Length
+        $c1 = Invoke-V92RawStream -Port $P -Head $jh -Body $jobBody -NoRead
+        $c2 = Invoke-V92RawStream -Port $P -Head $jh -Body $jobBody -NoRead
+        $r1 = Read-V92RawResponse $c1; $r2 = Read-V92RawResponse $c2
+        $statuses = @($r1.Status, $r2.Status) | Sort-Object
+        $okResp = @($r1, $r2) | Where-Object { $_.Status -eq 200 } | Select-Object -First 1
+        $busyResp = @($r1, $r2) | Where-Object { $_.Status -eq 409 } | Select-Object -First 1
+        Assert-V92 'T5' 'G-06：開始要求 2 本の同時送信で 1 本だけ 200、もう 1 本は 409 ERR_JOB_ALREADY_RUNNING（2 ジョブを並走させない）' (($statuses -join ',') -eq '200,409' -and $busyResp.Json.error.code -eq 'ERR_JOB_ALREADY_RUNNING') ("statuses=" + ($statuses -join ',') + " body2=" + $r2.Body)
+        $done = $null
+        if ($null -ne $okResp) { $done = Wait-V92Job -Port $P -Token $T -JobId ([string]$okResp.Json.jobId) }
+
+        # ---- G-02：/api/excel/open・/api/excel/jump はジョブの出力ブックとその保存先フォルダだけ
+        $exe = Join-Path $env:WINDIR 'System32\notepad.exe'
+        $openExe = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $exe }
+        $openSrc = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $src }
+        $revealOther = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $env:WINDIR; revealInExplorer = $true }
+        $jumpExe = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/jump' -Object @{ path = $exe; sheetName = 'EN'; targetKind = 'cell'; address = 'A1' }
+        $jumpSrc = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/jump' -Object @{ path = $src; sheetName = 'EN'; targetKind = 'cell'; address = 'A1' }
+        $outPath = if ($null -ne $done -and @($done.outputs).Count -gt 0) { [string]$done.outputs[0].outputPath } else { '' }
+        $openOut = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $outPath }
+        $revealOut = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $outPath; revealInExplorer = $true }
+        $revealDir = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = (Split-Path -Parent $outPath); revealInExplorer = $true }
+        $rej = @($openExe, $openSrc, $revealOther, $jumpExe, $jumpSrc)
+        $allRejected = (@($rej | Where-Object { $_.Status -eq 400 -and $_.Json.error.code -eq 'ERR_PATH_NOT_ALLOWED' }).Count -eq $rej.Count)
+        Assert-V92 'T5' 'G-02：notepad.exe・ジョブ外のブック・無関係なフォルダは 400 ERR_PATH_NOT_ALLOWED（YAKULINGO_NO_SHELL_OPEN 下でも先に判定）、出力ブックとその保存先フォルダは 200' ($allRejected -and $outPath -and $openOut.Status -eq 200 -and $revealOut.Status -eq 200 -and $revealDir.Status -eq 200) ("rej=" + (($rej | ForEach-Object { "$($_.Status)/$($_.Json.error.code)" }) -join ',') + " out=$($openOut.Status)/$($revealOut.Status)/$($revealDir.Status)")
+    } finally { Stop-V92Server $srv }
+    $extErr = $null
+    try { Open-YakuExcelPath -Path (Join-Path $env:WINDIR 'System32\notepad.exe') } catch { $extErr = $_ }
+    Assert-V92 'T5' 'G-02：Open-YakuExcelPath 単体でも .xlsx/.xlsm 以外の実行を拒否（ERR_PATH_NOT_ALLOWED）' ($null -ne $extErr -and (Get-YakuErrorCode $extErr) -eq 'ERR_PATH_NOT_ALLOWED')
+
+    # ---- Copilot 側で新設されたエラーコードを 503 と利用者向け文言（原因＋次の行動）で扱う
+    $codes = @('ERR_COPILOT_LIMIT', 'ERR_COPILOT_CAPTCHA', 'ERR_COPILOT_BUSY', 'ERR_COPILOT_ERROR')
+    $appJs = [IO.File]::ReadAllText((Join-Path $AppRoot 'www\app.js'))
+    $missing = @($codes | Where-Object { [int]$script:YakuErrorStatus[$_] -ne 503 -or [string]::IsNullOrWhiteSpace([string]$script:YakuErrorMessages[$_]) -or -not $appJs.Contains("    ${_}: '") })
+    $pausedOk = $appJs.Contains("code === 'ERR_COPILOT_CAPTCHA'") -and $appJs.Contains("label: 'Copilot の画面を開く'") -and $appJs.Contains("code === 'ERR_COPILOT_LIMIT' || code === 'ERR_COPILOT_BUSY' || code === 'ERR_COPILOT_ERROR'")
+    Assert-V92 'T5' 'Copilot の LIMIT/CAPTCHA/BUSY/ERROR を 503・日本語の案内で返し、画面は一時停止の理由と次の行動を表示' ($missing.Count -eq 0 -and $pausedOk) ("missing=" + ($missing -join ',') + " paused=$pausedOk")
+}
+
+function Invoke-V92T7Review {
+    Write-Host 'T7+ 総合レビュー回帰：dialog() の重ね呼び' -ForegroundColor Cyan
+    $appJsPath = Join-Path $AppRoot 'www\app.js'
+    $index = Join-Path $AppRoot 'www\index.html'
+    if (-not (Test-Path -LiteralPath $appJsPath) -or -not (Test-Path -LiteralPath $index)) { Skip-V92 'T7' 'app\www が無いため'; return }
+    $js = [IO.File]::ReadAllText($appJsPath)
+    $m = [regex]::Match($js, '(?s)  var dlgDone = null;\r?\n  function dialog\(o\) \{.*?\r?\n  \}\r?\n')
+    if (-not $m.Success) { Assert-V92 'T7' 'G-11：dialog() のソースを抽出できる' $false; return }
+    $dom = Join-Path $WorkDir 't7r'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $html = [regex]::Match([IO.File]::ReadAllText($index), '(?s)<dialog class="dlg" id="dlg".*?</dialog>').Value
+    [IO.File]::WriteAllText((Join-Path $dom 'dlg.html'), "<!doctype html><html><head><meta charset=`"utf-8`"></head><body>$html</body></html>", (New-Object Text.UTF8Encoding($false)))
+    $edge = Start-V92HeadlessEdge
+    try {
+        $ws = Get-V92EdgePage -Edge $edge -Url ([Uri](Join-Path $dom 'dlg.html')).AbsoluteUri
+        $srcJson = ConvertTo-Json -InputObject $m.Value -Compress
+        $expr = "(async function(){ var make = new Function('`$', $srcJson + '\nreturn dialog;'); var dialog = make(function(id){ return document.getElementById(id); }); var timeout = function(){ return new Promise(function(r){ setTimeout(function(){ r('timeout'); }, 1500); }); }; var first = dialog({ title:'終了しますか', body:'a' }); var second = dialog({ title:'画面を更新してください', body:'b', single:true }); var r1 = await Promise.race([first, timeout()]); var title = document.getElementById('dlgTitle').textContent; document.getElementById('dlgOk').click(); var r2 = await Promise.race([second, timeout()]); return JSON.stringify({ r1:r1, r2:r2, title:title, open:document.getElementById('dlg').open }); })()"
+        $res = Invoke-YakuCdpEval -WsUrl $ws -Expression $expr | ConvertFrom-Json
+        Assert-V92 'T7' 'G-11：dialog() を重ねて呼ぶと先の Promise は false で解決し、後のダイアログが表示・OK で true' ($res.r1 -eq $false -and $res.r2 -eq $true -and $res.title -eq '画面を更新してください' -and -not $res.open) ($res | ConvertTo-Json -Compress)
+        Invoke-V92T7CopilotFixButtons -Edge $edge -Dom $dom
+    } finally { Stop-V92HeadlessEdge $edge }
+}
+
+function Invoke-V92T7CopilotFixButtons {
+    # XG-02：Copilot のセキュリティ確認（ERR_COPILOT_CAPTCHA）を返しうる短縮再提案の 2 経路
+    # （S4「さらに短く再提案」・テキスト「短めの表現にする」）でも、文言と同じ名前のボタンが出て、押すとサインイン API を呼ぶことを
+    # 実際の index.html・app.js をヘッドレス Edge で動かして確かめる（fetch はページ内で差し替え、本体・Copilot には接続しない）。
+    param($Edge, [string]$Dom)
+    $www = Join-Path $AppRoot 'www'
+    foreach ($f in @('app.js', 'styles.css')) { Copy-Item -LiteralPath (Join-Path $www $f) -Destination (Join-Path $Dom $f) -Force }
+    $indexHtml = [IO.File]::ReadAllText((Join-Path $www 'index.html'))
+    $stub = @'
+window.__calls = []; window.__errs = [];
+window.addEventListener('error', function (e) { window.__errs.push(String(e.message)); });
+window.addEventListener('unhandledrejection', function (e) { window.__errs.push('rejection:' + String(e.reason && (e.reason.code || e.reason.message || e.reason))); });
+window.fetch = function (url, init) {
+  var path = String(url), body = {};
+  try { body = init && init.body ? JSON.parse(init.body) : {}; } catch (e) { body = {}; }
+  window.__calls.push(path);
+  function reply(status, obj) { return Promise.resolve(new Response(JSON.stringify(obj), { status: status, headers: { 'Content-Type': 'application/json' } })); }
+  var captcha = { ok: false, error: { code: 'ERR_COPILOT_CAPTCHA', message: '', meta: {} } };
+  if (path.indexOf('/api/health') === 0) { return reply(200, { ok: true, copilot: { state: 'ready', message: '' } }); }
+  if (path.indexOf('/api/copilot/signin') === 0) { return reply(200, { ok: true, copilot: { state: 'ready', message: '' } }); }
+  if (path.indexOf('/api/translate/text') === 0) {
+    if (body.shorten) { return reply(503, captcha); }
+    return reply(200, { ok: true, inputKind: 'plain', directionResolved: 'ja_to_en', displayText: 'Sales were 100.', checks: [] });
+  }
+  if (/\/review-action$/.test(path)) { return reply(503, captcha); }
+  return reply(200, { ok: true });
+};
+'@
+    $job = @{ jobId = 'jobxg02'; status = 'completed'; directionResolved = 'ja_to_en'; ledger = @{ totalItems = 1 }
+        outputs = @(@{ fileKey = 'f1'; outputName = 'book_EN.xlsx'; outputPath = 'C:\nowhere\book_EN.xlsx' })
+        reviewItems = @(@{ itemId = 'i1'; fileKey = 'f1'; reasonCode = 'overflow'; severity = 'warning'; reasonLabel = '枠に収まらない可能性'; sourceText = '売上高は 100 です'; currentText = 'Net sales were 100.'; protectedTokens = @('100'); targetKind = 'cell'; sheetName = 'Sheet1'; address = 'A1'; resolved = $false }) }
+    $boots = @{
+        'xg02_text.html' = @{ token = 'x'; version = 'V92.00'; initialStage = 's1'; initialTab = 'text'; copilot = @{ state = 'ready'; message = '' } }
+        'xg02_s4.html'   = @{ token = 'x'; version = 'V92.00'; initialStage = 's4'; initialTab = 'file'; copilot = @{ state = 'ready'; message = '' }; activeJob = $job }
+    }
+    foreach ($name in $boots.Keys) {
+        $inject = 'window.__YAKU_BOOT__ = ' + ($boots[$name] | ConvertTo-Json -Depth 8 -Compress) + ";`n" + $stub
+        [IO.File]::WriteAllText((Join-Path $Dom $name), $indexHtml.Replace('/*__YAKU_BOOT_INJECT__*/', $inject), (New-Object Text.UTF8Encoding($false)))
+    }
+    $wait = 'var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); }; var until = async function (fn) { for (var i = 0; i < 40; i++) { var v = fn(); if (v) { return v; } await sleep(100); } return null; };'
+    $findBtn = 'var findBtn = function (root, label) { return root ? Array.prototype.filter.call(root.querySelectorAll(''button''), function (b) { return b.textContent.trim() === label; })[0] || null : null; };'
+
+    $ws = Get-V92EdgePage -Edge $Edge -Url ([Uri](Join-Path $Dom 'xg02_text.html')).AbsoluteUri
+    $exprText = "(async function(){ $wait $findBtn var inp = document.getElementById('txInput'); inp.value = '売上高は 100 です'; inp.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnTranslate').click(); await until(function () { return !document.getElementById('btnShorten').disabled; }); document.getElementById('btnShorten').click(); var note = document.getElementById('txNote'); var b = await until(function () { return findBtn(note, 'Copilot の画面を開く'); }); var text = note.textContent; var before = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; if (b) { b.click(); } await sleep(300); var after = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; return JSON.stringify({ hasBtn: !!b, text: text, signinCalls: after - before, errs: window.__errs }); })()"
+    $rt = Invoke-YakuCdpEval -WsUrl $ws -Expression $exprText | ConvertFrom-Json
+    Assert-V92 'T7' 'XG-02：テキスト「短めの表現にする」で ERR_COPILOT_CAPTCHA のとき、案内の横に［Copilot の画面を開く］が出て押すとサインイン API を呼ぶ（文言はボタン名に依存しない）' ($rt.hasBtn -and [int]$rt.signinCalls -ge 1 -and ([string]$rt.text).Contains('セキュリティ確認') -and -not ([string]$rt.text).Contains('［Copilot の画面を開く］') -and @($rt.errs).Count -eq 0) ($rt | ConvertTo-Json -Compress)
+
+    $ws = Get-V92EdgePage -Edge $Edge -Url ([Uri](Join-Path $Dom 'xg02_s4.html')).AbsoluteUri
+    $exprS4 = "(async function(){ $wait $findBtn var detail = document.getElementById('benchDetail'); var p = await until(function () { return findBtn(detail, 'さらに短く再提案'); }); if (!p) { return JSON.stringify({ hasPropose: false, stage: document.documentElement.getAttribute('data-stage'), errs: window.__errs }); } p.click(); var msg = null; var b = await until(function () { msg = detail.querySelector('.bd-msg'); return findBtn(msg, 'Copilot の画面を開く'); }); var text = msg ? msg.textContent : ''; var before = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; if (b) { b.click(); } await sleep(300); var after = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; return JSON.stringify({ hasPropose: true, hasBtn: !!b, text: text, signinCalls: after - before, errs: window.__errs }); })()"
+    $r4 = Invoke-YakuCdpEval -WsUrl $ws -Expression $exprS4 | ConvertFrom-Json
+    Assert-V92 'T7' 'XG-02：S4「さらに短く再提案」で ERR_COPILOT_CAPTCHA のとき、メッセージ欄に［Copilot の画面を開く］が出て押すとサインイン API を呼ぶ' ($r4.hasPropose -and $r4.hasBtn -and [int]$r4.signinCalls -ge 1 -and ([string]$r4.text).Contains('セキュリティ確認') -and @($r4.errs).Count -eq 0) ($r4 | ConvertTo-Json -Compress)
+}
+
+function Get-V92AutomationExcel {
+    # テストが COM で起動した Excel（/automation -Embedding で起動される）だけを対象にする。利用者が開いた Excel は含めない。
+    # CIM が使えなければ WMI へフォールバックし、どちらも失敗したら Ok=$false を返す（取得失敗を「残存なし」と取り違えない）。
+    param([datetime]$Since)
+    $procs = $null
+    try { $procs = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop) } catch {
+        try { $procs = @(Get-WmiObject -Class Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop) } catch { $procs = $null }
+    }
+    if ($null -eq $procs) { return [pscustomobject]@{ Ok = $false; Items = @() } }
+    $items = @($procs | Where-Object { [string]$_.CommandLine -match '(?i)(/automation|-Embedding)' } |
+        Where-Object { try { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime -ge $Since } catch { $false } } |
+        Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
+    return [pscustomobject]@{ Ok = $true; Items = $items }
 }
 
 # ======================================================================== main
 $sw = [Diagnostics.Stopwatch]::StartNew()
+$script:SuiteStartedAt = Get-Date
+$script:ExcelBefore = @{}; foreach ($p in @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)) { $script:ExcelBefore[$p.Id] = $true }
 Write-Host "Yakulingo V92.00 Gate ③ tests  work=$WorkDir" -ForegroundColor Cyan
 Initialize-YakuOpenXml
 if (@($Only | Where-Object { $_ -in 'T4', 'T5' }).Count -gt 0) {
@@ -1307,6 +2188,30 @@ foreach ($t in $Only) {
     # 公開前ゲート③（Carbon high 監査）指摘の回帰テスト。
     if (Get-Command -Name ("Invoke-V92${t}Gate3") -CommandType Function -ErrorAction SilentlyContinue) {
         try { & ("Invoke-V92${t}Gate3") } catch { Assert-V92 $t ('ゲート③ 回帰 例外: ' + $_.Exception.Message) $false ($_.ScriptStackTrace) }
+    }
+    # 総合レビュー（2026-12）指摘の回帰テスト。
+    if (Get-Command -Name ("Invoke-V92${t}Review") -CommandType Function -ErrorAction SilentlyContinue) {
+        try { & ("Invoke-V92${t}Review") } catch { Assert-V92 $t ('総合レビュー回帰 例外: ' + $_.Exception.Message) $false ($_.ScriptStackTrace) }
+    }
+}
+# G-13：テストが COM で起動した Excel を残さない（終了待ち→残っていれば停止し、件数を検査）。
+if (@($Only | Where-Object { $_ -in 'T4', 'T5' }).Count -gt 0) {
+    $xlTest = if ($Only -contains 'T4') { 'T4' } else { 'T5' }
+    $dlX = (Get-Date).AddSeconds(20)
+    $scan = Get-V92AutomationExcel -Since $script:SuiteStartedAt
+    while ($scan.Ok -and @($scan.Items).Count -gt 0 -and (Get-Date) -lt $dlX) { Start-Sleep -Milliseconds 500; $scan = Get-V92AutomationExcel -Since $script:SuiteStartedAt }
+    if (-not $scan.Ok) {
+        # プロセス一覧（CIM・WMI とも）を取れないと起動引数で利用者の Excel と見分けられないため、停止も合否判定もしない。
+        Write-Host '  [WARN] Excel のプロセス一覧（CIM/WMI）を取得できないため、テストが起動した Excel の残存を確認できません。タスク マネージャーで EXCEL.EXE を確認してください。' -ForegroundColor Yellow
+        Skip-V92 $xlTest 'G-13：Excel のプロセス一覧（CIM/WMI）を取得できないため、残存検査を実施できない'
+    } else {
+    $leftIds = @($scan.Items | ForEach-Object { [int]$_.ProcessId })
+    foreach ($id in $leftIds) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch {} }
+    if ($leftIds.Count -gt 0) { Write-Host ("  テストが起動した Excel を停止しました: PID " + ($leftIds -join ', ')) -ForegroundColor Yellow }
+    Start-Sleep -Milliseconds 500
+    $afterScan = Get-V92AutomationExcel -Since $script:SuiteStartedAt
+    $after = @($afterScan.Items)
+    Assert-V92 $xlTest 'G-13：スイート終了時（20 秒の終了待ち後）にテストが COM で起動した Excel が残っていない（残っていれば停止。利用者の Excel には触れない）' ($leftIds.Count -eq 0 -and $afterScan.Ok -and $after.Count -eq 0) ("left=" + ($leftIds -join ',') + " afterCleanup=" + $after.Count + " afterScanOk=" + $afterScan.Ok)
     }
 }
 $fail = @($script:Results | Where-Object { $_.Pass -eq $false })

@@ -188,8 +188,8 @@ function Get-YakuCopilotFreshChatSummary {
             "clickWaitOk=$(if ($clickWait) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $clickWait -Name 'ok' -Default $false) } else { '' })"
             "finalWaitOk=$(if ($finalWait) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $finalWait -Name 'ok' -Default $false) } else { '' })"
             "navigateWaitOk=$(if ($navigateWait) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $navigateWait -Name 'ok' -Default $false) } else { '' })"
-            "beforeConversationRoute=$($beforeUrl -match '/chat/conversation/')"
-            "afterConversationRoute=$($afterUrl -match '/chat/conversation/')"
+            "beforeConversationRoute=$($beforeUrl -match '/(?:chat/)?conversation/')"
+            "afterConversationRoute=$($afterUrl -match '/(?:chat/)?conversation/')"
             "beforeInputReady=$(if ($before) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $before -Name 'inputReady' -Default '') } else { '' })"
             "beforeInputLength=$(if ($before) { ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $before -Name 'inputTextLength' -Default -1) -Default -1 } else { -1 })"
             "beforeResponseCount=$(if ($before) { ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $before -Name 'responseCount' -Default -1) -Default -1 } else { -1 })"
@@ -445,12 +445,16 @@ function Get-YakuTextSummary {
 function ConvertTo-YakuInputComparableText {
     param([AllowNull()][string]$Text)
     $t = [string]$Text
-    $t = $t.Replace([string][char]0x200B, '')
-    $t = $t.Replace([string][char]0x200C, '')
-    $t = $t.Replace([string][char]0xFEFF, '')
+    $t = [regex]::Replace($t, '[\u200B-\u200D\u2060\uFEFF]', '')
+    $t = $t.Replace([string][char]0x00A0, ' ')
     $t = $t -replace "`r`n", "`n"
     $t = $t -replace "`r", "`n"
     return $t.Trim()
+}
+
+function ConvertTo-YakuInputCompactText {
+    param([AllowNull()][string]$Text)
+    return ([regex]::Replace((ConvertTo-YakuInputComparableText -Text $Text), '\s+', ''))
 }
 
 function Test-YakuCopilotInputIntegrity {
@@ -462,6 +466,10 @@ function Test-YakuCopilotInputIntegrity {
     $actualComparable = ConvertTo-YakuInputComparableText -Text ([string]$Actual)
     $expectedLength = $expectedComparable.Length
     $actualLength = $actualComparable.Length
+    $expectedCompact = ConvertTo-YakuInputCompactText -Text $expectedComparable
+    $actualCompact = ConvertTo-YakuInputCompactText -Text $actualComparable
+    $expectedCompactLength = $expectedCompact.Length
+    $actualCompactLength = $actualCompact.Length
     $commonPrefixLength = 0
     $prefixLimit = [Math]::Min($expectedLength, $actualLength)
     while ($commonPrefixLength -lt $prefixLimit -and ([int]$expectedComparable[$commonPrefixLength]) -eq ([int]$actualComparable[$commonPrefixLength])) {
@@ -474,17 +482,28 @@ function Test-YakuCopilotInputIntegrity {
         $commonSuffixLength++
     }
     $exactMatch = [string]::Equals($expectedComparable, $actualComparable, [System.StringComparison]::Ordinal)
+    $compactMatch = [string]::Equals($expectedCompact, $actualCompact, [System.StringComparison]::Ordinal)
+    # M365 Copilot の Lexical 入力欄は空でも改行を持ち、複数行投入時に \n\n や NBSP を挟む。
+    # 許容幅 Max(16, 期待長×10%) かつ空白・改行・ゼロ幅除きの本文完全一致で整合性を判定する。
+    $lengthMargin = [Math]::Max(16, [int][Math]::Ceiling($expectedLength * 0.10))
+    $lengthWithinMargin = ([Math]::Abs($actualLength - $expectedLength) -le $lengthMargin)
+    $ok = ($exactMatch -or ($compactMatch -and $lengthWithinMargin))
     $firstMismatchIndex = if ($exactMatch) { -1 } else { $commonPrefixLength }
     $ratio = if ($expectedLength -le 0) { if ($actualLength -le 0) { 1.0 } else { 0.0 } } else { [Math]::Round(($actualLength / [double]$expectedLength), 4) }
     $contextStart = if ($firstMismatchIndex -lt 0) { 0 } else { [Math]::Max(0, $firstMismatchIndex - 80) }
     $expectedContextLength = [Math]::Min(161, [Math]::Max(0, $expectedLength - $contextStart))
     $actualContextLength = [Math]::Min(161, [Math]::Max(0, $actualLength - $contextStart))
     return [pscustomobject]@{
-        Ok = [bool]$exactMatch
+        Ok = [bool]$ok
         ExpectedLength = $expectedLength
         ActualLength = $actualLength
+        ExpectedCompactLength = $expectedCompactLength
+        ActualCompactLength = $actualCompactLength
+        LengthMargin = $lengthMargin
+        LengthWithinMargin = [bool]$lengthWithinMargin
         LengthRatio = $ratio
         ExactMatch = [bool]$exactMatch
+        CompactMatch = [bool]$compactMatch
         ExpectedSha256 = Get-YakuTextSha256 -Text $expectedComparable
         ActualSha256 = Get-YakuTextSha256 -Text $actualComparable
         FirstMismatchIndex = $firstMismatchIndex
@@ -873,7 +892,14 @@ function Select-YakuSingleCdpTarget {
     })
     if ($candidates.Count -eq 0) { return $null }
     $ranked = @($candidates | Sort-Object `
-        @{ Expression = { $u = ([string]$_.url).ToLowerInvariant(); if ($u -eq 'https://m365.cloud.microsoft/chat/' -or $u -eq 'https://m365.cloud.microsoft/chat') { 0 } elseif (Test-YakuCopilotUrl -Url $u) { 1 } elseif ($u -eq 'about:blank') { 2 } else { 3 } } }, `
+        @{ Expression = {
+            $u = ([string]$_.url).ToLowerInvariant()
+            $uNoQuery = ($u -split '[?#]', 2)[0].TrimEnd('/')
+            if ($uNoQuery -in @('https://m365.cloud.microsoft/home','https://m365.cloud.microsoft/chat','https://copilot.cloud.microsoft/home','https://copilot.cloud.microsoft/chat')) { 0 }
+            elseif (Test-YakuCopilotUrl -Url $u) { 1 }
+            elseif ($u -eq 'about:blank') { 2 }
+            else { 3 }
+        } }, `
         @{ Expression = { if (([string]$_.title) -match 'Service Worker|Background') { 1 } else { 0 } } })
     return $ranked[0]
 }
@@ -906,12 +932,69 @@ function Test-YakuCopilotUrl {
     if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
     $uri = $null
     if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) { return $false }
-    if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'm365.cloud.microsoft') { return $false }
+    $hostLower = ([string]$uri.IdnHost).ToLowerInvariant()
+    $trustedHosts = @('m365.cloud.microsoft', 'copilot.cloud.microsoft')
+    if ($uri.Scheme -ne 'https' -or ($trustedHosts -notcontains $hostLower)) { return $false }
     if (-not $uri.IsDefaultPort -and $uri.Port -ne 443) { return $false }
-    if (-not [string]::IsNullOrWhiteSpace($uri.UserInfo) -or -not [string]::IsNullOrWhiteSpace($uri.Fragment)) { return $false }
-    if (-not [string]::IsNullOrWhiteSpace($uri.Query)) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($uri.UserInfo)) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($uri.Fragment)) {
+        $unescapedFragment = try { [System.Uri]::UnescapeDataString($uri.Fragment) } catch { $uri.Fragment }
+        if ($uri.Fragment -match '(?i)https?://|//' -or $unescapedFragment -match '(?i)https?://|//') { return $false }
+    }
+    # 多層防御（R2-09）：ホスト完全一致が本体の防御。クエリはリダイレクト系パラメータのデコード後値が
+    # 絶対 URL（scheme:// または //host）かつ信頼ホスト・Microsoft 認証ホスト以外を指す場合のみ拒否する。
+    if (-not [string]::IsNullOrWhiteSpace($uri.Query)) {
+        $authHosts = @(
+            'login.microsoftonline.com', 'login.live.com', 'login.windows.net',
+            'login.microsoft.com', 'account.microsoft.com', 'account.live.com', 'aadcdn.msauth.net'
+        )
+        $redirectParamNames = @('next', 'redirect', 'redirect_uri', 'returnurl', 'return_url', 'ru', 'goto', 'url', 'target', 'continue')
+        $rawQuery = $uri.Query.TrimStart('?')
+        foreach ($pair in $rawQuery.Split('&')) {
+            if ([string]::IsNullOrEmpty($pair)) { continue }
+            $eqIdx = $pair.IndexOf('=')
+            if ($eqIdx -lt 0) { continue }
+            $rawKey = $pair.Substring(0, $eqIdx)
+            $rawVal = $pair.Substring($eqIdx + 1)
+            $key = try { [System.Uri]::UnescapeDataString($rawKey).Trim().ToLowerInvariant() } catch { $rawKey.Trim().ToLowerInvariant() }
+            if ($redirectParamNames -notcontains $key) { continue }
+            $decodedVal = $rawVal
+            for ($pass = 0; $pass -lt 3; $pass++) {
+                $nextVal = try { [System.Uri]::UnescapeDataString($decodedVal) } catch { $decodedVal }
+                if ([string]::Equals($nextVal, $decodedVal, [StringComparison]::Ordinal)) { break }
+                $decodedVal = $nextVal
+            }
+            # ブラウザはタブ・改行を取り除き、特別スキームでは \ を / と同じに扱う（/\host・\\host・https:\\host はプロトコル相対／絶対 URL。R3-05）。
+            $val = ($decodedVal -replace '[\t\r\n]', '').Trim()
+            if ([string]::IsNullOrEmpty($val)) { continue }
+            $targetUri = $null
+            $isAbsUrl = $false
+            if ($val -match '^[a-zA-Z][a-zA-Z0-9+.\-]*:[/\\]{2,}') {
+                $isAbsUrl = $true
+                $normVal = [regex]::Replace($val, '^([a-zA-Z][a-zA-Z0-9+.\-]*:)[/\\]{2,}', '$1//')
+                if (-not [System.Uri]::TryCreate($normVal, [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+                if ($targetUri.Scheme -ne 'https') { return $false }
+            } elseif ($val -match '^[/\\]{2,}[^/\\?#\s]') {
+                $isAbsUrl = $true
+                if (-not [System.Uri]::TryCreate(('https://' + ($val -replace '^[/\\]+', '')), [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+            }
+            if ($isAbsUrl) {
+                $targetHost = ([string]$targetUri.IdnHost).ToLowerInvariant()
+                if ([string]::IsNullOrWhiteSpace($targetHost)) { return $false }
+                $hostAllowed = ($trustedHosts -contains $targetHost)
+                if (-not $hostAllowed) {
+                    foreach ($ah in $authHosts) {
+                        if ($targetHost -eq $ah -or $targetHost.EndsWith('.' + $ah, [StringComparison]::OrdinalIgnoreCase)) {
+                            $hostAllowed = $true; break
+                        }
+                    }
+                }
+                if (-not $hostAllowed) { return $false }
+            }
+        }
+    }
     $path = $uri.AbsolutePath
-    return ($path -eq '/chat' -or $path -eq '/chat/' -or $path.StartsWith('/chat/', [System.StringComparison]::Ordinal))
+    return ($path -match '^/(?:home|chat)(?:/|$)')
 }
 
 function Assert-YakuCopilotPageTrusted {
@@ -1041,8 +1124,8 @@ function Close-YakuSurplusCopilotTargets {
         $targetUrl = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $target -Name 'url' -Default '')
         if ([string]::IsNullOrWhiteSpace($targetId) -or $targetId -eq $KeepTargetId) { continue }
         if (-not (Test-YakuCopilotUrl -Url $targetUrl)) { continue }
-        $normalized = $targetUrl.TrimEnd('/').ToLowerInvariant()
-        if ($normalized -ne 'https://m365.cloud.microsoft/chat') { continue }
+        $normalized = (($targetUrl -split '[?#]', 2)[0]).TrimEnd('/').ToLowerInvariant()
+        if ($normalized -notin @('https://m365.cloud.microsoft/chat','https://m365.cloud.microsoft/home','https://copilot.cloud.microsoft/chat','https://copilot.cloud.microsoft/home')) { continue }
         try {
             $encodedId = [System.Uri]::EscapeDataString($targetId)
             $null = Invoke-RestMethod -UseBasicParsing -Method Get -Uri "http://127.0.0.1:$Port/json/close/$encodedId" -TimeoutSec 5
@@ -1284,6 +1367,12 @@ const YakuCopilotDom = (() => {
     'input[type="text"]:not([readonly])'
   ];
   const RESPONSE_SELECTORS = [
+    '[data-content="ai-message"]',
+    '.fai-CopilotMessage',
+    '.fai-CopilotMessage__content',
+    '[class*="ai-message" i]',
+    '[role="article"][aria-label*="Copilot" i]',
+    '[data-testid="chatOutput"]',
     '[data-message-author-role="assistant"] [data-content-element]',
     'article[data-message-author-role="assistant"]',
     'div[data-message-author-role="assistant"]',
@@ -1303,6 +1392,42 @@ const YakuCopilotDom = (() => {
     '[class*="assistant" i][class*="message" i]',
     '[class*="response" i]'
   ];
+  const RESPONSE_BODY_SELECTORS = [
+    '[data-testid="markdown-reply"]',
+    '.fai-CopilotMessage__content',
+    '[data-testid="chatOutput"]',
+    '[data-content-element]'
+  ];
+  const REASONING_PANEL_SELECTOR = [
+    '[data-testid*="cot-" i]',
+    '[class*="cot-" i]',
+    '[data-testid*="activity-panel" i]',
+    '[class*="activity-panel" i]',
+    '[data-testid*="reasoning" i]',
+    '[data-content*="reasoning" i]',
+    '[aria-label*="reasoning" i]',
+    '[data-testid*="thinking" i]',
+    '[data-testid*="thought" i]',
+    '[data-testid*="tool-call" i]',
+    '[data-testid*="tool-output" i]',
+    '[data-testid*="tool-execution" i]',
+    '[data-testid*="code-execution" i]',
+    '[aria-label*="推論"]',
+    '[aria-label*="思考"]',
+    '[aria-label*="ツール実行"]'
+  ].join(',');
+  const USER_MESSAGE_SELECTOR = [
+    '[data-content="user-message"]',
+    '[data-testid="user-message"]',
+    '[data-message-author-role="user"]',
+    '[data-testid*="user-message" i]',
+    '[data-testid*="usermessage" i]',
+    '[data-testid*="user-query" i]',
+    '[data-testid*="user-turn" i]',
+    '[class*="ChatMyMessage"]:not([class*="ChatMyMessage__"])',
+    '[class*="fai-MyMessage"]:not([class*="MyMessage__"])',
+    '[class*="UserMessage" i]:not([class*="UserMessage__" i])'
+  ].join(',');
   const STOP_SELECTORS = [
     '.fai-SendButton__stopBackground',
     '[data-testid="stopGeneratingButton"]',
@@ -1376,7 +1501,7 @@ const YakuCopilotDom = (() => {
     if (tag === 'textarea' || tag === 'input') return el.value || '';
     return el.innerText || el.textContent || '';
   };
-  const comparableInputText = (el) => getText(el).replace(/[\u200B\u200C\uFEFF]/g, '');
+  const comparableInputText = (el) => getText(el).replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ');
   const rectOnTopPage = (el) => {
     const r = el.getBoundingClientRect();
     let x = r.left;
@@ -1593,11 +1718,17 @@ const YakuCopilotDom = (() => {
       rangeCount
     };
   };
+  const isFocusedInInput = (inputEl) => {
+    if (!inputEl) return false;
+    const active = activeElementRaw();
+    if (!active) return false;
+    try { return active === inputEl || (typeof inputEl.contains === 'function' && inputEl.contains(active)); } catch (e) { return false; }
+  };
   const focusInput = async () => {
     const item = findInput();
     if (!item) {
       const body = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 700);
-      return { ok:false, error:'input_not_found', url:location.href, title:document.title, bodyPreview:body };
+      return { ok:false, focused:false, error:'input_not_found', url:location.href, title:document.title, bodyPreview:body };
     }
     const input = item.el;
     try { ownerWindow(input).focus(); } catch (e) {}
@@ -1605,7 +1736,8 @@ const YakuCopilotDom = (() => {
     await new Promise(r => setTimeout(r, 80));
     try { input.focus({ preventScroll:false }); } catch (e) { try { input.focus(); } catch (_) {} }
     try { input.click(); } catch (e) {}
-    return { ok:true, input:describe(input, item.selector), textLength:getText(input).trim().length };
+    const focused = isFocusedInInput(input);
+    return { ok:focused, focused, error:focused ? '' : 'input_not_focused', input:describe(input, item.selector), activeElement:activeElementInfo(), textLength:getText(input).trim().length };
   };
   const dispatchInputEvents = (el, data) => {
     try { el.dispatchEvent(new InputEvent('beforeinput', { bubbles:true, cancelable:true, inputType:data ? 'insertText' : 'deleteContentBackward', data:data || null })); } catch (e) {}
@@ -1676,25 +1808,83 @@ const YakuCopilotDom = (() => {
       return { ok:false, error:'set_text_direct_failed', message:e.message, input:describe(input, item.selector), textLength:getText(input).trim().length };
     }
   };
-  const responseElements = () => {
-    const seen = new Set();
+  const isInsideReasoningPanel = (el) => {
+    if (!el || !el.closest) return false;
+    try {
+      const hit = el.closest(REASONING_PANEL_SELECTOR);
+      if (!hit || hit === el) return false;
+      // 回答コンテナ自体が推論パネルを内包しているだけで、el 自身が回答本文の場合は除外しない
+      return true;
+    } catch (e) { return false; }
+  };
+  const compareDomOrder = (a, b) => {
+    if (a === b) return 0;
+    try {
+      if (a && b && typeof a.compareDocumentPosition === 'function') {
+        const pos = a.compareDocumentPosition(b);
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+        if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+      }
+    } catch (e) {}
+    return 0;
+  };
+  const userMessageNodes = () => {
     const out = [];
+    const seen = new Set();
+    for (const root of roots()) {
+      let found = [];
+      try { found = Array.from(root.querySelectorAll(USER_MESSAGE_SELECTOR)); } catch (e) { found = []; }
+      for (const el of found) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out.filter(n => !out.some(o => o !== n && typeof o.contains === 'function' && o.contains(n)));
+  };
+  const userMessageCount = () => userMessageNodes().length;
+  const rawResponseNodes = () => {
+    const seen = new Set();
+    const raw = [];
     for (const item of queryAll(RESPONSE_SELECTORS)) {
-      if (seen.has(item.el)) continue;
-      seen.add(item.el);
-      const text = extractText(item.el);
-      if (!text.trim()) continue;
-      if (!visible(item.el) && text.trim().length < 20) continue;
-      out.push({ el:item.el, selector:item.selector, text:text.trim(), rect:rectOnTopPage(item.el) });
+      const el = item.el;
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (isInsideReasoningPanel(el)) continue;
+      try { if (el.matches && el.matches(REASONING_PANEL_SELECTOR)) continue; } catch (e) {}
+      raw.push({ el, selector:item.selector });
+    }
+    // 同じ応答の外側コンテナと内側要素が両方マッチした場合、最外側ノードのみを残す
+    const outer = raw.filter(item => !raw.some(other => other.el !== item.el && typeof other.el.contains === 'function' && other.el.contains(item.el)));
+    const list = outer.length ? outer : raw;
+    list.sort((a, b) => compareDomOrder(a.el, b.el));
+    return list;
+  };
+  const extractResponseTextFromNode = (node) => {
+    if (!node) return '';
+    try {
+      const bodies = Array.from(node.querySelectorAll(RESPONSE_BODY_SELECTORS.join(','))).filter(b => !isInsideReasoningPanel(b));
+      for (let j = bodies.length - 1; j >= 0; j--) {
+        const t = extractText(bodies[j]);
+        if (t && t.trim()) return t.trim();
+      }
+      if (bodies.length > 0) return '';
+    } catch (e) {}
+    return extractText(node).trim();
+  };
+  const responseElements = () => {
+    const out = [];
+    for (const item of rawResponseNodes()) {
+      const text = extractResponseTextFromNode(item.el);
+      if (!text) continue;
+      if (!visible(item.el) && text.length < 20) continue;
+      out.push({ el:item.el, selector:item.selector, text, rect:rectOnTopPage(item.el) });
     }
     return out;
   };
   const responseElementCount = () => {
-    const seen = new Set();
     let count = 0;
-    for (const item of queryAll(RESPONSE_SELECTORS)) {
-      if (seen.has(item.el)) continue;
-      seen.add(item.el);
+    for (const item of rawResponseNodes()) {
       const text = (item.el.innerText || item.el.textContent || '').trim();
       if (!text) continue;
       if (!visible(item.el) && text.length < 20) continue;
@@ -1711,7 +1901,10 @@ const YakuCopilotDom = (() => {
     if (!element) return '';
     try {
       const clone = element.cloneNode(true);
-      clone.querySelectorAll('script,style,svg,button,[aria-hidden="true"]').forEach(el => el.remove());
+      // ストリーミング中の [data-testid="markdown-reply"] には aria-hidden="true" が付く実測挙動があるため
+      // [aria-hidden="true"] の一律削除は行わず、アイコン・引用番号装飾と CoT/推論パネルのみ除外する。
+      clone.querySelectorAll('script,style,svg,button,i[aria-hidden="true"],sup[aria-hidden="true"],span[role="presentation"][aria-hidden="true"],span[class*="citation" i][aria-hidden="true"],a[class*="citation" i][aria-hidden="true"],.fui-Icon[aria-hidden="true"]').forEach(el => el.remove());
+      try { clone.querySelectorAll(REASONING_PANEL_SELECTOR).forEach(el => el.remove()); } catch (e) {}
       clone.querySelectorAll('ol').forEach(ol => {
         const start = parseInt(ol.getAttribute('start') || '1', 10);
         Array.from(ol.children).forEach((li, index) => {
@@ -1734,13 +1927,24 @@ const YakuCopilotDom = (() => {
   const latestResponse = () => {
     const list = responseElements();
     if (!list.length) return { text:'', selector:'', count:0 };
-    list.sort((a,b) => (a.rect.bottom - b.rect.bottom) || (a.text.length - b.text.length));
+    // 最小化・スクロールで崩れる rect.bottom ソートは使わず、DOM 出現順で末尾の非空応答を採用する。
     const last = list[list.length - 1];
     return { text:last.text, selector:last.selector, count:list.length, rect:{ x:Math.round(last.rect.left), y:Math.round(last.rect.top), width:Math.round(last.rect.width), height:Math.round(last.rect.height) } };
   };
   const thinkingInfo = () => {
     const selectors = [
       '[data-testid="loading-message"]',
+      '[data-testid*="cot-" i]',
+      '[class*="cot-" i]',
+      '[data-testid*="activity-panel" i]',
+      '[class*="activity-panel" i]',
+      '[data-testid*="reasoning" i]',
+      '[data-content*="reasoning" i]',
+      '[data-testid*="thought" i]',
+      '[aria-busy="true"]',
+      '[role="progressbar"]',
+      'details',
+      'summary',
       '[role="status"]',
       '[aria-live="polite"]',
       '[aria-live="assertive"]',
@@ -1749,48 +1953,146 @@ const YakuCopilotDom = (() => {
       '[class*="thinking" i]',
       '[class*="generating" i]'
     ];
-    const pattern = /thinking|working|checking|searching|analyzing|generating|preparing|organizing|gathering|reasoning|処理中|整理しています|情報を整理|確認しています|確認中|考えています|考え中|調べています|検索しています|分析しています|処理しています|回答を準備|準備しています|作成しています/i;
+    const pattern = /コーディングと実行|コードを実行|\d+\s*(?:ms|[ms]|秒|分)\s*間の推論|推論(?:中|しています)|分析(?:中|しています)|Coding and executing|Reasoned for\s+\d+|thinking(?:\.\.\.|…|\s+for\s+\d+)|reasoning(?:\.\.\.|…|\s+for\s+\d+)|working|checking|searching|analy[sz]ing|generating|preparing|organizing|gathering|処理中|整理しています|情報を整理|確認しています|確認中|考えています|考え中|調べています|検索しています|処理しています|回答を準備|準備しています|作成しています/i;
+    const progressTextRx = /コーディングと実行|コードを実行|\d+\s*(?:ms|[ms]|秒|分)\s*間の推論|推論(?:中|しています)|分析(?:中|しています)|Coding and executing|Reasoned for\s+\d+|Thinking(?:\.\.\.|…|\s+for\s+\d+)|Reasoning(?:\.\.\.|…|\s+for\s+\d+)|Analy[sz]ing\b/i;
+    const chromeSel = 'nav,header,footer,aside,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[role="dialog"],[role="alertdialog"],[role="menu"],[role="toolbar"],.fui-DialogSurface';
+    const inputItem = findInput();
+    const inputEl = inputItem ? inputItem.el : null;
+    const inputScope = inputEl ? chatInputScope(inputEl) : null;
+    const inputRect = inputEl ? rectOnTopPage(inputEl) : null;
+    const respNodes = rawResponseNodes();
+    const lastRespEl = respNodes.length ? respNodes[respNodes.length - 1].el : null;
+    const lastRespRect = lastRespEl ? rectOnTopPage(lastRespEl) : null;
+    const users = userMessageNodes();
+    const lastUser = users.length ? users[users.length - 1] : null;
+    const isNearComposerOrLatestResponse = (el) => {
+      try { if (inputScope && inputScope.contains(el)) return true; } catch (e) {}
+      try { if (lastRespEl && (lastRespEl === el || lastRespEl.contains(el))) return true; } catch (e) {}
+      try {
+        if (lastUser && (el.compareDocumentPosition(lastUser) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        if (lastUser && (lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+          if (!inputEl || (inputEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING)) return true;
+        }
+      } catch (e) {}
+      const r = rectOnTopPage(el);
+      if (inputRect && Math.abs((r.cy || 0) - (inputRect.cy || 0)) <= 180) return true;
+      if (lastRespRect && r.bottom >= (lastRespRect.top - 80) && r.top <= (lastRespRect.bottom + 180)) return true;
+      return false;
+    };
     const seen = new Set();
     for (const item of queryAll(selectors)) {
       const el = item.el;
       if (seen.has(el)) continue;
       seen.add(el);
       if (!visible(el)) continue;
+      if (inputEl && (el === inputEl || (typeof el.contains === 'function' && el.contains(inputEl)) || (typeof inputEl.contains === 'function' && inputEl.contains(el)))) continue;
+      try { if (el.closest && el.closest(chromeSel)) continue; } catch (e) {}
       const text = (getText(el) || '').replace(/\s+/g, ' ').trim();
       const label = (labelOf(el) || '').replace(/\s+/g, ' ').trim();
-      const structural = item.selector.indexOf('loading-message') >= 0;
+      const selLower = String(item.selector || '').toLowerCase();
+      const isBusyOrProgress = selLower.indexOf('aria-busy') >= 0 || selLower.indexOf('progressbar') >= 0;
+      const structural = selLower.indexOf('loading-message') >= 0 ||
+        selLower.indexOf('cot-') >= 0 ||
+        selLower.indexOf('activity-panel') >= 0 ||
+        selLower.indexOf('reasoning') >= 0 ||
+        isBusyOrProgress;
+      const isDetails = selLower === 'details' || selLower === 'summary';
+      if (isDetails && !progressTextRx.test(text + ' ' + label)) continue;
       if (!structural && !pattern.test(text + ' ' + label)) continue;
       let inChatArea = false;
-      try { inChatArea = !!el.closest('main,[role="main"],article,[data-message-author-role="assistant"]'); } catch (e) {}
-      const semanticStatus = (el.getAttribute('role') || '').toLowerCase() === 'status' || !!el.getAttribute('aria-live');
-      if (!structural && !inChatArea && !semanticStatus && !/thinking|generating/i.test(item.selector)) continue;
+      try { inChatArea = !!el.closest('main,[role="main"],article,[data-message-author-role="assistant"],[data-content="ai-message"],.fai-CopilotMessage'); } catch (e) {}
+      if (isBusyOrProgress && (!inChatArea || !isNearComposerOrLatestResponse(el))) continue;
+      const semanticStatus = (el.getAttribute('role') || '').toLowerCase() === 'status' || !!el.getAttribute('aria-live') || el.getAttribute('aria-busy') === 'true' || (el.getAttribute('role') || '').toLowerCase() === 'progressbar';
+      if (!structural && !inChatArea && !semanticStatus && !/thinking|generating/i.test(selLower)) continue;
       return { active:true, selector:item.selector, textLength:text.length, preview:text.slice(0, 120) };
+    }
+    // /home 会話エリア内の進捗テキスト（ユーザー発言より後・入力欄より前・ボタン除外）をフォールバック検出
+    if (lastUser) {
+      const protectedSel = RESPONSE_SELECTORS.concat([USER_MESSAGE_SELECTOR, '#m365-chat-editor-target-element', 'textarea', 'input', '[role="textbox"]', '[contenteditable="true"]', 'button', '[role="button"]', 'a']).join(',');
+      for (const root of roots()) {
+        let nodes = [];
+        try { nodes = Array.from(root.querySelectorAll('div,span,p')); } catch (e) { nodes = []; }
+        for (const el of nodes) {
+          if (seen.has(el) || !visible(el)) continue;
+          try {
+            if (!(lastUser.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+            if (inputEl && !(inputEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING)) continue;
+            if (el.closest(chromeSel) || el.closest(protectedSel) || el.querySelector(protectedSel)) continue;
+          } catch (e) { continue; }
+          const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!text || text.length > 120 || !progressTextRx.test(text)) continue;
+          return { active:true, selector:'chat-progress-text', textLength:text.length, preview:text.slice(0, 120) };
+        }
+      }
     }
     return { active:false, selector:'', textLength:0, preview:'' };
   };
-  const findStopButton = () => {
+  const isExcludedStopLabel = (rawLabel) => /共有|shar(?:e|ing)|録音|録画|record|音声|voice|マイク|microphone|読み上げ|read\s*aloud|speak|dictat|ディクテーション/i.test(String(rawLabel || ''));
+  const isStopLabel = (rawLabel) => {
+    const s = String(rawLabel || '').replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 60) return false;
+    if (isExcludedStopLabel(s)) return false;
+    return /^(?:応答の?生成を停止|生成を停止|応答を停止|停止する|停止|Stop(?:\s+generating|\s+responding)?)(?:\s*[（(](?:Esc|Escape)[)）])?$/i.test(s);
+  };
+  const findStopButton = (strictOnly = false) => {
     const inputItem = findInput();
     const inputRect = inputItem ? rectOnTopPage(inputItem.el) : null;
-    for (const item of queryAll(STOP_SELECTORS)) {
+    const inputScope = inputItem ? chatInputScope(inputItem.el) : null;
+    const sendSlotRects = [];
+    for (const sItem of queryAll(['.fai-SendButton', '[class*="SendButton"]'])) {
+      if (visible(sItem.el)) sendSlotRects.push(rectOnTopPage(sItem.el));
+    }
+    const seen = new Set();
+    const strictItems = queryAll(STOP_SELECTORS).map(x => ({ el:x.el, selector:x.selector, fromStopSelector:true }));
+    const genericItems = strictOnly ? [] : queryAll(['button', '[role="button"]']).map(x => ({ el:x.el, selector:x.selector, fromStopSelector:false }));
+    const candidates = strictItems.concat(genericItems);
+    for (const item of candidates) {
       let el = item.el;
       try { el = item.el.closest('button,[role="button"],a') || item.el; } catch (e) {}
-      const label = (labelOf(el) + ' ' + labelOf(item.el)).trim();
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      if (!visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+      const dialog = closestDialog(el);
+      if (dialog && !dialogContainsChatInput(dialog)) continue;
+      try { if (el.closest('nav,aside,[role="navigation"],[role="complementary"]')) continue; } catch (e) {}
       const tag = (el.tagName || '').toLowerCase();
       const isControl = tag === 'button' || tag === 'a' || (el.getAttribute('role') || '').toLowerCase() === 'button';
-      if (!(visible(el) && isControl && /Stop generating|生成を停止|応答を停止|停止する|Cancel/i.test(label))) continue;
+      if (!isControl) continue;
+      const ownLabels = [
+        el.getAttribute('aria-label'),
+        el.getAttribute('title'),
+        el.innerText || el.textContent,
+        item.el !== el ? item.el.getAttribute('aria-label') : '',
+        item.el !== el ? item.el.getAttribute('title') : ''
+      ];
+      if (ownLabels.some(isExcludedStopLabel)) continue;
+      const isExplicitStopStructural = item.fromStopSelector && (
+        item.selector === '.fai-SendButton__stopBackground' ||
+        item.selector === '[data-testid="stopGeneratingButton"]' ||
+        item.selector === '[data-testid="stop-button"]'
+      );
+      const matchedStopLabel = ownLabels.some(isStopLabel);
+      if (!matchedStopLabel && !isExplicitStopStructural) continue;
       const r = rectOnTopPage(el);
-      const lower = label.toLowerCase();
-      const classText = String(el.className || '') + ' ' + String(item.el.className || '');
-      const sendButtonLike = /fai-sendbutton|sendbutton|chatinput__send/i.test(classText) || /生成を停止|stop generating/i.test(lower);
-      const nearInput = inputRect ? (Math.abs((r.cx || 0) - (inputRect.right || inputRect.cx || 0)) < 360 && Math.abs((r.cy || 0) - (inputRect.cy || inputRect.bottom || 0)) < 300) : true;
       const inMainChatArea = r.bottom > 0 && r.top < (window.innerHeight || 10000) + 120;
-      if (sendButtonLike && nearInput && inMainChatArea) return { el, label, selector:item.selector, rect:r };
+      let inInputScope = false;
+      try { inInputScope = !!(inputScope && (inputScope.contains(el) || inputScope.contains(item.el))); } catch (e) {}
+      const hasSendBtnClass = /fai-SendButton/i.test(String(el.className || '') + ' ' + String(item.el.className || ''));
+      const nearSendSlot = sendSlotRects.some(sr => Math.abs((r.cx || 0) - (sr.cx || 0)) < 120 && Math.abs((r.cy || 0) - (sr.cy || 0)) < 100);
+      const nearComposerSend = inputRect ? (Math.abs((r.cx || 0) - (inputRect.right || inputRect.cx || 0)) < 180 && Math.abs((r.cy || 0) - (inputRect.cy || inputRect.bottom || 0)) < 140) : false;
+      const inComposerOrSendArea = inInputScope || hasSendBtnClass || nearSendSlot || nearComposerSend;
+      const allowedArea = isExplicitStopStructural ? (inComposerOrSendArea || !inputItem) : inComposerOrSendArea;
+      if (inMainChatArea && allowedArea) {
+        const displayLabel = ownLabels.find(isStopLabel) || String(el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        return { el, label:displayLabel.slice(0, 200), selector:item.selector, fromStopSelector:!!item.fromStopSelector, rect:r };
+      }
     }
     return null;
   };
-  const hasStop = () => !!findStopButton();
+  const hasStop = () => !!findStopButton(false);
   const clickStopButton = async () => {
-    const c = findStopButton();
+    // 応答完了時の自動停止クリックは STOP_SELECTORS 由来の厳密候補のみに限定する
+    const c = findStopButton(true);
     if (!c) return { ok:false, reason:'stop_button_not_found' };
     const el = c.el;
     const before = state();
@@ -1820,54 +2122,197 @@ const YakuCopilotDom = (() => {
   };
   const closestDialog = (el) => {
     if (!el) return null;
-    try { return el.closest('[role="dialog"],.fui-DialogSurface'); } catch (e) { return null; }
+    try { return el.closest('[role="dialog"],[role="alertdialog"],.fui-DialogSurface,dialog[open]'); } catch (e) { return null; }
   };
   const dialogContainsChatInput = (dialog) => {
     if (!dialog) return false;
     const input = findInput();
     try { return !!(input && dialog.contains(input.el)); } catch (e) { return false; }
   };
+  // R3-02：ダイアログ判定用（広い）。モーダルの文面にだけ使う（R2-04 で追加した本人確認・認証・承認・MFA 等を含む）。
+  const isSecurityDialogText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|\b(?:identity|verify|approve|mfa|2fa|authenticator)\b|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認|追加の確認|多要素|認証|承認|不審なアクティビティ/i.test(String(text || ''));
+  // R3-02：通知・バナー走査用（狭い）。CAPTCHA・セキュリティ確認・人間であることの確認など明確な語だけに一致させ、
+  // 「認証」「承認」「verify」等を含む一般のお知らせで COPILOT_SECURITY_CHECK 停止しないようにする。
+  const isSecurityNoticeText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認が必要|不審なアクティビティ/i.test(String(text || ''));
+  const isLoginDialogText = (text) => /サインイン|ログイン|sign\s*in|log\s*in|セッション(?:の有効期限)?が切れ|session\s+(?:has\s+)?expired|再度サインイン|パスワード|password|verification\s*code|確認コード/i.test(String(text || ''));
+  const isAnnouncementDialogText = (text) => /新機能|お知らせ|アップデート|新しいモデル|ヒント|チュートリアル|はじめよう|ようこそ|what'?s\s+new|new\s+feature|announcement|introducing|welcome\s+to|get\s+started|release\s+notes|\btips?\b/i.test(String(text || ''));
+  const ownDialogButtonLabels = (b) => [b.getAttribute('aria-label'), b.getAttribute('title'), b.innerText || b.textContent]
+    .map(v => String(v || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const isExactSafeCloseButton = (b) => {
+    const labels = ownDialogButtonLabels(b);
+    if (!labels.length) return false;
+    if (labels.some(l => /send|submit|\u9001\u4fe1|\u9001\u308b/i.test(l))) return false;
+    return labels.some(l => /^(?:cancel|\u30ad\u30e3\u30f3\u30bb\u30eb|close|\u9589\u3058\u308b|[\u00d7\u2715x])$/i.test(l));
+  };
   const blockingDialogs = () => {
     const found = [];
     const seen = new Set();
-    for (const item of queryAll(['[role="dialog"]', '.fui-DialogSurface'])) {
+    for (const item of queryAll(['[role="dialog"]', '[role="alertdialog"]', '.fui-DialogSurface', 'dialog[open]'])) {
       const dialog = item.el;
       if (seen.has(dialog) || !visible(dialog) || dialogContainsChatInput(dialog)) continue;
       seen.add(dialog);
-      const text = getText(dialog).replace(/\s+/g, ' ').trim();
+      const aria = String(dialog.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const text = (aria ? aria + ' ' : '') + getText(dialog).replace(/\s+/g, ' ').trim();
       const classText = String(dialog.className || '');
-      const surveyLike = /obf-|\u3054\u610f\u898b|\u30d5\u30a3\u30fc\u30c9\u30d0\u30c3\u30af|\u52e7\u3081\u308b\u53ef\u80fd\u6027|survey|feedback|recommend/i.test(classText + ' ' + text);
+      const combined = classText + ' ' + text;
+      const securityCheckLike = isSecurityDialogText(combined);
+      const loginLike = !securityCheckLike && isLoginDialogText(combined);
+      const surveyLike = !securityCheckLike && !loginLike && /obf-|\u3054\u610f\u898b|\u30d5\u30a3\u30fc\u30c9\u30d0\u30c3\u30af|\u52e7\u3081\u308b\u53ef\u80fd\u6027|survey|feedback|recommend/i.test(combined);
+      const announcementLike = !securityCheckLike && !loginLike && !surveyLike && isAnnouncementDialogText(combined);
       const controls = Array.from(dialog.querySelectorAll('button,[role="button"]')).filter(visible);
-      const safeClose = controls.find(b => /^(cancel|\u30ad\u30e3\u30f3\u30bb\u30eb|close|\u9589\u3058\u308b)(\s+\1)*$/i.test((labelOf(b) || '').replace(/\s+/g, ' ').trim()) || /^[\u00d7x](\s+[\u00d7x])*$/i.test((labelOf(b) || '').replace(/\s+/g, ' ').trim())) ||
-        controls.find(b => /cancel|\u30ad\u30e3\u30f3\u30bb\u30eb|close|\u9589\u3058\u308b/i.test(labelOf(b) || '')) || null;
-      found.push({ dialog, selector:item.selector, text, classText, surveyLike, safeClose });
+      let safeClose = null;
+      if (surveyLike || announcementLike) {
+        safeClose = controls.find(isExactSafeCloseButton) || null;
+        if (!safeClose && surveyLike) {
+          safeClose = controls.find(b => {
+            const joined = ownDialogButtonLabels(b).join(' ');
+            return /cancel|\u30ad\u30e3\u30f3\u30bb\u30eb|close|\u9589\u3058\u308b/i.test(joined) && !/send|submit|\u9001\u4fe1|\u9001\u308b/i.test(joined);
+          }) || null;
+        }
+      }
+      found.push({ dialog, selector:item.selector, text:text.trim(), classText, surveyLike, announcementLike, securityCheckLike, loginLike, safeClose });
     }
     return found;
   };
   const blockingDialogInfo = () => {
     const dialogs = blockingDialogs();
     if (!dialogs.length) return null;
-    const d = dialogs[0];
+    const d = dialogs.find(x => x.securityCheckLike) || dialogs.find(x => x.loginLike) || dialogs.find(x => x.surveyLike) || dialogs.find(x => x.announcementLike) || dialogs[0];
     return {
       selector:d.selector,
       className:d.classText.slice(0, 260),
       textPreview:d.text.slice(0, 240),
       surveyLike:!!d.surveyLike,
+      announcementLike:!!d.announcementLike,
+      securityCheckLike:!!d.securityCheckLike,
+      loginLike:!!d.loginLike,
       safeCloseAvailable:!!d.safeClose,
-      safeCloseLabel:d.safeClose ? (labelOf(d.safeClose) || '').replace(/\s+/g, ' ').trim().slice(0, 100) : ''
+      safeCloseLabel:d.safeClose ? (ownDialogButtonLabels(d.safeClose)[0] || '').slice(0, 100) : ''
     };
   };
   const closeBlockingDialog = async () => {
     const dialogs = blockingDialogs();
     if (!dialogs.length) return { ok:true, reason:'no-blocking-dialog' };
-    const d = dialogs[0];
+    // セキュリティ確認・サインイン系ダイアログは絶対に自動クリックしない
+    const sec = dialogs.find(x => x.securityCheckLike);
+    if (sec) return { ok:false, reason:'security-check-dialog-not-auto-closed', dialog:blockingDialogInfo() };
+    const loginDlg = dialogs.find(x => x.loginLike);
+    if (loginDlg) return { ok:false, reason:'login-dialog-not-auto-closed', dialog:blockingDialogInfo() };
+    // R2-04: 自動クローズはアンケートと既知のお知らせのみに限定。未分類ダイアログは閉じずに返す。
+    const d = dialogs.find(x => x.surveyLike) || dialogs.find(x => x.announcementLike);
+    if (!d) return { ok:false, reason:'unclassified-dialog-not-auto-closed', dialog:blockingDialogInfo() };
     if (!d.safeClose) return { ok:false, reason:'safe-close-control-not-found', dialog:blockingDialogInfo() };
-    const label = (labelOf(d.safeClose) || '').replace(/\s+/g, ' ').trim();
+    const label = (ownDialogButtonLabels(d.safeClose)[0] || labelOf(d.safeClose) || '').replace(/\s+/g, ' ').trim();
     if (/send|submit|\u9001\u4fe1|\u9001\u308b/i.test(label)) return { ok:false, reason:'unsafe-send-control-rejected', dialog:blockingDialogInfo() };
     try { d.safeClose.click(); } catch (e) { return { ok:false, reason:'safe-close-click-failed', message:String(e && e.message || e), dialog:blockingDialogInfo() }; }
     await new Promise(r => setTimeout(r, 500));
     const remaining = blockingDialogs();
     return { ok:remaining.length === 0, reason:remaining.length === 0 ? 'blocking-dialog-closed' : 'blocking-dialog-remains', clickedLabel:label, remainingCount:remaining.length, dialog:remaining.length ? blockingDialogInfo() : null };
+  };
+  const tempChatState = () => {
+    const rx = /一時的なチャット|一時チャット|temporary chat/i;
+    const lab = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).replace(/\s+/g, ' ').trim();
+    const isOn = (e) => ['aria-pressed', 'aria-checked', 'aria-selected'].some(a => e.getAttribute(a) === 'true');
+    const toggleSel = 'button,[role="button"],[role="switch"],[role="checkbox"],[role="menuitemcheckbox"],[role="tab"],[aria-pressed],[aria-checked]';
+    const toggles = [];
+    const seenToggles = new Set();
+    for (const root of roots()) {
+      let found = [];
+      try { found = Array.from(root.querySelectorAll(toggleSel)); } catch (e) { found = []; }
+      for (const e of found) {
+        if (seenToggles.has(e)) continue;
+        seenToggles.add(e);
+        const l = lab(e);
+        if (!l || l.length > 120 || !rx.test(l)) continue;
+        toggles.push({ el:e, label:l.slice(0, 80), on:isOn(e) });
+      }
+    }
+    const banners = [];
+    const bannerSel = '[data-testid*="temporary" i],[data-testid*="tempchat" i],[data-testid*="temp-chat" i],[class*="temporarychat" i],[class*="temporary-chat" i],[class*="tempchat" i],[role="status"],[role="note"],[role="banner"],[role="alert"]';
+    for (const root of roots()) {
+      let found = [];
+      try { found = Array.from(root.querySelectorAll(bannerSel)); } catch (e) { found = []; }
+      for (const e of found) {
+        if (!visible(e)) continue;
+        try { if (e.matches(toggleSel)) continue; } catch (_) {}
+        if (toggles.some(t => e.contains(t.el) || t.el.contains(e))) continue;
+        const l = lab(e);
+        if (!l || l.length > 200 || !rx.test(l) || /オフ|無効|\boff\b|disabled/i.test(l)) continue;
+        banners.push(l.slice(0, 80));
+      }
+    }
+    const pressed = toggles.filter(t => t.on);
+    return {
+      on: pressed.length > 0 || banners.length > 0,
+      toggle: pressed.length ? pressed[0].label : '',
+      pressedCount: pressed.length,
+      toggleCount: toggles.length,
+      banner: banners[0] || '',
+      hasPressedToggle: pressed.length > 0
+    };
+  };
+  const disableTempChat = async () => {
+    const rx = /一時的なチャット|一時チャット|temporary chat/i;
+    const lab = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' + (e.textContent || '')).replace(/\s+/g, ' ').trim();
+    const isOn = (e) => ['aria-pressed', 'aria-checked', 'aria-selected'].some(a => e.getAttribute(a) === 'true');
+    const toggleSel = 'button,[role="button"],[role="switch"],[role="checkbox"],[role="menuitemcheckbox"],[role="tab"],[aria-pressed],[aria-checked]';
+    for (const root of roots()) {
+      let found = [];
+      try { found = Array.from(root.querySelectorAll(toggleSel)); } catch (e) { found = []; }
+      for (const e of found) {
+        if (!visible(e) || !isOn(e)) continue;
+        const l = lab(e);
+        if (!l || l.length > 120 || !rx.test(l)) continue;
+        try { e.click(); } catch (err) { return { clicked:false, reason:'temp_chat_toggle_click_failed', message:String(err && err.message || err), label:l.slice(0, 80) }; }
+        await new Promise(r => setTimeout(r, 350));
+        return { clicked:true, label:l.slice(0, 80), after:tempChatState() };
+      }
+    }
+    return { clicked:false, reason:'temp_chat_toggle_not_found' };
+  };
+  const copilotIssueInfo = (latestRespObj) => {
+    const dialogs = blockingDialogs();
+    const sec = dialogs.find(d => d.securityCheckLike);
+    if (sec) {
+      return { kind:'security_check', errorCode:'COPILOT_SECURITY_CHECK', source:'dialog', preview:sec.text.slice(0, 200) };
+    }
+    // R3-B：上限は「達した」意味だけに一致させる（approaching / almost reached / 上限に達しそう 等の警告文には一致しない）。
+    const rateLimitRx = /too\s+many\s+requests|rate[\s-]*limited|\b(?:limit|quota)\s+(?:has\s+been\s+|was\s+)?(?:reached|exceeded)|(?<!almost\s|nearly\s|close\s+to\s|approaching\s)(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:daily\s+|weekly\s+|message\s+|usage\s+|conversation\s+|rate\s+)?(?:limit|quota)|リクエストが多すぎ|リクエスト数が上限に達|(?:利用|使用|メッセージ|会話)(?:の)?(?:回数)?(?:の)?上限に達し(?!そう|かけ)|制限に達し(?!そう|かけ)|しばらく(?:時間を(?:置|お)いて|して)から/i;
+    const autoFallbackRx = /(?:Auto|自動)\s*を使用|using\s+(?:Auto|automatic)|switched\s+(?:you\s+)?to\s+(?:Auto|automatic)/i;
+    const busyRx = /混み合って|混雑して|high\s+demand|temporarily\s+unavailable|service\s+is\s+(?:busy|overloaded)|サーバーが混雑|現在大変混み合って/i;
+    const replyErrorRx = /申し訳ございません[。\s]*(?:問題が発生しました|エラーが発生しました)|問題が発生しました|エラーが発生しました|something\s+went\s+wrong|an\s+error\s+occurred|couldn['’]t\s+generate\s+a\s+response/i;
+    const refusalRx = /^(?:申し訳ございません[\s\S]{0,400}(?:応答|回答|対応)できません(?:でした)?|それに応答できません(?:でした)?|(?:sorry[\s\S]{0,120})?(?:i\s+cannot|i\s+can't|unable\s+to)\s+(?:respond|complete|help|translate|assist)[\s\S]{0,400})[。.!?\s]*$/i;
+    const noticeSel = '[role="alert"],[role="status"],.fui-MessageBar,[data-testid*="banner" i],[data-testid*="toast" i]';
+    const protectedSel = RESPONSE_SELECTORS.concat([USER_MESSAGE_SELECTOR, REASONING_PANEL_SELECTOR, '#m365-chat-editor-target-element', 'textarea', 'input', '[role="textbox"]', '[contenteditable="true"]']).join(',');
+    const navSel = 'nav,aside,[role="navigation"],[role="complementary"]';
+    const outputMarkerRx = /YAKULINGO_END:|FULL_TEXT\s*:|JAPANESE_TEXT\s*:|\[\[ID:\d+\]\]/i;
+    const noticeTexts = [];
+    for (const item of queryAll([noticeSel])) {
+      const n = item.el;
+      if (!visible(n)) continue;
+      // role の無い aria-live 領域（読み上げ用ライブリージョン等）は通知対象外にする
+      if (n.hasAttribute('aria-live') && !String(n.getAttribute('role') || '').trim()) continue;
+      try { if (n.closest(protectedSel) || n.querySelector(protectedSel) || n.closest(navSel)) continue; } catch (e) { continue; }
+      const t = (getText(n) || '').replace(/\s+/g, ' ').trim();
+      if (!t || t.length > 600 || outputMarkerRx.test(t) || noticeTexts.includes(t)) continue;
+      noticeTexts.push(t);
+    }
+    for (const t of noticeTexts) {
+      if (isSecurityNoticeText(t)) return { kind:'security_check', errorCode:'COPILOT_SECURITY_CHECK', source:'notice', preview:t.slice(0, 200) };
+      if (rateLimitRx.test(t) && !autoFallbackRx.test(t)) return { kind:'rate_limit', errorCode:'COPILOT_RATE_LIMIT', source:'notice', preview:t.slice(0, 200) };
+      if (busyRx.test(t)) return { kind:'busy', errorCode:'COPILOT_BUSY', source:'notice', preview:t.slice(0, 200) };
+      if (replyErrorRx.test(t)) return { kind:'reply_error', errorCode:'COPILOT_REPLY_ERROR', source:'notice', preview:t.slice(0, 200) };
+    }
+    const latest = latestRespObj || latestResponse();
+    const replyText = String((latest && latest.text) || '').trim();
+    if (replyText && replyText.length <= 1200 && !outputMarkerRx.test(replyText)) {
+      if (rateLimitRx.test(replyText) && !autoFallbackRx.test(replyText)) return { kind:'rate_limit', errorCode:'COPILOT_RATE_LIMIT', source:'reply', preview:replyText.slice(0, 200) };
+      if (busyRx.test(replyText)) return { kind:'busy', errorCode:'COPILOT_BUSY', source:'reply', preview:replyText.slice(0, 200) };
+      if (replyErrorRx.test(replyText)) return { kind:'reply_error', errorCode:'COPILOT_REPLY_ERROR', source:'reply', preview:replyText.slice(0, 200) };
+      if (refusalRx.test(replyText)) return { kind:'refusal', errorCode:'COPILOT_REFUSAL', source:'reply', preview:replyText.slice(0, 200) };
+    }
+    return null;
   };
   const chatInputScope = (input) => {
     if (!input) return null;
@@ -1904,17 +2349,19 @@ const YakuCopilotDom = (() => {
       if (dialog && !dialogContainsChatInput(dialog)) reasons.push('inside-non-chat-dialog');
       if (/obf-/i.test(String(el.className || '') + ' ' + String(matchedEl.className || '') + ' ' + String(dialog ? dialog.className : ''))) reasons.push('obf-survey-control');
       const sendAriaLabel = String(el.getAttribute('aria-label') || matchedEl.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-      if (!/^(送信|Send)$/i.test(sendAriaLabel)) reasons.push('unverified-send-aria-label:' + sendAriaLabel.slice(0, 100));
       let inChatScope = false;
       if (inputItem) {
         try {
           inChatScope = !!(inputScope && (inputScope.contains(el) || inputScope.contains(matchedEl)));
         } catch (e) {}
       }
+      const strictSendAria = /^(送信|Send)$/i.test(sendAriaLabel);
+      const scopedSendAria = inChatScope && /^(送信|Send|Send message.*|Send prompt.*|メッセージを送信|プロンプトを送信|Copilot\s*に送信)$/i.test(sendAriaLabel);
+      if (!strictSendAria && !scopedSendAria) reasons.push('unverified-send-aria-label:' + sendAriaLabel.slice(0, 100));
       if (!visible(el)) reasons.push('not-visible-action-element');
       if (!visible(matchedEl)) reasons.push('not-visible-matched-element');
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') reasons.push('disabled');
-      if (/stop|cancel|停止|キャンセル|regenerate|再生成|attach|添付|microphone|voice|ボイス|音声|マイク|音声チャット|new chat|新しいチャット|clear|クリア|close|閉じる|search|検索|library|ライブラリ|file|ファイル|mail|メール|contact|連絡先|meeting|会議/.test(lower)) reasons.push('non-send-control:' + label.slice(0, 100));
+      if (/フィードバック|feedback|survey|アンケート|stop|cancel|停止|キャンセル|regenerate|再生成|attach|添付|microphone|voice|ボイス|音声|マイク|音声チャット|new chat|新しいチャット|clear|クリア|close|閉じる|search|検索|library|ライブラリ|file|ファイル|mail|メール|contact|連絡先|meeting|会議/.test(lower)) reasons.push('non-send-control:' + label.slice(0, 100));
       let score = 0;
       const hasLabelSend = /send|submit|送信|送る/.test(lower);
       const hasClassSend = /sendbutton|fai-sendbutton/.test(lower);
@@ -2066,12 +2513,23 @@ const YakuCopilotDom = (() => {
     // repeatedly reading the whole body during normal translation polling.
     const bodyText = input ? '' : (document.body ? document.body.innerText || '' : '').slice(0, 7000);
     const url = location.href || '';
-    const loginDetected = /login\.microsoftonline|login\.live|authn\.microsoft|account\.microsoft|signin|oauth|authorize/i.test(url) ||
-      !!document.querySelector('input[type="password"], input[name="loginfmt"], input[name="passwd"], input[autocomplete="one-time-code"]') ||
-      /サインイン|ログイン|Sign in|Sign-in|password|パスワード|認証|verification code|コードの入力/i.test(bodyText);
+    const host = String(location.hostname || '').toLowerCase();
+    const onTrustedOrigin = (location.protocol === 'https:') && (host === 'm365.cloud.microsoft' || host === 'copilot.cloud.microsoft');
+    const authHost = /^(?:login\.microsoftonline\.com|login\.microsoft\.com|login\.live\.com|login\.windows\.net|account\.live\.com|account\.microsoft\.com|aadcdn\.msauth\.net)$/.test(host);
+    const hasAuthInput = queryAll(['input[type="password"]', 'input[name="loginfmt"]', 'input[name="passwd"]', 'input[autocomplete="one-time-code"]']).some(x => visible(x.el));
+    const signInButton = input ? null : (queryAll(['button', 'a', '[role="button"]']).find(x => {
+      if (!visible(x.el)) return false;
+      const t = String(x.el.getAttribute('aria-label') || x.el.innerText || x.el.textContent || '').replace(/\s+/g, ' ').trim();
+      return t.length > 0 && t.length <= 40 && /^(?:サインイン|ログイン|Sign\s*in|Log\s*in)(?:\s+.*)?$/i.test(t);
+    }) || null);
+    const loginHardDetected = authHost || hasAuthInput || (!onTrustedOrigin && /(?:login\.microsoftonline|login\.live|authn\.microsoft|account\.microsoft|signin|sign-in|oauth|authorize)/i.test(url));
+    const loginButtonDetected = !input && onTrustedOrigin && !!signInButton;
+    const loginDetected = loginHardDetected || loginButtonDetected;
     const sendInfo = sendButtonInfo();
     const voiceChatInfo = sendInfo ? null : voiceChatButtonInfo();
-    const dialogs = loginDetected ? [] : blockingDialogs();
+    const dialogs = loginHardDetected ? [] : blockingDialogs();
+    const temp = tempChatState();
+    const issue = loginHardDetected ? null : copilotIssueInfo(includeResponseText ? latest : null);
     return {
       url,
       title: document.title || '',
@@ -2085,14 +2543,21 @@ const YakuCopilotDom = (() => {
       voiceChatButton: voiceChatInfo,
       composerReady: !!input && (!!sendInfo || !!voiceChatInfo),
       responseCount: latest.count,
+      userMessageCount: userMessageCount(),
       latestResponseText: latest.text,
       latestResponseSelector: latest.selector,
       mainTextLength: mainText.length,
       generating: generating(),
+      tempChatOn: !!temp.on,
+      tempChatLabel: temp.toggle || temp.banner || '',
       modelSwitcherLabel: modelSwitcherLabel(),
       loginDetected,
+      loginHardDetected,
+      loginButtonDetected,
+      onTrustedOrigin,
       blockingDialog: dialogs.length ? blockingDialogInfo() : null,
       blockingDialogCount: dialogs.length,
+      copilotIssue: issue,
       sampleInputs: includeResponseText ? sampleInputs() : [],
       bodyPreview: bodyText.replace(/\s+/g, ' ').slice(0, 700)
     };
@@ -2112,8 +2577,47 @@ const YakuCopilotDom = (() => {
       selection: selectionInfo()
     };
   };
+  const isTrustedCopilotLocation = () => {
+    try {
+      const u = new URL(String(location.href || ''));
+      const host = String(u.hostname || '').toLowerCase();
+      if (u.protocol !== 'https:') return false;
+      if (host !== 'm365.cloud.microsoft' && host !== 'copilot.cloud.microsoft') return false;
+      if (u.port && u.port !== '443') return false;
+      if (u.username || u.password) return false;
+      return /^\/(?:home|chat)(?:\/|$)/i.test(u.pathname || '');
+    } catch (e) {
+      return false;
+    }
+  };
+  const enterSendGuard = () => {
+    const item = findInput();
+    const hasInput = !!item;
+    const active = activeElementRaw();
+    const focusedInInput = !!(item && isFocusedInInput(item.el));
+    const dialogs = blockingDialogs();
+    const blockingDialogCount = dialogs.length;
+    const trustedLocation = isTrustedCopilotLocation();
+    const ok = hasInput && focusedInInput && blockingDialogCount === 0 && trustedLocation;
+    let reason = 'ok';
+    if (!trustedLocation) reason = 'untrusted-location';
+    else if (blockingDialogCount > 0) reason = dialogs.some(d => d.securityCheckLike) ? 'security-check-dialog-blocking' : (dialogs.some(d => d.loginLike) ? 'login-dialog-blocking' : 'blocking-dialog-present');
+    else if (!hasInput) reason = 'input-not-found';
+    else if (!focusedInInput) reason = 'focus-not-in-input';
+    return {
+      ok,
+      reason,
+      hasInput,
+      focusedInInput,
+      blockingDialogCount,
+      trustedLocation,
+      url: String(location.href || ''),
+      activeElement: describe(active, 'deepActiveElement'),
+      blockingDialog: blockingDialogCount ? blockingDialogInfo() : null
+    };
+  };
   const inputText = () => { const item = findInput(); return item ? comparableInputText(item.el) : ''; };
-  return { state, focusInput, clearInput, setTextDirect, findInput, getText, inputText, latestResponse, responseElementCount, thinkingInfo, generating, findStopButton, clickStopButton, findSendButton, sendButtonInfo, sendButtonCandidates, clickSendButton, blockingDialogInfo, closeBlockingDialog, describe, rectOnTopPage, inputCandidates, activeElementInfo, elementAtInputCenter, elementFromPointInfo, selectionInfo, diagnosticSnapshot };
+  return { roots, state, focusInput, clearInput, setTextDirect, findInput, getText, inputText, latestResponse, responseElements, responseElementCount, userMessageCount, extractText, thinkingInfo, generating, findStopButton, clickStopButton, findSendButton, sendButtonInfo, sendButtonCandidates, rankSendButtons, clickSendButton, blockingDialogInfo, closeBlockingDialog, tempChatState, disableTempChat, copilotIssueInfo, enterSendGuard, describe, rectOnTopPage, inputCandidates, activeElementInfo, elementAtInputCenter, elementFromPointInfo, selectionInfo, diagnosticSnapshot };
 })();
 '@
 }
@@ -2187,15 +2691,39 @@ function Close-YakuCopilotBlockingDialog {
         [string]$Stage = 'unknown'
     )
     $State = ConvertTo-YakuCdpResultObject -Value $State -Context "Close-YakuCopilotBlockingDialog:$Stage"
+    if ((Get-YakuObjectPropertyValue -Object $State -Name 'loginHardDetected' -Default $false) -eq $true) {
+        $loginUrl = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $State -Name 'url' -Default '')
+        Write-YakuLog "Copilot login page detected at blocking dialog check. stage=$Stage url=$loginUrl" 'WARN'
+        throw "Copilotのサインインが必要です。開いているEdgeでサインインしてから、もう一度翻訳してください。Reason=login-required URL=$loginUrl"
+    }
     if ((Get-YakuObjectPropertyValue -Object $State -Name 'loginDetected' -Default $false) -eq $true) { return $State }
     $count = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $State -Name 'blockingDialogCount' -Default 0) -Default 0
     if ($count -le 0) { return $State }
     $dialog = Get-YakuObjectPropertyValue -Object $State -Name 'blockingDialog' -Default $null
     $preview = if ($dialog) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $dialog -Name 'textPreview' -Default '') } else { '' }
-    Write-YakuLog "Copilot blocking dialog detected. stage=$Stage count=$count preview=$(ConvertTo-YakuShortLogLine -Value $preview -Max 180)" 'INFO'
+    $securityLike = ($dialog -and (Get-YakuObjectPropertyValue -Object $dialog -Name 'securityCheckLike' -Default $false) -eq $true)
+    if ($securityLike) {
+        Write-YakuLog "Copilot security check dialog detected; refusing auto-close. stage=$Stage preview=$(ConvertTo-YakuShortLogLine -Value $preview -Max 180)" 'WARN'
+        throw 'COPILOT_SECURITY_CHECK: Copilot画面にセキュリティ確認（本人確認・ロボット確認）が表示されています。開いているEdgeで手動確認を完了してから、もう一度翻訳してください。'
+    }
+    $loginLike = ($dialog -and (Get-YakuObjectPropertyValue -Object $dialog -Name 'loginLike' -Default $false) -eq $true)
+    if ($loginLike) {
+        Write-YakuLog "Copilot login dialog detected; refusing auto-close and stopping. stage=$Stage preview=$(ConvertTo-YakuShortLogLine -Value $preview -Max 180)" 'WARN'
+        throw "Copilotのサインイン確認ダイアログが表示されています。開いているEdgeでサインインしてから、もう一度翻訳してください。Reason=login-required"
+    }
+    $surveyLike = ($dialog -and (Get-YakuObjectPropertyValue -Object $dialog -Name 'surveyLike' -Default $false) -eq $true)
+    Write-YakuLog "Copilot blocking dialog detected. stage=$Stage count=$count surveyLike=$surveyLike preview=$(ConvertTo-YakuShortLogLine -Value $preview -Max 180)" 'INFO'
     $closeResult = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCdpEval -Page $Page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10) -Context "Close-YakuCopilotBlockingDialog:${Stage}:close"
     if ((Get-YakuObjectPropertyValue -Object $closeResult -Name 'ok' -Default $false) -ne $true) {
         $reason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $closeResult -Name 'reason' -Default 'close-failed')
+        if ($reason -eq 'security-check-dialog-not-auto-closed') {
+            Write-YakuLog "Copilot security check dialog detected during close; refusing auto-close. stage=$Stage" 'WARN'
+            throw 'COPILOT_SECURITY_CHECK: Copilot画面にセキュリティ確認（本人確認・ロボット確認）が表示されています。開いているEdgeで手動確認を完了してから、もう一度翻訳してください。'
+        }
+        if ($reason -eq 'login-dialog-not-auto-closed') {
+            Write-YakuLog "Copilot login dialog detected during close; stopping. stage=$Stage" 'WARN'
+            throw 'Copilotのサインイン確認ダイアログが表示されています。開いているEdgeでサインインしてから、もう一度翻訳してください。Reason=login-required'
+        }
         Write-YakuLog "Copilot blocking dialog could not be closed safely. stage=$Stage reason=$reason" 'WARN'
         try { $State | Add-Member -NotePropertyName blockingDialogCloseFailed -NotePropertyValue $true -Force } catch {}
         return $State
@@ -2203,7 +2731,8 @@ function Close-YakuCopilotBlockingDialog {
     Write-YakuLog "Copilot blocking dialog closed safely. stage=$Stage result=$(ConvertTo-YakuCompactJson $closeResult)" 'INFO'
     try {
         if ($Warnings -and (Get-Command Add-YakuWarning -ErrorAction SilentlyContinue)) {
-            Add-YakuWarning -Warnings $Warnings -Warning $null -Category 'copilot-dialog' -Location $Stage -Details @{ Count=$count; Preview=$preview } -Message 'アンケート・フィードバックダイアログを検出し、安全な閉じる操作を行いました。'
+            $warnMsg = if ($surveyLike) { 'アンケート・フィードバックダイアログを検出し、安全な閉じる操作を行いました。' } else { 'お知らせ等のダイアログを検出し、安全な閉じる操作を行いました。' }
+            Add-YakuWarning -Warnings $Warnings -Warning $null -Category 'copilot-dialog' -Location $Stage -Details @{ Count=$count; Preview=$preview } -Message $warnMsg
         }
     } catch {}
     return (ConvertTo-YakuCdpResultObject -Value (Get-YakuCopilotState -Page $Page -TimeoutSeconds 10) -Context "Close-YakuCopilotBlockingDialog:${Stage}:state")
@@ -2279,11 +2808,20 @@ function Reset-YakuCopilotChatByNavigation {
         throw '画面再読み込み後もCopilotの新しいチャットを確認できませんでした。'
     }
     $state = ConvertTo-YakuCdpResultObject -Value (Get-YakuObjectPropertyValue -Object $ready -Name 'State' -Default $null) -Context 'Reset-YakuCopilotChatByNavigation:state'
+    if ((Get-YakuObjectPropertyValue -Object $state -Name 'tempChatOn' -Default $false) -eq $true) {
+        Write-YakuLog 'Temporary chat remained ON after navigation recovery; toggling OFF.' 'WARN'
+        try {
+            $null = Invoke-YakuCdpEval -Page $newPage -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.disableTempChat();') -TimeoutSeconds 10
+            Start-Sleep -Milliseconds 400
+            $state = ConvertTo-YakuCdpResultObject -Value (Get-YakuCopilotState -Page $newPage -TimeoutSeconds 10) -Context 'Reset-YakuCopilotChatByNavigation:after-temp-off'
+        } catch {}
+    }
     $stateUrl = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $state -Name 'url' -Default '')
     $inputLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $state -Name 'inputTextLength' -Default -1) -Default -1
     $responseCount = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $state -Name 'responseCount' -Default -1) -Default -1
-    if ($stateUrl -match '/conversation/' -or $inputLength -ne 0 -or $responseCount -ne 0) {
-        throw "画面再読み込み後のCopilotが新しいチャット状態ではありません。URL=$stateUrl InputLength=$inputLength ResponseCount=$responseCount"
+    $tempChatOn = (Get-YakuObjectPropertyValue -Object $state -Name 'tempChatOn' -Default $false) -eq $true
+    if ($stateUrl -match '/(?:chat/)?conversation/' -or $inputLength -ne 0 -or $responseCount -ne 0 -or $tempChatOn) {
+        throw "画面再読み込み後のCopilotが新しいチャット状態ではありません。URL=$stateUrl InputLength=$inputLength ResponseCount=$responseCount TempChatOn=$tempChatOn"
     }
     return [pscustomobject]@{ Page=$newPage; Ready=$ready; State=$state }
 }
@@ -2395,6 +2933,7 @@ function Wait-YakuCopilotInputReadyState {
     $startedAt = Get-Date
     $lastPollLog = [datetime]'2000-01-01'
     $lastState = $null
+    $softLoginStartedAt = $null
     $samples = New-Object System.Collections.Generic.List[object]
     Write-YakuLog "$Label started. timeout=${TimeoutSeconds}s pageUrl=$($Page.url) pageTitle=$($Page.title)" 'INFO'
 
@@ -2418,6 +2957,8 @@ const pushSample = (state, error) => {
     inputTextLength: typeof s.inputTextLength === 'number' ? s.inputTextLength : -1,
     sendButtonReady: !!s.sendButtonReady,
     loginDetected: !!s.loginDetected,
+    loginHardDetected: !!s.loginHardDetected,
+    loginButtonDetected: !!s.loginButtonDetected,
     bodyPreview: s.bodyPreview || '',
     cdpOk: true,
     context: '',
@@ -2426,6 +2967,7 @@ const pushSample = (state, error) => {
 };
 const start = Date.now();
 let lastState = null;
+let softLoginSince = 0;
 while (Date.now() - start < timeoutMs) {
   try {
     const state = YakuCopilotDom.state();
@@ -2434,15 +2976,23 @@ while (Date.now() - start < timeoutMs) {
     if (state && state.inputReady) {
       return { ok:true, reason:'input-ready', state, samples, elapsedMs:Date.now() - start };
     }
-    if (state && state.loginDetected) {
+    if (state && state.loginHardDetected) {
       return { ok:false, reason:'login-required', state, samples, elapsedMs:Date.now() - start };
+    }
+    if (state && state.loginButtonDetected) {
+      if (!softLoginSince) softLoginSince = Date.now();
+      if (Date.now() - softLoginSince >= 10000) {
+        return { ok:false, reason:'login-required', state, samples, softLoginElapsedMs:Date.now() - softLoginSince, elapsedMs:Date.now() - start };
+      }
+    } else {
+      softLoginSince = 0;
     }
   } catch (e) {
     pushSample(null, String(e && e.message || e));
   }
   await sleep(400);
 }
-return { ok:false, reason:'timeout', state:lastState, samples, elapsedMs:Date.now() - start };
+return { ok:false, reason:'timeout', state:lastState, samples, softLoginElapsedMs:softLoginSince ? (Date.now() - softLoginSince) : 0, elapsedMs:Date.now() - start };
 '@
         $body = $body.Replace('__TIMEOUT_MS__', [string]$sliceMs)
         $expr = New-YakuCopilotDomExpression -Body $body
@@ -2460,6 +3010,7 @@ return { ok:false, reason:'timeout', state:lastState, samples, elapsedMs:Date.no
             $inputTextLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $state -Name 'inputTextLength' -Default -1) -Default -1
             $sendButtonReady = (Get-YakuObjectPropertyValue -Object $state -Name 'sendButtonReady' -Default $false) -eq $true
             $inputReady = (Get-YakuObjectPropertyValue -Object $state -Name 'inputReady' -Default $false) -eq $true
+            $loginButtonDetected = (Get-YakuObjectPropertyValue -Object $state -Name 'loginButtonDetected' -Default $false) -eq $true
             $now = Get-Date
             if ((($now - $lastPollLog).TotalSeconds) -ge 5) {
                 $elapsedMs = [int][Math]::Max(0, [Math]::Ceiling(($now - $startedAt).TotalMilliseconds))
@@ -2473,6 +3024,18 @@ return { ok:false, reason:'timeout', state:lastState, samples, elapsedMs:Date.no
             if ($reason -eq 'login-required') {
                 Write-YakuLog "$Label detected login page. url=$url title=$title" 'WARN'
                 return [pscustomobject]@{ Ok=$false; Reason='login-required'; State=$state; Samples=@($samples.ToArray()); Page=$Page }
+            }
+            $jsSoftLoginMs = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $wait -Name 'softLoginElapsedMs' -Default 0) -Default 0
+            if ($loginButtonDetected) {
+                if ($null -eq $softLoginStartedAt) {
+                    $softLoginStartedAt = (Get-Date).AddMilliseconds(-[Math]::Max(0, $jsSoftLoginMs))
+                }
+                if (((Get-Date) - $softLoginStartedAt).TotalMilliseconds -ge 10000) {
+                    Write-YakuLog "$Label detected persistent sign-in button on trusted origin. url=$url title=$title" 'WARN'
+                    return [pscustomobject]@{ Ok=$false; Reason='login-required'; State=$state; Samples=@($samples.ToArray()); Page=$Page }
+                }
+            } else {
+                $softLoginStartedAt = $null
             }
             if ((Get-Date) -lt $deadline) { continue }
             Write-YakuLog "$Label timeout. lastState=$(ConvertTo-YakuCompactJson $state)" 'WARN'
@@ -2527,9 +3090,10 @@ let reached = false;
 while (Date.now() - start < timeoutMs) {
   try {
     text = YakuCopilotDom.inputText() || '';
-    const comparable = String(text).replace(/\u200B|\u200C|\uFEFF/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-    samples.push({ tMs: Date.now() - start, length: comparable.length, preview: comparable.slice(0, 100) });
-    if (comparable.length >= minRequiredLength) { reached = true; break; }
+    const comparable = String(text).replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    const compactLen = comparable.replace(/\s+/g, '').length;
+    samples.push({ tMs: Date.now() - start, length: comparable.length, compactLength: compactLen, preview: comparable.slice(0, 100) });
+    if (comparable.length >= minRequiredLength || compactLen >= minRequiredLength) { reached = true; break; }
   } catch (e) {
     samples.push({ tMs: Date.now() - start, error: String(e && e.message || e) });
   }
@@ -2604,7 +3168,8 @@ function Invoke-YakuCopilotFillPrompt {
     $promptPreview = if ($Prompt.Length -gt 180) { $Prompt.Substring(0, 180) } else { $Prompt }
     $targetComparable = ConvertTo-YakuInputComparableText -Text $Prompt
     $targetLength = $targetComparable.Length
-    $minRequiredLength = $targetLength
+    $targetCompactLength = (ConvertTo-YakuInputCompactText -Text $targetComparable).Length
+    $minRequiredLength = if ($targetCompactLength -gt 0) { $targetCompactLength } else { $targetLength }
     if ($minRequiredLength -lt 1) { $minRequiredLength = 1 }
 
     if ($diagnosticsEnabled) { Write-YakuLog "Copilot input diagnostic log created: $diagPath" 'INFO' }
@@ -2766,12 +3331,15 @@ function Invoke-YakuCopilotFillPrompt {
             minRequiredLength = $minRequiredLength
             promptLength = $Prompt.Length
             promptComparableLength = $targetLength
+            promptCompactLength = [int]$integrity.ExpectedCompactLength
             promptSha256 = $promptHash
             beforeInputTextLength = $beforeInputTextLength
             afterInsertInputTextLength = $afterInsertInputTextLength
             actualInputComparableLength = $actualLength
+            actualInputCompactLength = [int]$integrity.ActualCompactLength
             lengthRatio = $ratio
             exactComparableMatch = [bool]$exactComparableMatch
+            compactMatch = [bool]$integrity.CompactMatch
             afterInsertInputPreview = $afterInsertInputPreview
             steps = $stepNames
             state = $afterInsertState
@@ -2779,6 +3347,7 @@ function Invoke-YakuCopilotFillPrompt {
         Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'result' -Data $result
         return $result
     } catch {
+        if ([string]$_.Exception.Message -match '^COPILOT_ORIGIN_MISMATCH:') { throw }
         $errorData = Get-YakuDiagnosticErrorData -ErrorRecord $_ -LogPath $diagPath
         Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'exception' -Data $errorData
         $stateAfterException = $null
@@ -2935,165 +3504,176 @@ function Invoke-YakuCopilotSendPrompt {
 
         $buttonWait = Wait-YakuCopilotSendButton -Page $Page -TimeoutMs 6000
         $buttonOk = (Get-YakuObjectPropertyValue -Object $buttonWait -Name 'ok' -Default $false) -eq $true
+        $chosen = $null
+        $sendX = -1.0
+        $sendY = -1.0
+        $sent = $false
+        $sendReason = 'verified-send-button-not-found-after-input'
+        $stateAfter = $stateInitial
+        $afterCandidates = @()
+        $retryAttempted = $false
         if (-not $buttonOk) {
             $fullWait = $null
-            $lastState = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'state' -Default $stateInitial
-            $lastCandidates = @(Get-YakuObjectPropertyValue -Object $buttonWait -Name 'sendButtonCandidates' -Default @())
+            $stateAfter = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'state' -Default $stateInitial
+            $afterCandidates = @(Get-YakuObjectPropertyValue -Object $buttonWait -Name 'sendButtonCandidates' -Default @())
             try {
                 $fullWait = Get-YakuCopilotSendDiagnosticSnapshot -Page $Page -Label 'send-button-not-found-final' -TimeoutSeconds 15
                 Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'snapshot-send-button-not-found-final' -Data $fullWait
                 $attempts.Add([pscustomobject]@{ step='snapshot-send-button-not-found-final'; result=$fullWait }) | Out-Null
                 if ($fullWait) {
-                    $lastState = Get-YakuObjectPropertyValue -Object $fullWait -Name 'state' -Default $lastState
-                    $lastCandidates = @(Get-YakuObjectPropertyValue -Object $fullWait -Name 'sendButtonCandidates' -Default $lastCandidates)
+                    $stateAfter = Get-YakuObjectPropertyValue -Object $fullWait -Name 'state' -Default $stateAfter
+                    $afterCandidates = @(Get-YakuObjectPropertyValue -Object $fullWait -Name 'sendButtonCandidates' -Default $afterCandidates)
                 }
             } catch {}
-            $result = [pscustomobject]@{
-                ok = $false
-                method = 'staged-synthetic-native-enter-send'
-                reason = 'verified-send-button-not-found-after-input'
-                logPath = $diagPath
-                beforeInputTextLength = $inputLength
-                attempts = @($attempts.ToArray())
-                state = $lastState
-                sendButtonCandidates = $lastCandidates
-            }
-            Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'result' -Data $result
-            return $result
-        }
-
-        $chosen = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'sendButton'
-        $chosenState = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'state' -Default $null
-        Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'send-button-found' -Data ([ordered]@{
-            elapsedMs = (Get-YakuObjectPropertyValue -Object $buttonWait -Name 'elapsedMs' -Default 0)
-            sendButton = $chosen
-            state = $chosenState
-        })
-        $attempts.Add([pscustomobject]@{ step='send-button-found'; result=$buttonWait }) | Out-Null
-
-        $sendRect = Get-YakuObjectPropertyValue -Object $chosen -Name 'rect'
-        $sendX = [double](Get-YakuObjectPropertyValue -Object $sendRect -Name 'cx' -Default -1)
-        $sendY = [double](Get-YakuObjectPropertyValue -Object $sendRect -Name 'cy' -Default -1)
-        Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'synthetic-click-send-button' -Data ([ordered]@{
-            x = $sendX
-            y = $sendY
-            selectedSendButton = $chosen
-            chosenSnapshot = $buttonWait
-            note = 'Stage 1: DOM synthetic pointer/mouse click on the verified send button.'
-        })
-        $syntheticClick = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCdpEval -Page $Page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.clickSendButton();') -TimeoutSeconds 10) -Context 'Invoke-YakuCopilotSendPrompt:synthetic-click'
-        try {
-            $syntheticClick | Add-Member -NotePropertyName clickX -NotePropertyValue $sendX -Force
-            $syntheticClick | Add-Member -NotePropertyName clickY -NotePropertyValue $sendY -Force
-            $syntheticClick | Add-Member -NotePropertyName selectorSource -NotePropertyValue (Get-YakuObjectPropertyValue -Object $chosen -Name 'selectorSource' -Default '') -Force
-            $syntheticClick | Add-Member -NotePropertyName selectedText -NotePropertyValue (Get-YakuObjectPropertyValue -Object $chosen -Name 'text' -Default '') -Force
-            $syntheticClick | Add-Member -NotePropertyName beforeInputTextLength -NotePropertyValue $inputLength -Force
-        } catch {}
-        $attempts.Add([pscustomobject]@{ step='synthetic-click-send-button'; result=$syntheticClick }) | Out-Null
-
-        $sentWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 1800
-        Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'synthetic-send-established-wait' -Data $sentWait
-        $sentWaitOk = (Get-YakuObjectPropertyValue -Object $sentWait -Name 'ok' -Default $false) -eq $true
-        $stateAfter = Get-YakuObjectPropertyValue -Object $sentWait -Name 'state' -Default $null
-        $afterCandidates = @()
-        if (-not $sentWaitOk) {
-            $after = Get-YakuCopilotSendDiagnosticSnapshot -Page $Page -Label 'after-send-button-click' -TimeoutSeconds 15
-            Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'snapshot-after-send-button-click' -Data $after
-            $attempts.Add([pscustomobject]@{ step='snapshot-after-send-button-click'; result=$after }) | Out-Null
-            try {
-                if ($after) {
-                    $stateAfter = Get-YakuObjectPropertyValue -Object $after -Name 'state'
-                    $afterCandidates = @(Get-YakuObjectPropertyValue -Object $after -Name 'sendButtonCandidates' -Default @())
-                }
-            } catch { $afterCandidates = @() }
+            Write-YakuLog "Copilot verified send button not found within 6s wait; proceeding to guarded Enter fallback. candidates=$($afterCandidates.Count)" 'WARN'
         } else {
-            $attempts.Add([pscustomobject]@{ step='send-established-wait'; result=$sentWait }) | Out-Null
-        }
+            $chosen = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'sendButton'
+            $chosenState = Get-YakuObjectPropertyValue -Object $buttonWait -Name 'state' -Default $null
+            Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'send-button-found' -Data ([ordered]@{
+                elapsedMs = (Get-YakuObjectPropertyValue -Object $buttonWait -Name 'elapsedMs' -Default 0)
+                sendButton = $chosen
+                state = $chosenState
+            })
+            $attempts.Add([pscustomobject]@{ step='send-button-found'; result=$buttonWait }) | Out-Null
 
-        $sent = $sentWaitOk
-        if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
-        $sendReason = 'verified-send-button-click-did-not-start-send'
-        if ($sent) {
-            $sendReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $sentWait -Name 'reason' -Default '')
-            if ([string]::IsNullOrWhiteSpace($sendReason) -or $sendReason -eq 'send-not-confirmed-within-timeout') { $sendReason = 'verified-send-button-click-started-send-or-cleared-input' }
-        }
-        $retryAttempted = $false
-        if (-not $sent) {
-            $currentInputLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'inputTextLength' -Default -1) -Default -1
-            $currentSendReady = (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'sendButtonReady' -Default $false) -eq $true
-            $retryMinLength = [Math]::Max(20, [int][Math]::Floor($inputLength * 0.8))
-            if ($currentSendReady -and $currentInputLength -ge $retryMinLength) {
-                $retryAttempted = $true
-                Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'safe-send-retry-start' -Data ([ordered]@{
-                    reason = 'full-prompt-still-present-and-send-button-ready'
-                    currentInputTextLength = $currentInputLength
-                    requiredInputTextLength = $retryMinLength
-                    state = $stateAfter
-                })
-                $retryButtonWait = Wait-YakuCopilotSendButton -Page $Page -TimeoutMs 1500
-                $attempts.Add([pscustomobject]@{ step='safe-send-retry-button-wait'; result=$retryButtonWait }) | Out-Null
-                if ((Get-YakuObjectPropertyValue -Object $retryButtonWait -Name 'ok' -Default $false) -eq $true) {
-                    $retryButton = Get-YakuObjectPropertyValue -Object $retryButtonWait -Name 'sendButton'
-                    $retryRect = Get-YakuObjectPropertyValue -Object $retryButton -Name 'rect'
-                    $retryX = [double](Get-YakuObjectPropertyValue -Object $retryRect -Name 'cx' -Default -1)
-                    $retryY = [double](Get-YakuObjectPropertyValue -Object $retryRect -Name 'cy' -Default -1)
-                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'native-mouse-click-send-button-stage2' -Data ([ordered]@{ x=$retryX; y=$retryY; selectedSendButton=$retryButton; inputTextLength=$currentInputLength })
-                    Invoke-YakuCdpMouseClick -Page $Page -X $retryX -Y $retryY
-                    $retryWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 2200
-                    try {
-                        $retryWait | Add-Member -NotePropertyName clickX -NotePropertyValue $retryX -Force
-                        $retryWait | Add-Member -NotePropertyName clickY -NotePropertyValue $retryY -Force
-                        $retryWait | Add-Member -NotePropertyName selectorSource -NotePropertyValue (Get-YakuObjectPropertyValue -Object $retryButton -Name 'selectorSource' -Default '') -Force
-                        $retryWait | Add-Member -NotePropertyName selectedText -NotePropertyValue (Get-YakuObjectPropertyValue -Object $retryButton -Name 'text' -Default '') -Force
-                        $retryWait | Add-Member -NotePropertyName beforeInputTextLength -NotePropertyValue $currentInputLength -Force
-                    } catch {}
-                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'native-send-established-wait' -Data $retryWait
-                    $attempts.Add([pscustomobject]@{ step='native-send-established-wait'; result=$retryWait }) | Out-Null
-                    $stateAfter = Get-YakuObjectPropertyValue -Object $retryWait -Name 'state' -Default $stateAfter
-                    $sent = (Get-YakuObjectPropertyValue -Object $retryWait -Name 'ok' -Default $false) -eq $true
-                    if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
-                    if ($sent) {
-                        $retryEstablishedReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $retryWait -Name 'reason' -Default '')
-                        if ([string]::IsNullOrWhiteSpace($retryEstablishedReason)) { $retryEstablishedReason = 'state-transition-confirmed' }
-                        $sendReason = 'safe-retry-' + $retryEstablishedReason
-                    } else {
-                        $sendReason = 'verified-send-button-retry-did-not-start-send'
+            $sendRect = Get-YakuObjectPropertyValue -Object $chosen -Name 'rect'
+            $sendX = [double](Get-YakuObjectPropertyValue -Object $sendRect -Name 'cx' -Default -1)
+            $sendY = [double](Get-YakuObjectPropertyValue -Object $sendRect -Name 'cy' -Default -1)
+            Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'synthetic-click-send-button' -Data ([ordered]@{
+                x = $sendX
+                y = $sendY
+                selectedSendButton = $chosen
+                chosenSnapshot = $buttonWait
+                note = 'Stage 1: DOM synthetic pointer/mouse click on the verified send button.'
+            })
+            $syntheticClick = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCdpEval -Page $Page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.clickSendButton();') -TimeoutSeconds 10) -Context 'Invoke-YakuCopilotSendPrompt:synthetic-click'
+            try {
+                $syntheticClick | Add-Member -NotePropertyName clickX -NotePropertyValue $sendX -Force
+                $syntheticClick | Add-Member -NotePropertyName clickY -NotePropertyValue $sendY -Force
+                $syntheticClick | Add-Member -NotePropertyName selectorSource -NotePropertyValue (Get-YakuObjectPropertyValue -Object $chosen -Name 'selectorSource' -Default '') -Force
+                $syntheticClick | Add-Member -NotePropertyName selectedText -NotePropertyValue (Get-YakuObjectPropertyValue -Object $chosen -Name 'text' -Default '') -Force
+                $syntheticClick | Add-Member -NotePropertyName beforeInputTextLength -NotePropertyValue $inputLength -Force
+            } catch {}
+            $attempts.Add([pscustomobject]@{ step='synthetic-click-send-button'; result=$syntheticClick }) | Out-Null
+
+            $sentWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 1800
+            Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'synthetic-send-established-wait' -Data $sentWait
+            $sentWaitOk = (Get-YakuObjectPropertyValue -Object $sentWait -Name 'ok' -Default $false) -eq $true
+            $stateAfter = Get-YakuObjectPropertyValue -Object $sentWait -Name 'state' -Default $null
+            if (-not $sentWaitOk) {
+                $after = Get-YakuCopilotSendDiagnosticSnapshot -Page $Page -Label 'after-send-button-click' -TimeoutSeconds 15
+                Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'snapshot-after-send-button-click' -Data $after
+                $attempts.Add([pscustomobject]@{ step='snapshot-after-send-button-click'; result=$after }) | Out-Null
+                try {
+                    if ($after) {
+                        $stateAfter = Get-YakuObjectPropertyValue -Object $after -Name 'state'
+                        $afterCandidates = @(Get-YakuObjectPropertyValue -Object $after -Name 'sendButtonCandidates' -Default @())
                     }
-                } else {
+                } catch { $afterCandidates = @() }
+            } else {
+                $attempts.Add([pscustomobject]@{ step='send-established-wait'; result=$sentWait }) | Out-Null
+            }
+
+            $sent = $sentWaitOk
+            if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
+            $sendReason = 'verified-send-button-click-did-not-start-send'
+            if ($sent) {
+                $sendReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $sentWait -Name 'reason' -Default '')
+                if ([string]::IsNullOrWhiteSpace($sendReason) -or $sendReason -eq 'send-not-confirmed-within-timeout') { $sendReason = 'verified-send-button-click-started-send-or-cleared-input' }
+            }
+            if (-not $sent) {
+                $currentInputLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'inputTextLength' -Default -1) -Default -1
+                $currentSendReady = (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'sendButtonReady' -Default $false) -eq $true
+                $retryMinLength = [Math]::Max(20, [int][Math]::Floor($inputLength * 0.8))
+                if ($currentSendReady -and $currentInputLength -ge $retryMinLength) {
+                    $retryAttempted = $true
+                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'safe-send-retry-start' -Data ([ordered]@{
+                        reason = 'full-prompt-still-present-and-send-button-ready'
+                        currentInputTextLength = $currentInputLength
+                        requiredInputTextLength = $retryMinLength
+                        state = $stateAfter
+                    })
+                    $retryButtonWait = Wait-YakuCopilotSendButton -Page $Page -TimeoutMs 1500
+                    $attempts.Add([pscustomobject]@{ step='safe-send-retry-button-wait'; result=$retryButtonWait }) | Out-Null
+                    if ((Get-YakuObjectPropertyValue -Object $retryButtonWait -Name 'ok' -Default $false) -eq $true) {
+                        $retryButton = Get-YakuObjectPropertyValue -Object $retryButtonWait -Name 'sendButton'
+                        $retryRect = Get-YakuObjectPropertyValue -Object $retryButton -Name 'rect'
+                        $retryX = [double](Get-YakuObjectPropertyValue -Object $retryRect -Name 'cx' -Default -1)
+                        $retryY = [double](Get-YakuObjectPropertyValue -Object $retryRect -Name 'cy' -Default -1)
+                        Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'native-mouse-click-send-button-stage2' -Data ([ordered]@{ x=$retryX; y=$retryY; selectedSendButton=$retryButton; inputTextLength=$currentInputLength })
+                        Invoke-YakuCdpMouseClick -Page $Page -X $retryX -Y $retryY
+                        $retryWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 2200
+                        try {
+                            $retryWait | Add-Member -NotePropertyName clickX -NotePropertyValue $retryX -Force
+                            $retryWait | Add-Member -NotePropertyName clickY -NotePropertyValue $retryY -Force
+                            $retryWait | Add-Member -NotePropertyName selectorSource -NotePropertyValue (Get-YakuObjectPropertyValue -Object $retryButton -Name 'selectorSource' -Default '') -Force
+                            $retryWait | Add-Member -NotePropertyName selectedText -NotePropertyValue (Get-YakuObjectPropertyValue -Object $retryButton -Name 'text' -Default '') -Force
+                            $retryWait | Add-Member -NotePropertyName beforeInputTextLength -NotePropertyValue $currentInputLength -Force
+                        } catch {}
+                        Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'native-send-established-wait' -Data $retryWait
+                        $attempts.Add([pscustomobject]@{ step='native-send-established-wait'; result=$retryWait }) | Out-Null
+                        $stateAfter = Get-YakuObjectPropertyValue -Object $retryWait -Name 'state' -Default $stateAfter
+                        $sent = (Get-YakuObjectPropertyValue -Object $retryWait -Name 'ok' -Default $false) -eq $true
+                        if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
+                        if ($sent) {
+                            $retryEstablishedReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $retryWait -Name 'reason' -Default '')
+                            if ([string]::IsNullOrWhiteSpace($retryEstablishedReason)) { $retryEstablishedReason = 'state-transition-confirmed' }
+                            $sendReason = 'safe-retry-' + $retryEstablishedReason
+                        } else {
+                            $sendReason = 'verified-send-button-retry-did-not-start-send'
+                        }
+                    } else {
                         $sendReason = 'verified-send-button-disappeared-before-safe-retry'
+                    }
                 }
             }
         }
         $enterAttempted = $false
         $enterRolledBack = $false
         if (-not $sent) {
+            $null = Assert-YakuCopilotPageTrusted -Page $Page -Stage 'enter-fallback'
             $beforeEnterState = ConvertTo-YakuCdpResultObject -Value (Get-YakuCopilotState -Page $Page -TimeoutSeconds 10) -Context 'Invoke-YakuCopilotSendPrompt:before-enter'
             $beforeEnterLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $beforeEnterState -Name 'inputTextLength' -Default -1) -Default -1
             $enterMinLength = [Math]::Max(20, [int][Math]::Floor($inputLength * 0.8))
             if ($beforeEnterLength -ge $enterMinLength) {
-                $enterAttempted = $true
                 $focusResult = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCdpEval -Page $Page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.focusInput();') -TimeoutSeconds 10) -Context 'Invoke-YakuCopilotSendPrompt:enter-focus'
-                Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'guarded-enter-send-stage3' -Data ([ordered]@{ beforeInputTextLength=$beforeEnterLength; focus=$focusResult; note='Stage 3: unmodified Enter via CDP key events; rollback with Backspace if input length grows.' })
-                Invoke-YakuCdpPressEnter -Page $Page
-                $enterWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 2200
-                $stateAfter = Get-YakuObjectPropertyValue -Object $enterWait -Name 'state' -Default $beforeEnterState
-                $afterEnterLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'inputTextLength' -Default -1) -Default -1
-                if ($afterEnterLength -gt $beforeEnterLength) {
-                    Invoke-YakuCdpPressBackspace -Page $Page
-                    Start-Sleep -Milliseconds 150
-                    $stateAfter = Get-YakuCopilotState -Page $Page -TimeoutSeconds 10
-                    $enterRolledBack = $true
+                $focusOk = (Get-YakuObjectPropertyValue -Object $focusResult -Name 'ok' -Default $false) -eq $true
+                # Enter 直前に 1 回の JS 評価で入力欄存在・deepActiveElement・ダイアログ0件・信頼オリジンを一括検証する
+                $enterGuard = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCdpEval -Page $Page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.enterSendGuard();') -TimeoutSeconds 10) -Context 'Invoke-YakuCopilotSendPrompt:enter-guard'
+                $enterGuardOk = (Get-YakuObjectPropertyValue -Object $enterGuard -Name 'ok' -Default $false) -eq $true
+                $enterGuardReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $enterGuard -Name 'reason' -Default '')
+                if (-not $focusOk -or -not $enterGuardOk) {
                     $sent = $false
-                    $sendReason = 'guarded-enter-inserted-newline-rolled-back'
+                    $sendReason = if (-not $enterGuardOk -and -not [string]::IsNullOrWhiteSpace($enterGuardReason)) { 'guarded-enter-aborted-' + $enterGuardReason } else { 'guarded-enter-aborted-focus-failed' }
+                    Write-YakuLog "Copilot Stage 3 Enter fallback aborted by pre-send guard. focusOk=$focusOk guardOk=$enterGuardOk reason=$sendReason" 'WARN'
+                    $guardAbortRecord = [pscustomobject]@{ ok=$false; reason=$sendReason; selectorSource='focused-chat-input'; beforeInputTextLength=$beforeEnterLength; focus=$focusResult; guard=$enterGuard; state=$beforeEnterState }
+                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'guarded-enter-aborted' -Data $guardAbortRecord
+                    $attempts.Add([pscustomobject]@{ step='guarded-enter-aborted'; result=$guardAbortRecord }) | Out-Null
+                    $stateAfter = $beforeEnterState
                 } else {
-                    $sent = (Get-YakuObjectPropertyValue -Object $enterWait -Name 'ok' -Default $false) -eq $true
-                    if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
-                    if ($sent) { $sendReason = 'guarded-enter-started-send' }
-                    else { $sendReason = 'all-send-stages-did-not-start-send' }
+                    $enterAttempted = $true
+                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'guarded-enter-send-stage3' -Data ([ordered]@{ beforeInputTextLength=$beforeEnterLength; focus=$focusResult; guard=$enterGuard; note='Stage 3: unmodified Enter via CDP key events; rollback with Backspace if input length grows.' })
+                    Invoke-YakuCdpPressEnter -Page $Page
+                    $enterWait = Wait-YakuCopilotSendEstablished -Page $Page -BaselineState $BaselineState -Prompt $Prompt -TimeoutMs 2200
+                    $stateAfter = Get-YakuObjectPropertyValue -Object $enterWait -Name 'state' -Default $beforeEnterState
+                    $afterEnterLength = ConvertTo-YakuSafeInt -Value (Get-YakuObjectPropertyValue -Object $stateAfter -Name 'inputTextLength' -Default -1) -Default -1
+                    if ($afterEnterLength -gt $beforeEnterLength) {
+                        Invoke-YakuCdpPressBackspace -Page $Page
+                        Start-Sleep -Milliseconds 150
+                        $stateAfter = Get-YakuCopilotState -Page $Page -TimeoutSeconds 10
+                        $enterRolledBack = $true
+                        $sent = $false
+                        $sendReason = 'guarded-enter-inserted-newline-rolled-back'
+                    } else {
+                        $sent = (Get-YakuObjectPropertyValue -Object $enterWait -Name 'ok' -Default $false) -eq $true
+                        if (-not $sent) { $sent = Test-YakuCopilotSent -State $stateAfter -BaselineState $BaselineState -Prompt $Prompt }
+                        if ($sent) { $sendReason = 'guarded-enter-started-send' }
+                        else { $sendReason = 'all-send-stages-did-not-start-send' }
+                    }
+                    $enterRecord = [pscustomobject]@{ selectorSource='focused-chat-input'; beforeInputTextLength=$beforeEnterLength; afterInputTextLength=$afterEnterLength; rolledBack=$enterRolledBack; wait=$enterWait; state=$stateAfter }
+                    Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'guarded-enter-send-result' -Data $enterRecord
+                    $attempts.Add([pscustomobject]@{ step='guarded-enter-send'; result=$enterRecord }) | Out-Null
                 }
-                $enterRecord = [pscustomobject]@{ selectorSource='focused-chat-input'; beforeInputTextLength=$beforeEnterLength; afterInputTextLength=$afterEnterLength; rolledBack=$enterRolledBack; wait=$enterWait; state=$stateAfter }
-                Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'guarded-enter-send-result' -Data $enterRecord
-                $attempts.Add([pscustomobject]@{ step='guarded-enter-send'; result=$enterRecord }) | Out-Null
             }
         }
         $attemptStages = @($attempts.ToArray() | ForEach-Object {
@@ -3133,6 +3713,7 @@ function Invoke-YakuCopilotSendPrompt {
         Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'result' -Data $result
         return $result
     } catch {
+        if ([string]$_.Exception.Message -match '^COPILOT_ORIGIN_MISMATCH:') { throw }
         $errorData = Get-YakuDiagnosticErrorData -ErrorRecord $_ -LogPath $diagPath
         Write-YakuCopilotInputDiagnosticEvent -Path $diagPath -Event 'exception' -Data $errorData
         $stateAfterException = $null
@@ -3363,12 +3944,17 @@ while (Date.now() - start < timeoutMs) {
   const responseActivity = activityLatestText && !looksLikePromptStructural(activityLatestText) &&
     (activityLatest.count > (baseline.responseCount || 0) || activityLatestText !== (baseline.latestResponseText || ''));
   const thinkingActivity = YakuCopilotDom.thinkingInfo ? YakuCopilotDom.thinkingInfo() : { active:false };
-  if (responseActivity || (thinkingActivity && thinkingActivity.active) || busy) {
+  const thinkingNow = !!(thinkingActivity && thinkingActivity.active);
+  const issueNow = YakuCopilotDom.copilotIssueInfo ? YakuCopilotDom.copilotIssueInfo(activityLatest) : null;
+  if (issueNow && issueNow.kind === 'security_check') {
+    return { answerFormat, ok:false, stopped:true, timeout:false, reason:'security-check', errorCode:'COPILOT_SECURITY_CHECK', copilotIssue:issueNow, text:'', elapsedMs:Date.now() - start, sawBusy, sawActivity, activityMeta, finalBusy:busy, finalThinking:thinkingNow, finalState:YakuCopilotDom.state(), mainTail:mainText().slice(-diagnosticTailLength), answerLengthSoFar:answerLengthSoFar() };
+  }
+  if (responseActivity || thinkingNow || busy) {
     sawActivity = true;
     if (!activityMeta) {
       activityMeta = responseActivity
         ? { kind:'assistant-response', responseCount:activityLatest.count || 0, textLength:String(activityLatest.text || '').length, elapsedMs:Date.now() - start }
-        : ((thinkingActivity && thinkingActivity.active)
+        : (thinkingNow
           ? { kind:'thinking-status', selector:thinkingActivity.selector || '', textLength:thinkingActivity.textLength || 0, elapsedMs:Date.now() - start }
           : { kind:'stop-button-visible', elapsedMs:Date.now() - start });
     }
@@ -3410,19 +3996,23 @@ while (Date.now() - start < timeoutMs) {
     notBusyTicksAfterBusyNoOutput = 0;
     // Keep polling: a stable or stopped-looking candidate is incomplete until
     // the request-scoped YAKULINGO_END marker is present.
-  } else if (!busy && sawBusy && !lastCandidate) {
+  } else if (!busy && !thinkingNow && sawBusy && !lastCandidate) {
     notBusyTicksAfterBusyNoOutput++;
     if (notBusyTicksAfterBusyNoOutput >= 8) {
-      return { answerFormat, ok:false, stopped:true, timeout:false, reason:'stopped-no-usable-output', text:'', elapsedMs: Date.now() - start, sawBusy, sawActivity, activityMeta, finalState:YakuCopilotDom.state(), mainTail: mainText().slice(-diagnosticTailLength), answerLengthSoFar: answerLengthSoFar() };
+      return { answerFormat, ok:false, stopped:true, timeout:false, reason:'stopped-no-usable-output', text:'', elapsedMs: Date.now() - start, sawBusy, sawActivity, activityMeta, finalBusy:false, finalThinking:false, finalState:YakuCopilotDom.state(), mainTail: mainText().slice(-diagnosticTailLength), answerLengthSoFar: answerLengthSoFar() };
     }
-  } else if (busy || !sawCandidateThisRound) {
+  } else if (busy || thinkingNow || !sawCandidateThisRound) {
     notBusyTicksAfterOutput = 0;
-    if (busy) notBusyTicksAfterBusyNoOutput = 0;
+    if (busy || thinkingNow) notBusyTicksAfterBusyNoOutput = 0;
   }
   await sleep(busy ? 450 : 350);
 }
-if (lastCandidate) return { answerFormat, ok:false, timeout:true, text:lastCandidate, meta:lastMeta, elapsedMs:Date.now() - start, completedBy:'slice-timeout-with-output', sawBusy, sawActivity, activityMeta, finalBusy:YakuCopilotDom.generating(), finalState:YakuCopilotDom.state(), mainTail:mainText().slice(-diagnosticTailLength), answerLengthSoFar:answerLengthSoFar() };
-return { answerFormat, ok:false, timeout:true, text:lastCandidate, meta:lastMeta, elapsedMs:Date.now() - start, sawBusy, sawActivity, activityMeta, finalBusy:YakuCopilotDom.generating(), finalState:YakuCopilotDom.state(), mainTail:mainText().slice(-diagnosticTailLength), answerLengthSoFar:answerLengthSoFar() };
+const finalLatest = YakuCopilotDom.latestResponse();
+const finalBusyNow = YakuCopilotDom.generating();
+const finalThinkingNow = !!(YakuCopilotDom.thinkingInfo && YakuCopilotDom.thinkingInfo().active);
+const finalIssueNow = YakuCopilotDom.copilotIssueInfo ? YakuCopilotDom.copilotIssueInfo(finalLatest) : null;
+if (lastCandidate) return { answerFormat, ok:false, timeout:true, text:lastCandidate, meta:lastMeta, elapsedMs:Date.now() - start, completedBy:'slice-timeout-with-output', sawBusy, sawActivity, activityMeta, finalBusy:finalBusyNow, finalThinking:finalThinkingNow, copilotIssue:finalIssueNow, finalState:YakuCopilotDom.state(), mainTail:mainText().slice(-diagnosticTailLength), answerLengthSoFar:answerLengthSoFar() };
+return { answerFormat, ok:false, timeout:true, text:lastCandidate, meta:lastMeta, elapsedMs:Date.now() - start, sawBusy, sawActivity, activityMeta, finalBusy:finalBusyNow, finalThinking:finalThinkingNow, copilotIssue:finalIssueNow, finalState:YakuCopilotDom.state(), mainTail:mainText().slice(-diagnosticTailLength), answerLengthSoFar:answerLengthSoFar() };
 '@
     $body = $body.Replace('__BASELINE_JSON__', $baselineJson).Replace('__TIMEOUT_MS__', [string]$timeoutMs).Replace('__ANSWER_FORMAT__', $answerFormatJson)
     $expr = New-YakuCopilotDomExpression -Body $body
@@ -3488,14 +4078,18 @@ while (Date.now() - started < confirmMs) {
 }
 const finalActivity = getActivity();
 if (finalActivity.active) return { silent:false, activity:finalActivity, elapsedMs:Date.now() - started, samples };
-const detectionCounts = getDetectionCounts();
-let stopResult = null;
-try { stopResult = await YakuCopilotDom.clickStopButton(); }
-catch (e) { stopResult = { ok:false, reason:'stop_exception', message:String(e && e.message || e) }; }
-if (stopResult && stopResult.ok === true) {
-  return { silent:true, misdetected:true, activity:finalActivity, elapsedMs:Date.now() - started, samples, stopResult, detectionCounts, finalState:YakuCopilotDom.state() };
+// 停止ボタンが見えている＝生成中なら絶対に打ち切らない（クリックしない）
+const stopNow = YakuCopilotDom.findStopButton ? YakuCopilotDom.findStopButton() : null;
+if (stopNow) {
+  return {
+    silent:false,
+    activity:{ active:true, kind:'stop-button-visible', responseCount:finalActivity.responseCount, responseTextLength:finalActivity.responseTextLength, thinkingSelector:'', thinkingTextLength:0 },
+    elapsedMs:Date.now() - started,
+    samples
+  };
 }
-return { silent:true, misdetected:false, activity:finalActivity, elapsedMs:Date.now() - started, samples, stopResult, detectionCounts, finalState:YakuCopilotDom.state() };
+const detectionCounts = getDetectionCounts();
+return { silent:true, misdetected:false, activity:finalActivity, elapsedMs:Date.now() - started, samples, stopResult:null, detectionCounts, finalState:YakuCopilotDom.state() };
 '@
     $body = $body.Replace('__BASELINE_JSON__', $baselineJson).Replace('__CONFIRM_MS__', [string]$confirmMs)
     $expr = New-YakuCopilotDomExpression -Body $body
@@ -3555,7 +4149,7 @@ function Wait-YakuCopilotResponse {
         [ValidateSet('labeled','numbered')][string]$AnswerFormat = 'labeled',
         [int]$Port = 0,
         [string]$Url = '',
-        [int]$FirstActivityTimeoutMs = 10000,
+        [int]$FirstActivityTimeoutMs = 45000,
         [AllowNull()]$ProgressState
     )
     $deadline = (Get-Date).AddSeconds([Math]::Max(30, $TimeoutSeconds))
@@ -3564,15 +4158,19 @@ function Wait-YakuCopilotResponse {
     $reacquireCount = 0
     $lastRecoveryReason = ''
     $lastCandidate = ''
+    $lastCandidateChangedAt = $null
     $lastMeta = $null
     $lastMainTail = ''
     $echoBaseLen = -1
     $maxAnswerLen = 0
     $sawBusy = $false
     $firstActivitySeen = $false
-    $firstActivityTimeoutMs = [int][Math]::Max(5000, [Math]::Min(120000, $FirstActivityTimeoutMs))
+    $firstActivityTimeoutMs = [int][Math]::Max(5000, [Math]::Min(180000, $FirstActivityTimeoutMs))
     $silentConfirmMs = 2000
+    $incompleteIdleStopSeconds = 25
     $notBusyNoOutputSlices = 0
+    $issueStreakKind = ''
+    $issueStreakStartedAt = $null
 
     while ((Get-Date) -lt $deadline) {
         try { $null = Assert-YakuCopilotPageTrusted -Page $Page -Stage 'response-read' }
@@ -3627,12 +4225,26 @@ function Wait-YakuCopilotResponse {
             Set-YakuCopilotProgressPhase -ProgressState $ProgressState -Phase 'generating' -Label '生成中' -Detail "Copilotが応答を生成しています ($approxChars/$([int][Math]::Ceiling($expectedChars))字目安)" -Progress $generationProgress
         }
         if (-not [string]::IsNullOrWhiteSpace($sliceText)) {
-            $lastCandidate = $sliceText
+            if ($sliceText -ne $lastCandidate) {
+                $lastCandidate = $sliceText
+                $lastCandidateChangedAt = Get-Date
+            }
             $lastMeta = Get-YakuObjectPropertyValue -Object $slice -Name 'meta' -Default $lastMeta
         }
         if ((Get-YakuObjectPropertyValue -Object $slice -Name 'sawBusy' -Default $false) -eq $true) { $sawBusy = $true }
         if ((Get-YakuObjectPropertyValue -Object $slice -Name 'sawActivity' -Default $false) -eq $true) { $firstActivitySeen = $true }
         if ($sliceOk) {
+            try {
+                $slice | Add-Member -NotePropertyName sliceCount -NotePropertyValue $sliceCount -Force
+                $slice | Add-Member -NotePropertyName reacquireCount -NotePropertyValue $reacquireCount -Force
+                $slice | Add-Member -NotePropertyName lastRecoveryReason -NotePropertyValue $lastRecoveryReason -Force
+                $slice | Add-Member -NotePropertyName deadlineExceeded -NotePropertyValue $false -Force
+            } catch {}
+            return $slice
+        }
+        $sliceErrorCode = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $slice -Name 'errorCode' -Default '')
+        $sliceIssue = Get-YakuObjectPropertyValue -Object $slice -Name 'copilotIssue' -Default $null
+        if (-not [string]::IsNullOrWhiteSpace($sliceErrorCode) -and $sliceErrorCode -match '^COPILOT_(?:SECURITY_CHECK|RATE_LIMIT|BUSY|REPLY_ERROR|REFUSAL|REFUSAL_OR_LOGIN)$') {
             try {
                 $slice | Add-Member -NotePropertyName sliceCount -NotePropertyValue $sliceCount -Force
                 $slice | Add-Member -NotePropertyName reacquireCount -NotePropertyValue $reacquireCount -Force
@@ -3672,7 +4284,7 @@ function Wait-YakuCopilotResponse {
                 $misdetected = (Get-YakuObjectPropertyValue -Object $confirmation -Name 'misdetected' -Default $false) -eq $true
                 $silentReason = if ($misdetected) { 'silent-start-timeout-but-generating' } else { 'silent-start-timeout' }
                 $detectionCounts = Get-YakuObjectPropertyValue -Object $confirmation -Name 'detectionCounts' -Default $null
-                Write-YakuLog "Copilot silent start confirmed and stop attempted. reason=$silentReason elapsedMs=$responseElapsedMs stop=$(Get-YakuCopilotActionSummary -Result $stopResult) detectionCounts=$(ConvertTo-YakuCompactJson $detectionCounts)" 'WARN'
+                Write-YakuLog "Copilot silent start confirmed (stop click skipped). reason=$silentReason elapsedMs=$responseElapsedMs detectionCounts=$(ConvertTo-YakuCompactJson $detectionCounts)" 'WARN'
                 return [pscustomobject]@{
                     answerFormat = $AnswerFormat
                     ok = $false
@@ -3710,12 +4322,41 @@ function Wait-YakuCopilotResponse {
         }
 
         $finalBusy = (Get-YakuObjectPropertyValue -Object $slice -Name 'finalBusy' -Default $false) -eq $true
-        if ($firstActivitySeen -and $sawBusy -and -not $finalBusy -and [string]::IsNullOrWhiteSpace($lastCandidate)) {
+        $finalThinking = (Get-YakuObjectPropertyValue -Object $slice -Name 'finalThinking' -Default $false) -eq $true
+        if ($finalThinking) { $firstActivitySeen = $true }
+        if ($sliceIssue -and -not $finalBusy -and -not $finalThinking -and [string]::IsNullOrWhiteSpace($lastCandidate)) {
+            $issueKind = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $sliceIssue -Name 'kind' -Default '')
+            $issueCode = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $sliceIssue -Name 'errorCode' -Default '')
+            if ($issueKind -eq 'security_check') {
+                return [pscustomobject]@{ answerFormat=$AnswerFormat; ok=$false; stopped=$true; timeout=$false; reason='security-check'; errorCode='COPILOT_SECURITY_CHECK'; copilotIssue=$sliceIssue; text=''; mainTail=$lastMainTail; elapsedMs=[int]((Get-Date)-$startedAt).TotalMilliseconds; sliceCount=$sliceCount; reacquireCount=$reacquireCount; lastRecoveryReason=$lastRecoveryReason; sawBusy=$sawBusy; finalBusy=$false; deadlineExceeded=$false }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($issueKind) -and -not [string]::IsNullOrWhiteSpace($issueCode)) {
+                if ($issueStreakKind -ne $issueKind) {
+                    $issueStreakKind = $issueKind
+                    $issueStreakStartedAt = Get-Date
+                } elseif (((Get-Date) - $issueStreakStartedAt).TotalMilliseconds -ge 3500) {
+                    Write-YakuLog "Copilot persistent issue detected during response wait. kind=$issueKind errorCode=$issueCode" 'WARN'
+                    return [pscustomobject]@{ answerFormat=$AnswerFormat; ok=$false; stopped=$true; timeout=$false; reason=('copilot-issue-' + $issueKind); errorCode=$issueCode; copilotIssue=$sliceIssue; text=''; mainTail=$lastMainTail; elapsedMs=[int]((Get-Date)-$startedAt).TotalMilliseconds; sliceCount=$sliceCount; reacquireCount=$reacquireCount; lastRecoveryReason=$lastRecoveryReason; sawBusy=$sawBusy; finalBusy=$false; deadlineExceeded=$false }
+                }
+            }
+        } else {
+            $issueStreakKind = ''
+            $issueStreakStartedAt = $null
+        }
+        if (-not [string]::IsNullOrWhiteSpace($lastCandidate)) {
+            if ($finalBusy -or $finalThinking) {
+                $lastCandidateChangedAt = Get-Date
+            } elseif ($null -ne $lastCandidateChangedAt -and (((Get-Date) - $lastCandidateChangedAt).TotalSeconds -ge $incompleteIdleStopSeconds)) {
+                Write-YakuLog "Copilot output stopped without end marker for ${incompleteIdleStopSeconds}s while idle; exiting early. answerLength=$($lastCandidate.Length)" 'WARN'
+                return [pscustomobject]@{ answerFormat=$AnswerFormat; ok=$false; stopped=$true; timeout=$false; reason='incomplete-output-stopped'; text=$lastCandidate; meta=$lastMeta; mainTail=$lastMainTail; elapsedMs=[int]((Get-Date)-$startedAt).TotalMilliseconds; sliceCount=$sliceCount; reacquireCount=$reacquireCount; lastRecoveryReason=$lastRecoveryReason; sawBusy=$sawBusy; finalBusy=$false; deadlineExceeded=$false }
+            }
+        }
+        if ($firstActivitySeen -and $sawBusy -and -not $finalBusy -and -not $finalThinking -and [string]::IsNullOrWhiteSpace($lastCandidate)) {
             $notBusyNoOutputSlices++
             if ($notBusyNoOutputSlices -ge 2) {
                 return [pscustomobject]@{ answerFormat=$AnswerFormat; ok=$false; stopped=$true; timeout=$false; reason='stopped-no-usable-output'; text=''; mainTail=$lastMainTail; elapsedMs=[int]((Get-Date)-$startedAt).TotalMilliseconds; sliceCount=$sliceCount; reacquireCount=$reacquireCount; lastRecoveryReason=$lastRecoveryReason; sawBusy=$sawBusy; finalBusy=$false; deadlineExceeded=$false }
             }
-        } elseif ($finalBusy) {
+        } elseif ($finalBusy -or $finalThinking) {
             $notBusyNoOutputSlices = 0
         }
     }
@@ -3997,9 +4638,24 @@ const clickOnly = __CLICK_ONLY__;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const FRESH_MAIN_TEXT_MAX = 4000;
 const mainTextLength = () => (((document.querySelector('main')||document.body)?.innerText || '').length);
-const labelOf = (el) => {
-  if (!el) return '';
-  return [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText, el.textContent].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+const isConversationUrl = (u) => /\/(?:chat\/)?conversation\//i.test(String(u || ''));
+const isHomeRoute = (u) => {
+  try {
+    const p = new URL(String(u || location.href)).pathname;
+    return /^\/home\/?$/i.test(p);
+  } catch (e) {
+    return false;
+  }
+};
+const isFreshState = (s, mainLen) => {
+  if (!s || !s.inputReady || (s.inputTextLength|0) !== 0 || (s.responseCount|0) !== 0 || s.generating) return false;
+  if (s.tempChatOn) return false;
+  if ((s.userMessageCount|0) > 0) return false;
+  const curUrl = s.url || location.href || '';
+  if (isConversationUrl(curUrl)) return false;
+  // 空の /home ルートのみ、おすすめカード等で本文が 4000 字を超えても fresh と認める。
+  // 旧 /chat ルートは従来どおり 4000 字上限の安全網を維持する。
+  return isHomeRoute(curUrl) || mainLen <= FRESH_MAIN_TEXT_MAX;
 };
 const visible = (el) => {
   if (!el) return false;
@@ -4017,7 +4673,7 @@ const waitFreshState = async (maxMs) => {
       const mainLength = mainTextLength();
       // An empty composer shows the voice-chat button in the send-button
       // position. Require the verified send button only after filling text.
-      if (s && s.inputReady && (s.inputTextLength|0) === 0 && (s.responseCount|0) === 0 && !s.generating && mainLength <= FRESH_MAIN_TEXT_MAX) {
+      if (isFreshState(s, mainLength)) {
         return { ok:true, waitedMs: Date.now() - t0, state: s, mainTextLength: mainLength };
       }
     } catch (e) {}
@@ -4026,35 +4682,53 @@ const waitFreshState = async (maxMs) => {
   return { ok:false, waitedMs: Date.now() - t0, state: lastState };
 };
 const clickNewChat = async () => {
-  const nodes = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"]'));
+  const okRx = /^(新しいチャット|新規チャット|新規|New chat|New conversation)$/i;
+  const startRx = /^(新しいチャット|新規チャット|New chat)(?:\s|$|[（(])/i;
+  const badRx = /一時|temporary|temp\b|incognito|プライベート|private|ボイス|voice|音声|マイク|履歴|history|最近|recent|設定|settings|共有|share|エクスポート|export|ピン|pin|削除|delete|その他|more|検索|search|ライブラリ|library|フィードバック|feedback/i;
+  const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+  const nodes = YakuCopilotDom.roots().flatMap(r => {
+    try { return Array.from(r.querySelectorAll('a,button,[role="button"],[role="link"],[role="menuitem"]')); }
+    catch (e) { return []; }
+  });
+  const seen = new Set();
   const scored = [];
   for (const el of nodes) {
+    if (seen.has(el)) continue;
+    seen.add(el);
     if (!visible(el)) continue;
-    const label = labelOf(el);
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    if (el.hasAttribute('aria-pressed') || el.hasAttribute('aria-checked') || el.hasAttribute('aria-haspopup')) continue;
+    if (/^(switch|checkbox|menuitemcheckbox)$/i.test(el.getAttribute('role') || '')) continue;
+    try { if (el.closest('[role="tree"],[role="treeitem"],[role="listitem"],[role="option"]')) continue; } catch (e) {}
+    const href = (el.tagName || '').toLowerCase() === 'a' ? (el.getAttribute('href') || '') : '';
+    if (href) {
+      let path = href;
+      try { path = new URL(href, location.href).pathname; } catch (e) {}
+      if (/\/conversation\/|\/chat\/[^/?#]+/i.test(path)) continue;
+    }
+    const aria = clean(el.getAttribute('aria-label'));
+    const txt = clean(el.innerText || el.textContent);
+    const title = clean(el.getAttribute('title'));
+    const label = aria || txt;
     if (!label) continue;
-    let score = 0;
+    if ([aria, txt, title].some(s => s && badRx.test(s))) continue;
+    const labels = [aria, txt].filter(Boolean);
+    const exact = labels.some(s => okRx.test(s));
+    const starts = labels.some(s => startRx.test(s));
+    if (!exact && !starts) continue;
+    let score = exact ? 1000 : 400;
     let primary = false;
-    try { primary = el.matches('a[aria-label="新しいチャット"],a[aria-label="New chat"],a.fai-CopilotNavItem[href="/chat"]'); } catch (e) {}
-    if (primary) score += 1600;
-    if (/^(新しいチャット|New chat)$/i.test(label)) score += 1000;
-    if (/新しいチャット|New chat/i.test(label)) score += 400;
-    if (/チャット|chat/i.test(label)) score += 80;
-    if (/その他|more|履歴|history|検索|search|ライブラリ|library/i.test(label)) score -= 300;
-    if (score > 0) scored.push({ el, label, score, primary, rect: el.getBoundingClientRect() });
+    try { primary = el.matches('a[aria-label="新しいチャット"],a[aria-label="新規"],a[aria-label="New chat"],a.fai-CopilotNavItem[href="/chat"],a.fai-CopilotNavItem[href="/home"]'); } catch (e) {}
+    if (primary) score += 600;
+    scored.push({ el, label, score, primary, rect: el.getBoundingClientRect() });
   }
   scored.sort((a,b) => b.score - a.score);
   const hit = scored[0];
   if (!hit) return { clicked:false, reason:'new_chat_button_not_found' };
   try { hit.el.scrollIntoView({ block:'center', inline:'nearest', behavior:'instant' }); } catch(e) {}
   await sleep(100);
-  try {
-    hit.el.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, cancelable:true, pointerType:'mouse' }));
-    hit.el.dispatchEvent(new MouseEvent('mousedown', { bubbles:true, cancelable:true, view:window }));
-    hit.el.dispatchEvent(new MouseEvent('mouseup', { bubbles:true, cancelable:true, view:window }));
-    hit.el.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, cancelable:true, pointerType:'mouse' }));
-    hit.el.dispatchEvent(new MouseEvent('click', { bubbles:true, cancelable:true, view:window }));
-    try { hit.el.click(); } catch(e) {}
-  } catch(e) { return { clicked:false, reason:'new_chat_click_failed', message:e.message, label:hit.label }; }
+  // トグル誤爆や二重遷移を防ぐため click() の 1 回のみ発火する
+  try { hit.el.click(); } catch(e) { return { clicked:false, reason:'new_chat_click_failed', message:e.message, label:hit.label }; }
   const waitAfterClick = await waitFreshState(clickOnly ? 1000 : 2500);
   return { clicked:true, label:hit.label, selectorSource:hit.primary ? 'primary' : 'fallback', waitedMs: waitAfterClick.waitedMs, waitAfterClick };
 };
@@ -4065,34 +4739,62 @@ if (initialState) {
   before.inputReady = !!initialState.inputReady;
   before.inputTextLength = initialState.inputTextLength|0;
   before.responseCount = initialState.responseCount|0;
+  before.userMessageCount = initialState.userMessageCount|0;
   before.generating = !!initialState.generating;
+  before.tempChatOn = !!initialState.tempChatOn;
 }
-if (!/\/chat\/conversation\//i.test(location.href) && initialState && initialState.inputReady &&
-    (initialState.inputTextLength|0) === 0 && (initialState.responseCount|0) === 0 && !initialState.generating && before.mainTextLength <= FRESH_MAIN_TEXT_MAX) {
+if (isFreshState(initialState, before.mainTextLength)) {
   return { ok:true, reason:'already-fresh-verified', before, after:initialState, navigated:false, alreadyFresh:true,
            clickResult:{ clicked:false, reason:'already-fresh' }, finalWait:{ ok:true, waitedMs:0, state:initialState } };
 }
 let navigated = false;
 let navigateWait = null;
-if (!clickOnly && /\/chat\/conversation\//i.test(location.href)) {
+let tempChatOffResult = null;
+if (initialState && initialState.tempChatOn) {
+  tempChatOffResult = await YakuCopilotDom.disableTempChat();
+  const afterTempOff = await waitFreshState(1500);
+  if (afterTempOff.ok) {
+    return { ok:true, reason:'fresh-state-confirmed', before, after:afterTempOff.state, navigated:false, alreadyFresh:false,
+             tempChatOffResult, clickResult:{ clicked:false, reason:'temp-chat-disabled' }, finalWait:afterTempOff };
+  }
+  if (!clickOnly) {
+    try { location.href = baseUrl; navigated = true; } catch (e) {}
+    navigateWait = await waitFreshState(4000);
+  }
+}
+if (!navigated && !clickOnly && isConversationUrl(location.href)) {
   try { location.href = baseUrl; navigated = true; } catch(e) {}
   navigateWait = await waitFreshState(4000);
 }
-const clickResult = await clickNewChat();
+let clickResult = { clicked:false, reason:'skipped-after-navigate' };
+if (!(navigateWait && navigateWait.ok)) {
+  clickResult = await clickNewChat();
+}
 let finalWait = null;
 if (clickResult.clicked) {
   finalWait = await waitFreshState(1000);
-} else {
-  await sleep(500);
+} else if (!navigated) {
+  await sleep(300);
 }
 let domState = null;
 try { domState = YakuCopilotDom.state(); } catch(e) {}
 const input = document.querySelector('#m365-chat-editor-target-element,[role="textbox"][contenteditable],textarea');
-const fallbackLength = input ? ((input.innerText || input.textContent || input.value || '').replace(/[\u200B\u200C\uFEFF]/g, '').trim().length) : -1;
+const fallbackLength = input ? ((input.innerText || input.textContent || input.value || '').replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim().length) : -1;
 const afterInputLength = domState ? (domState.inputTextLength|0) : fallbackLength;
-const after = { url: location.href, title: document.title, inputReady: domState ? !!domState.inputReady : !!input, inputTextLength: afterInputLength, inputLength: afterInputLength, responseCount: domState ? (domState.responseCount|0) : null, generating: domState ? !!domState.generating : false, mainTextLength: mainTextLength() };
-const freshVerified = !!after.inputReady && after.inputTextLength === 0 && after.responseCount === 0 && !after.generating && after.mainTextLength <= FRESH_MAIN_TEXT_MAX;
-return { ok:freshVerified, reason:freshVerified ? 'fresh-state-confirmed' : 'fresh-state-not-confirmed', before, after, navigated, navigateWait, finalWait, clickResult };
+const after = {
+  url: location.href,
+  title: document.title,
+  inputReady: domState ? !!domState.inputReady : !!input,
+  inputTextLength: afterInputLength,
+  inputLength: afterInputLength,
+  responseCount: domState ? (domState.responseCount|0) : null,
+  userMessageCount: domState ? (domState.userMessageCount|0) : 0,
+  generating: domState ? !!domState.generating : false,
+  tempChatOn: domState ? !!domState.tempChatOn : false,
+  mainTextLength: mainTextLength()
+};
+const freshVerified = isFreshState(after, after.mainTextLength);
+return { ok:freshVerified, reason:freshVerified ? 'fresh-state-confirmed' : 'fresh-state-not-confirmed', before, after, navigated, navigateWait, finalWait, clickResult, tempChatOffResult };
 '@
     $body = $body.Replace('__BASE_URL__', $safeUrlJson).Replace('__CLICK_ONLY__', $clickOnlyJson)
     try {
@@ -4516,9 +5218,11 @@ function Invoke-YakuCopilotPrompt {
                 if (-not $freshOk) {
                     $freshReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $freshLast -Name 'reason' -Default '')
                     $freshLastError = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $freshLast -Name 'error' -Default $freshReason)
-                    if ($SkipFreshChatWait -and $freshReason -eq 'fresh-state-not-confirmed') {
+                    $freshClickObj = Get-YakuObjectPropertyValue -Object $freshLast -Name 'clickResult' -Default $null
+                    $freshClickReason = if ($freshClickObj) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $freshClickObj -Name 'reason' -Default '') } else { '' }
+                    if ($freshReason -eq 'fresh-state-not-confirmed') {
                         $freshStateNotConfirmedCount++
-                        if ($freshStateNotConfirmedCount -ge 2) {
+                        if ($freshClickReason -eq 'new_chat_button_not_found' -or $freshStateNotConfirmedCount -ge 2) {
                             $navRecovery = Reset-YakuCopilotChatByNavigation -Page $page -Url $copilotUrl -Port $port -TimeoutSeconds ([Math]::Max(45, $freshTimeout))
                             $page = Get-YakuObjectPropertyValue -Object $navRecovery -Name 'Page' -Default $page
                             $ready = Get-YakuObjectPropertyValue -Object $navRecovery -Name 'Ready' -Default $ready
@@ -4553,7 +5257,7 @@ function Invoke-YakuCopilotPrompt {
                     $after = Get-YakuObjectPropertyValue -Object $freshLast -Name 'after' -Default $null
                     if ($after) { $stateUrl = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $after -Name 'url' -Default '') }
                 }
-                if ($stateUrl -match '/conversation/') {
+                if ($stateUrl -match '/(?:chat/)?conversation/') {
                     $freshLastError = "fresh chat still on conversation URL: $stateUrl"
                     Write-YakuLog "Copilot fresh chat still on conversation URL after attempt=$freshAttempt url=$stateUrl" 'WARN'
                     continue
@@ -4679,15 +5383,22 @@ function Invoke-YakuCopilotPrompt {
     $filledExpectedLength = 0; $filledActualLength = 0
     try { $filledExpectedLength = [int](Get-YakuObjectPropertyValue -Object $fillResult -Name 'promptComparableLength' -Default 0) } catch {}
     try { $filledActualLength = [int](Get-YakuObjectPropertyValue -Object $fillResult -Name 'actualInputComparableLength' -Default 0) } catch {}
+    $filledExpectedCompact = 0; $filledActualCompact = 0
+    try { $filledExpectedCompact = [int](Get-YakuObjectPropertyValue -Object $fillResult -Name 'promptCompactLength' -Default $filledExpectedLength) } catch {}
+    try { $filledActualCompact = [int](Get-YakuObjectPropertyValue -Object $fillResult -Name 'actualInputCompactLength' -Default $filledActualLength) } catch {}
     $fillBeforeLength = -1
     try { $fillBeforeLength = [int](Get-YakuObjectPropertyValue -Object $fillResult -Name 'beforeInputTextLength' -Default -1) } catch {}
-    if ($filledExpectedLength -gt 0 -and (($fillBeforeLength -gt 0) -or ($filledActualLength -gt $filledExpectedLength))) {
-        throw "INPUT_RESIDUAL_CONFLICT: 入力欄に前回の残存テキストがありクリアに失敗しました。Copilotの画面を一度更新して再実行してください。（入力前${fillBeforeLength}字、貼付${filledExpectedLength}字→実${filledActualLength}字）"
+    $fillOk = (Get-YakuObjectPropertyValue -Object $fillResult -Name 'ok' -Default $false) -eq $true
+    $fillCompactMatch = (Get-YakuObjectPropertyValue -Object $fillResult -Name 'compactMatch' -Default $fillOk) -eq $true
+    if (-not $fillOk -and -not $fillCompactMatch) {
+        if ($filledExpectedCompact -gt 0 -and (($fillBeforeLength -gt 0) -or ($filledActualCompact -gt $filledExpectedCompact))) {
+            throw "INPUT_RESIDUAL_CONFLICT: 入力欄に前回の残存テキストがありクリアに失敗しました。Copilotの画面を一度更新して再実行してください。（入力前${fillBeforeLength}字、貼付${filledExpectedLength}字→実${filledActualLength}字）"
+        }
+        if ($filledExpectedCompact -gt 0 -and $fillBeforeLength -le 0 -and $filledActualCompact -lt $filledExpectedCompact) {
+            throw "PROMPT_TRUNCATED_BY_INPUT_LIMIT: Copilot入力欄でプロンプトが切り詰められました（貼付${filledExpectedLength}字→実${filledActualLength}字）。この環境の入力上限を超えています。M365 Copilotライセンスの有無・入力上限をご確認ください。"
+        }
     }
-    if ($filledExpectedLength -gt 0 -and $fillBeforeLength -le 0 -and $filledActualLength -lt ($filledExpectedLength - 1)) {
-        throw "PROMPT_TRUNCATED_BY_INPUT_LIMIT: Copilot入力欄でプロンプトが切り詰められました（貼付${filledExpectedLength}字→実${filledActualLength}字）。この環境の入力上限を超えています。M365 Copilotライセンスの有無・入力上限をご確認ください。"
-    }
-    if ((Get-YakuObjectPropertyValue -Object $fillResult -Name 'ok' -Default $false) -ne $true) {
+    if (-not $fillOk) {
         Invoke-YakuCdpBringToFront -Page $page
         Show-YakuEdgeWindow -Mode foreground
         $logPath = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $fillResult -Name 'logPath' -Default '')
@@ -4721,9 +5432,9 @@ return YakuCopilotDom.sendButtonCandidates().map(c => ({
             Write-YakuLog "Copilot send-button candidate metadata collection failed: $($_.Exception.Message)" 'WARN'
         }
         $candidateCount = @($candidateMetadata).Count
-        Write-YakuLog "Copilot send button missing immediately after fill. candidateCount=$candidateCount candidates=$(ConvertTo-YakuCompactJson $candidateMetadata)" 'WARN'
-        $script:YakuCopilotNeedsSendRecovery = $true
-        throw "COPILOT_SEND_NOT_CONFIRMED: 送信ボタン検出: 0件（ページ内候補 ${candidateCount}件）。Copilot画面のチャット入力欄とダイアログ表示を確認してください。"
+        # 入力直後は React/Lexical の描画切替で送信ボタンが 100〜500ms 遅れて現れることがある。
+        # 即時 throw せず診断だけ記録し、Invoke-YakuCopilotSendPrompt の 6 秒待機と Stage 3 Enter 送信へ委ねる。
+        Write-YakuLog "Copilot send button missing immediately after fill. 送信ボタン検出: 0件 candidateCount=$candidateCount candidates=$(ConvertTo-YakuCompactJson $candidateMetadata)" 'WARN'
     }
     $sendResult = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCopilotSendPrompt -Page $page -BaselineState $sendBaseline -Prompt $promptWithId) -Context 'Invoke-YakuCopilotSendPrompt'
     $phaseSw.Stop(); Write-YakuLog "Copilot phase send elapsedMs=$($phaseSw.ElapsedMilliseconds)" 'INFO'
@@ -4753,7 +5464,7 @@ return YakuCopilotDom.sendButtonCandidates().map(c => ({
 
     $phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
     $null = Assert-YakuCopilotPageTrusted -Page $page -Stage 'before-response-read'
-    $firstActivityTimeoutMs = 10000
+    $firstActivityTimeoutMs = 45000
     try { $firstActivityTimeoutMs = [int]$Settings.copilotFirstActivityTimeoutMs } catch {}
     $waitResult = ConvertTo-YakuCdpResultObject -Value (Wait-YakuCopilotResponse -Page $page -BaselineState $sendBaseline -RequestId $requestId -TimeoutSeconds $timeout -AnswerFormat $AnswerFormat -Port $port -Url $copilotUrl -FirstActivityTimeoutMs $firstActivityTimeoutMs -ProgressState $ProgressState) -Context 'Wait-YakuCopilotResponse'
     $phaseSw.Stop(); Write-YakuLog "Copilot phase response elapsedMs=$($phaseSw.ElapsedMilliseconds) totalElapsedMs=$($requestSw.ElapsedMilliseconds)" 'INFO'
@@ -4784,12 +5495,39 @@ return YakuCopilotDom.sendButtonCandidates().map(c => ({
     if (-not $waitOk) {
         Write-YakuLog "Copilot wait failed. $(Get-YakuCopilotWaitSummary -Result $waitResult)" 'WARN'
         $waitReason = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $waitResult -Name 'reason' -Default '')
+        $waitErrorCode = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $waitResult -Name 'errorCode' -Default '')
         $waitContext = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $waitResult -Name 'context' -Default 'Wait-YakuCopilotResponse')
         $waitError = ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $waitResult -Name 'error' -Default '')
         $waitStopped = (Get-YakuObjectPropertyValue -Object $waitResult -Name 'stopped' -Default $false) -eq $true
+        $waitIssue = Get-YakuObjectPropertyValue -Object $waitResult -Name 'copilotIssue' -Default $null
+        $issuePreview = if ($waitIssue) { ConvertTo-YakuSafeString -Value (Get-YakuObjectPropertyValue -Object $waitIssue -Name 'preview' -Default '') } else { '' }
+        if ($waitErrorCode -eq 'COPILOT_SECURITY_CHECK' -or $waitReason -eq 'security-check') {
+            throw "COPILOT_SECURITY_CHECK: Copilot画面にセキュリティ確認（本人確認・ロボット確認）が表示されています。開いているEdgeで手動確認を完了してから、もう一度翻訳してください。"
+        }
+        if ($waitErrorCode -eq 'COPILOT_RATE_LIMIT') {
+            throw "COPILOT_RATE_LIMIT: Copilotの利用上限またはリクエスト制限に達しました。しばらく時間を置いてから、もう一度翻訳してください。Detail=$issuePreview"
+        }
+        if ($waitErrorCode -eq 'COPILOT_BUSY') {
+            throw "COPILOT_BUSY: Copilotが混み合っているため応答できませんでした。少し待ってから、もう一度翻訳してください。Detail=$issuePreview"
+        }
+        if ($waitErrorCode -eq 'COPILOT_REPLY_ERROR') {
+            throw "COPILOT_REPLY_ERROR: Copilot側でエラー応答（「問題が発生しました」等）が返されました。新しいチャットを開いてから、もう一度翻訳してください。Detail=$issuePreview"
+        }
+        if ($waitErrorCode -eq 'COPILOT_REFUSAL') {
+            throw "COPILOT_REFUSAL: Copilotが翻訳要求に応答しませんでした。内容を確認して再試行してください。Detail=$issuePreview"
+        }
+        if ($waitErrorCode -eq 'COPILOT_REFUSAL_OR_LOGIN') {
+            throw "COPILOT_REFUSAL_OR_LOGIN: Copilotが翻訳要求を拒否したか、サインインを要求しました。開いているEdgeの画面を確認してから、もう一度翻訳してください。Detail=$issuePreview"
+        }
+        if ($waitErrorCode -eq 'COPILOT_ORIGIN_MISMATCH' -or $waitReason -eq 'origin-mismatch') {
+            throw "COPILOT_ORIGIN_MISMATCH: 応答待機中にCopilotの接続先が承認外ページへ変わりました。Detail=$waitError"
+        }
         if ($waitReason -in @('silent-start-timeout','silent-start-timeout-but-generating')) {
-            $activityTimeoutSeconds = [Math]::Round(([double](Get-YakuObjectPropertyValue -Object $waitResult -Name 'firstActivityTimeoutMs' -Default 10000)) / 1000, 1)
+            $activityTimeoutSeconds = [Math]::Round(([double](Get-YakuObjectPropertyValue -Object $waitResult -Name 'firstActivityTimeoutMs' -Default 45000)) / 1000, 1)
             throw "COPILOT_SILENT_START_TIMEOUT: Copilotから$activityTimeoutSeconds 秒間、思考表示または回答開始を確認できませんでした。生成を中止し、新しいチャットで現在のバッチを再試行します。Reason=$waitReason"
+        }
+        if ($waitReason -eq 'incomplete-output-stopped') {
+            throw "RESPONSE_END_MARKER_MISSING: Copilotの生成が終端マーカーなしで停止しました。Context=$waitContext Error=$waitError Reason=$waitReason"
         }
         if ($waitStopped -or $waitReason -eq 'stopped-no-usable-output') {
             $tailDiagPath = ''

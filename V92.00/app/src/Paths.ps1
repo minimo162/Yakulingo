@@ -33,7 +33,8 @@ function Get-YakuJobsDir { return (Get-YakuSubDir 'jobs') }
 function Get-YakuStagingDir { return (Get-YakuSubDir 'staging') }
 function Get-YakuRuntimeDir { return (Get-YakuSubDir 'runtime') }
 function Get-YakuUserGlossaryDir { return (Join-Path (Get-YakuDataDir) 'glossary') }
-function Get-YakuUserSettingsPath { return (Join-Path (Get-YakuSubDir 'config') 'user_settings.json') }
+# V91.60 も同じデータフォルダの config\user_settings.json を別スキーマで使うため、V92.00 は専用ファイルに分ける（互いの設定を上書きしない）。
+function Get-YakuUserSettingsPath { return (Join-Path (Get-YakuSubDir 'config') 'user_settings.v92.json') }
 function Get-YakuLogPath { return (Join-Path (Get-YakuSubDir 'logs') ('yakulingo_' + (Get-Date).ToString('yyyyMMdd') + '.log')) }
 
 function Get-YakuDefaultOutputDir {

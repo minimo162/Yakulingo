@@ -4,12 +4,17 @@ $script:YakuErrorStatus = @{
     ERR_AUTH_FORBIDDEN = 403; ERR_FILE_UNSUPPORTED_FORMAT = 400; ERR_FILE_PASSWORD_PROTECTED = 400; ERR_FILE_CORRUPT = 400; ERR_FILE_TOO_LARGE = 413
     ERR_FILE_NOT_FOUND = 404; ERR_NO_TRANSLATABLE_ITEMS = 400; ERR_JOB_ALREADY_RUNNING = 409; ERR_OUTPUT_LOCKED_BY_EXCEL = 409; ERR_REVIEW_NUMBER_MISSING = 400
     ERR_NUMERIC_MASK_LEAK = 500; ERR_COPILOT_SIGNIN_REQUIRED = 503; ERR_COPILOT_UNREACHABLE = 503; ERR_OPENXML_INTEGRITY_FAILED = 500
-    ERR_EXCEL_JUMP_UNAVAILABLE = 409
+    ERR_COPILOT_LIMIT = 503; ERR_COPILOT_CAPTCHA = 503; ERR_COPILOT_BUSY = 503; ERR_COPILOT_ERROR = 503
+    ERR_EXCEL_JUMP_UNAVAILABLE = 409; ERR_UPLOAD_LENGTH_REQUIRED = 411; ERR_PATH_NOT_ALLOWED = 400
 }
 $script:YakuErrorMessages = @{
     ERR_AUTH_FORBIDDEN = '画面の認証が切れました。画面を再読み込みしてください。'
     ERR_COPILOT_SIGNIN_REQUIRED = 'Copilot へのサインインが必要です。［サインイン画面を開く］からサインインしてください。'
     ERR_COPILOT_UNREACHABLE = 'Copilot に接続できませんでした。少し待ってから再試行してください。'
+    ERR_COPILOT_LIMIT = 'Copilot の利用上限に達しました。しばらく時間をおいてから再試行してください。'
+    ERR_COPILOT_CAPTCHA = 'Copilot 画面でセキュリティ確認が求められています。Copilot 用の Edge 画面で確認を済ませてから再試行してください。'
+    ERR_COPILOT_BUSY = 'Copilot が混雑しています。少し待ってから再試行してください。'
+    ERR_COPILOT_ERROR = 'Copilot 画面でエラーが表示されました。少し待ってから再試行し、続く場合は Copilot 用の Edge 画面を確認してください。'
     ERR_NUMERIC_MASK_LEAK = '数値を伏せきれなかったため、安全のため送信を中止しました。'
 }
 
@@ -71,6 +76,8 @@ function New-YakuSharedState {
     $shared.ActiveJobId = $null
     $shared.StopRequested = $false
     $shared.CopilotGate = New-Object System.Threading.SemaphoreSlim(1, 1)
+    # /api/jobs/file の「実行中か確認 → ジョブ作成 → 開始」を直列化する（HTTP 要求は並列に処理されるため）。
+    $shared.JobStartGate = New-Object System.Threading.SemaphoreSlim(1, 1)
     $shared.Loader = Get-YakuLoaderScript
     $www = Join-Path $AppRoot 'www'
     if (-not [string]::IsNullOrWhiteSpace([string]$env:YAKULINGO_WWW_ROOT)) { $www = [IO.Path]::GetFullPath($env:YAKULINGO_WWW_ROOT) }
@@ -110,7 +117,7 @@ function ConvertTo-YakuJsonText { param($Object) return (ConvertTo-Json -InputOb
 
 function Write-YakuHttpResponse {
     param($Stream, [int]$Status, [string]$ContentType, [byte[]]$Body, [hashtable]$Extra = @{})
-    $reason = switch ($Status) { 200 { 'OK' } 204 { 'No Content' } 400 { 'Bad Request' } 403 { 'Forbidden' } 404 { 'Not Found' } 405 { 'Method Not Allowed' } 409 { 'Conflict' } 413 { 'Payload Too Large' } 500 { 'Internal Server Error' } 503 { 'Service Unavailable' } default { 'Status' } }
+    $reason = switch ($Status) { 200 { 'OK' } 204 { 'No Content' } 400 { 'Bad Request' } 403 { 'Forbidden' } 404 { 'Not Found' } 405 { 'Method Not Allowed' } 409 { 'Conflict' } 411 { 'Length Required' } 413 { 'Payload Too Large' } 500 { 'Internal Server Error' } 503 { 'Service Unavailable' } default { 'Status' } }
     if ($null -eq $Body) { $Body = New-Object byte[] 0 }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append("HTTP/1.1 $Status $reason`r`n")
@@ -214,6 +221,10 @@ function Read-YakuJsonBody {
 function Save-YakuUploadBody {
     param($Stream, $Request, $Shared)
     $max = [long]$Shared.MaxUploadBytes
+    # 長さ不明（chunked・Content-Length なし）は途中切断を判定できないため受け付けない。
+    $te = ''; if ($Request.Headers.ContainsKey('Transfer-Encoding')) { $te = [string]$Request.Headers['Transfer-Encoding'] }
+    if (-not $Request.Headers.ContainsKey('Content-Length') -or -not [string]::IsNullOrWhiteSpace($te)) { throw (New-YakuCodedException -Code 'ERR_UPLOAD_LENGTH_REQUIRED' -Message 'ファイルを受け取れませんでした。画面を再読み込みしてから、もう一度ファイルを選んでください。' -Detail 'length required') }
+    if ($Request.ContentLength -le 0) { throw (New-YakuCodedException -Code 'ERR_FILE_CORRUPT' -Message 'ファイルが空です（0 バイト）。Excel で開けるか確認し、保存し直してから選んでください。' -Detail 'empty upload') }
     if ($Request.ContentLength -gt $max) { throw (New-YakuCodedException -Code 'ERR_FILE_TOO_LARGE' -Message 'ファイルが大きすぎます（上限 100MB）。') }
     $nameRaw = ''
     if ($Request.Headers.ContainsKey('X-Yaku-File-Name')) { $nameRaw = [Uri]::UnescapeDataString($Request.Headers['X-Yaku-File-Name']) }
@@ -224,17 +235,25 @@ function Save-YakuUploadBody {
     $dir = Join-Path (Get-YakuStagingDir) $id
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $path = Join-Path $dir $name
-    $fs = New-Object IO.FileStream($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $written = 0L
+    $complete = $false
     try {
-        $written = 0L
-        if ($Request.PrefixCount -gt 0) { $n0 = [int][Math]::Min($Request.PrefixCount, $Request.ContentLength); $fs.Write($Request.Prefix, $Request.PrefixOffset, $n0); $written += $n0 }
-        $buf = New-Object byte[] 262144
-        while ($written -lt $Request.ContentLength) {
-            $n = $Stream.Read($buf, 0, [int][Math]::Min($buf.Length, $Request.ContentLength - $written))
-            if ($n -le 0) { break }
-            $fs.Write($buf, 0, $n); $written += $n
-        }
-    } finally { $fs.Dispose() }
+        $fs = New-Object IO.FileStream($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            if ($Request.PrefixCount -gt 0) { $n0 = [int][Math]::Min($Request.PrefixCount, $Request.ContentLength); $fs.Write($Request.Prefix, $Request.PrefixOffset, $n0); $written += $n0 }
+            $buf = New-Object byte[] 262144
+            while ($written -lt $Request.ContentLength) {
+                $n = $Stream.Read($buf, 0, [int][Math]::Min($buf.Length, $Request.ContentLength - $written))
+                if ($n -le 0) { break }
+                $fs.Write($buf, 0, $n); $written += $n
+            }
+        } finally { $fs.Dispose() }
+        $complete = ($written -eq $Request.ContentLength -and $written -gt 0)
+    } finally {
+        # 途中切断（受信量が Content-Length 未満）や読み取り例外では、半端なファイルを staging に残さない。
+        if (-not $complete) { try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch {} }
+    }
+    if (-not $complete) { throw (New-YakuCodedException -Code 'ERR_FILE_CORRUPT' -Message 'ファイルの受け取りが途中で途切れました。もう一度ファイルを選んでください。' -Detail ("received $written of " + $Request.ContentLength + ' bytes')) }
     $lm = Get-Date
     if ($Request.Headers.ContainsKey('X-Yaku-Last-Modified')) { try { $lm = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$Request.Headers['X-Yaku-Last-Modified']).LocalDateTime } catch {} }
     $iso = ConvertTo-YakuIso $lm
@@ -346,6 +365,44 @@ function Start-YakuJobRunner {
     $job = $Shared.Jobs[$JobId]
     $job.runningInProcess = $true
     $null = Start-YakuBackgroundScript -Shared $Shared -Key $JobId -Script 'Invoke-YakuFileJobRun -Shared $args[0] -JobId $args[1]' -Arguments @($Shared, $JobId)
+}
+
+function Get-YakuKnownOutputPaths {
+    # このデータフォルダのジョブが出力したブック（メモリ上のジョブ＋jobs\*\job.json）。
+    param($Shared)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $add = {
+        param($Outputs)
+        foreach ($o in @($Outputs)) {
+            if ($null -eq $o) { continue }
+            $p = [string]$o.outputPath
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            try { [void]$set.Add([IO.Path]::GetFullPath($p)) } catch {}
+        }
+    }
+    foreach ($k in @($Shared.Jobs.Keys)) { $j = $Shared.Jobs[$k]; if ($null -ne $j) { & $add $j['outputs'] } }
+    foreach ($d in @(Get-ChildItem -LiteralPath (Get-YakuJobsDir) -Directory -ErrorAction SilentlyContinue)) {
+        $j = Read-YakuJsonFile -Path (Join-Path $d.FullName 'job.json')
+        if ($null -ne $j) { & $add $j.outputs }
+    }
+    return ,$set
+}
+
+function Assert-YakuKnownOutputPath {
+    <#
+      /api/excel/open・/api/excel/jump は、ジョブが出力したブック（.xlsx/.xlsm）と、その保存先フォルダだけを開く。
+      任意パスの実行（.exe・.lnk・.bat 等）を防ぐ多層防御。拡張子の確認は Open-YakuExcelPath / Invoke-YakuExcelJump でも行う。
+    #>
+    param($Shared, [string]$Path, [bool]$AllowFolder = $false)
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw (New-YakuCodedException -Code 'ERR_FILE_NOT_FOUND' -Message 'ファイルが見つかりません。') }
+    $full = ''
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { throw (New-YakuCodedException -Code 'ERR_FILE_NOT_FOUND' -Message 'ファイルが見つかりません。' -Detail $Path) }
+    $known = Get-YakuKnownOutputPaths -Shared $Shared
+    if ($known.Contains($full)) { return $full }
+    if ($AllowFolder -and (Test-Path -LiteralPath $full -PathType Container)) {
+        foreach ($k in $known) { if ([string]::Equals([IO.Path]::GetDirectoryName($k).TrimEnd('\'), $full.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return $full } }
+    }
+    throw (New-YakuCodedException -Code 'ERR_PATH_NOT_ALLOWED' -Message 'このファイルは Yakulingo から開けません。翻訳結果のブックは、完了画面の［Excel で開く］から開いてください。' -Detail $Path)
 }
 
 function Test-YakuJobRunning {
@@ -497,9 +554,14 @@ function Invoke-YakuApi {
             return (& $ok (Invoke-YakuInspect -Shared $Shared -Sources @($body.sources) -OutputDirOverride $override -Direction $idir))
         }
         '^/api/jobs/file$' {
-            if (Test-YakuJobRunning -Shared $Shared) { throw (New-YakuCodedException -Code 'ERR_JOB_ALREADY_RUNNING' -Message 'ほかのファイルを翻訳中です。完了してから開始してください。') }
-            $job = New-YakuFileJob -Shared $Shared -Request $body
-            Start-YakuJobRunner -Shared $Shared -JobId $job.jobId
+            $busyMessage = 'ほかのファイルを翻訳中です。完了してから開始してください。'
+            $gate = $Shared.JobStartGate
+            if ($null -ne $gate -and -not $gate.Wait(0)) { throw (New-YakuCodedException -Code 'ERR_JOB_ALREADY_RUNNING' -Message $busyMessage -Detail 'job start in progress') }
+            try {
+                if (Test-YakuJobRunning -Shared $Shared) { throw (New-YakuCodedException -Code 'ERR_JOB_ALREADY_RUNNING' -Message $busyMessage) }
+                $job = New-YakuFileJob -Shared $Shared -Request $body
+                Start-YakuJobRunner -Shared $Shared -JobId $job.jobId
+            } finally { if ($null -ne $gate) { [void]$gate.Release() } }
             return (& $ok ([ordered]@{ ok = $true; jobId = $job.jobId }))
         }
         '^/api/jobs/(job_[0-9_]+_[0-9a-f]{8})/cancel$' {
@@ -514,11 +576,14 @@ function Invoke-YakuApi {
         '^/api/jobs/(job_[0-9_]+_[0-9a-f]{8})/review-action$' { return (& $ok (Invoke-YakuReviewAction -Shared $Shared -JobId $Matches[1] -Body $body)) }
         '^/api/jobs/(job_[0-9_]+_[0-9a-f]{8})/publish-pending$' { return (& $ok (Invoke-YakuPublishPending -Shared $Shared -JobId $Matches[1] -Body $body)) }
         '^/api/excel/open$' {
-            Open-YakuExcelPath -Path ([string]$body.path) -RevealInExplorer ([bool]($body.PSObject.Properties.Name -contains 'revealInExplorer' -and $body.revealInExplorer))
+            $reveal = [bool]($body.PSObject.Properties.Name -contains 'revealInExplorer' -and $body.revealInExplorer)
+            $target = Assert-YakuKnownOutputPath -Shared $Shared -Path ([string]$body.path) -AllowFolder $reveal
+            Open-YakuExcelPath -Path $target -RevealInExplorer $reveal
             return (& $ok ([ordered]@{ ok = $true }))
         }
         '^/api/excel/jump$' {
-            Invoke-YakuExcelJump -Path ([string]$body.path) -SheetName ([string]$body.sheetName) -TargetKind ([string]$body.targetKind) -Address ([string]$body.address)
+            $target = Assert-YakuKnownOutputPath -Shared $Shared -Path ([string]$body.path)
+            Invoke-YakuExcelJump -Path $target -SheetName ([string]$body.sheetName) -TargetKind ([string]$body.targetKind) -Address ([string]$body.address)
             return (& $ok ([ordered]@{ ok = $true }))
         }
         '^/api/translate/text$' {

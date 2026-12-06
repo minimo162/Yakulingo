@@ -1330,10 +1330,23 @@ function Parse-YakuNumberedBatchResponse {
     if ($expectedIdList.Count -le 0) { throw 'FILE_RESPONSE_EXPECTED_IDS_EMPTY: 期待する応答IDがありません。' }
     if (@($expectedIdList | Sort-Object -Unique).Count -ne $expectedIdList.Count) { throw 'FILE_RESPONSE_EXPECTED_IDS_DUPLICATE: 期待する応答IDが重複しています。' }
     $hasEndMarker = Test-YakuFileResponseCompleted -Text $Raw -RequestId $RequestId
-    if (-not $hasEndMarker) { throw 'FILE_RESPONSE_END_MARKER_INVALID: 要求ID付き終端マーカーが最終行にありません。' }
-    if ($Raw -match '(?i)\b(i\s+cannot|i\s+can''t|unable\s+to|as\s+an\s+ai|sign\s+in|log\s*in|required\s+login|content\s+policy|against\s+(?:the\s+)?policy|due\s+to\s+(?:the\s+)?policy|policy\s+(?:prevents|does\s+not\s+allow))\b|申し訳|ログインしてください|対応できません') {
-        throw 'COPILOT_REFUSAL_OR_LOGIN: 翻訳ではない拒否・ログイン要求を検出しました。'
+    # R3-04：拒否／ログイン要求の判定は、期待する構造（[[ID:n]] n. の項目）が 1 件も取れなかった応答に限る。
+    # 項目が取れている正常な訳文に「申し訳」「log in」「応答できません」等が含まれても拒否扱いにしない。
+    $structuredItemCount = 0
+    foreach ($sm in [regex]::Matches($Raw, '\[\[ID:(\d+)\]\]\s*(\d+)\.')) {
+        $sid = 0
+        if ([int]::TryParse($sm.Groups[1].Value, [ref]$sid) -and [string]::Equals($sm.Groups[1].Value, $sm.Groups[2].Value, [StringComparison]::Ordinal) -and ($expectedIdList -contains $sid)) { $structuredItemCount++ }
     }
+    if ($structuredItemCount -le 0) {
+        $isLoginRequired = ($Raw -match '(?i)\b(sign\s+in|log\s*in|required\s+login|session\s+(?:has\s+)?expired)\b|ログインしてください|サインインしてください|セッション(?:の有効期限)?が切れ')
+        if ($isLoginRequired) {
+            throw 'COPILOT_REFUSAL_OR_LOGIN: 翻訳ではないログイン要求を検出しました。'
+        }
+        if ($Raw -match '(?i)\b(i\s+cannot|i\s+can''t|unable\s+to|as\s+an\s+ai|content\s+policy|against\s+(?:the\s+)?policy|due\s+to\s+(?:the\s+)?policy|policy\s+(?:prevents|does\s+not\s+allow))\b|申し訳|対応できません|応答できません') {
+            throw 'COPILOT_REFUSAL: Copilotが翻訳要求を拒否しました。'
+        }
+    }
+    if (-not $hasEndMarker) { throw 'FILE_RESPONSE_END_MARKER_INVALID: 要求ID付き終端マーカーが最終行にありません。' }
     $clean = Normalize-YakuCopilotPlainResponse -Raw $Raw
     $clean = [regex]::Replace($clean, ('(?im)^\s*' + [regex]::Escape('YAKULINGO_END:' + $RequestId) + '\s*$'), '')
     $clean = [regex]::Replace($clean, '(?is)^\s*```(?:text|plain)?\s*', '')
@@ -1577,6 +1590,12 @@ function Invoke-YakuFileTranslationItems {
                     if ($contractAttempt -ge $contractMaxAttempts) { $contractMaxAttempts = [Math]::Min(3, $contractAttempt + 1) }
                     continue
                 }
+                if ($copilotError -match '^RESPONSE_END_MARKER_MISSING:' -and $copilotError -match 'Reason=incomplete-output-stopped\b' -and $Depth -lt 2 -and @($batch.Items).Count -gt 1) {
+                    $contractError = $_
+                    $raw = ''
+                    try { Write-YakuLog "File Copilot truncated response caught; deferring to split retry. batch=$ord depth=$Depth items=$(@($batch.Items).Count) maxChars=$MaxChars" 'WARN' } catch {}
+                    break
+                }
                 throw
             }
             if (Test-YakuSplitRequestResponse -Text $raw) { break }
@@ -1590,7 +1609,7 @@ function Invoke-YakuFileTranslationItems {
             }
         }
 
-        if ((-not (Test-YakuFileResponseCompleted -Text $raw -RequestId $requestId)) -and $Depth -lt 2) {
+        if ((-not (Test-YakuFileResponseCompleted -Text $raw -RequestId $requestId)) -and $Depth -lt 2 -and @($batch.Items).Count -gt 1) {
             $smaller = [Math]::Max(300, [int][Math]::Floor($MaxChars / 2))
             Add-YakuWarning -Warnings $Warnings -Category 'truncated-retry' -Location "Batch $ord" -Details @{ Batch=$ord; Depth=$Depth; NewMaxChars=$smaller } -Message "Batch $ord はYAKULINGO_ENDなしの途中切れと判定したため、文字数上限 $smaller で再試行しました。"
             if (-not $Context.ContainsKey('TruncatedBatches')) { $Context['TruncatedBatches'] = 0 }

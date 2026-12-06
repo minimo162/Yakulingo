@@ -3,7 +3,12 @@ param([int]$Port = 18765)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$dataDir = Join-Path $env:USERPROFILE '.yakulingo-ps'
+# 実利用者のデータフォルダ（%USERPROFILE%\.yakulingo-ps）と実行中の YakuLingo に触れないよう、一時フォルダへ退避する。
+# YAKULINGO_DATA_DIR はサーバー子プロセスへ環境変数として引き継がれ、単一インスタンスのミューテックス名も分離される。
+$savedDataDir = $env:YAKULINGO_DATA_DIR
+$dataDir = Join-Path ([IO.Path]::GetTempPath()) ('yk_v64_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+$env:YAKULINGO_DATA_DIR = $dataDir
 $runtimePath = Join-Path $dataDir 'runtime\server.json'
 $server = $null
 
@@ -47,8 +52,8 @@ try {
     $exe = Join-Path $PSHOME 'powershell.exe'
     if (!(Test-Path -LiteralPath $exe)) { $exe = 'powershell.exe' }
     $scriptPath = Join-Path $root 'Start-YakuLingo.ps1'
-    $args = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Port {1} -NoBrowser -UseMockTranslator' -f $scriptPath, $Port
-    $server = Start-Process -FilePath $exe -ArgumentList $args -PassThru -WindowStyle Hidden
+    $serverArgs = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Port {1} -NoBrowser -UseMockTranslator' -f $scriptPath, $Port
+    $server = Start-Process -FilePath $exe -ArgumentList $serverArgs -PassThru -WindowStyle Hidden
 
     $deadline = (Get-Date).AddSeconds(20)
     $info = $null
@@ -86,4 +91,6 @@ try {
         try { if (-not $server.HasExited) { $server.Kill() } } catch {}
         try { $server.Dispose() } catch {}
     }
+    $env:YAKULINGO_DATA_DIR = $savedDataDir
+    try { Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 }

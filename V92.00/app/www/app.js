@@ -138,6 +138,12 @@
     ERR_NUMERIC_MASK_LEAK: '数値を保護できない箇所が見つかったため、安全のため翻訳を止めました。数値は外部に送られていません。',
     ERR_COPILOT_SIGNIN_REQUIRED: 'Copilot へのサインインが必要です。',
     ERR_COPILOT_UNREACHABLE: 'Copilot に接続できませんでした。右上の表示が「準備完了」になってから、もう一度お試しください。',
+    ERR_COPILOT_LIMIT: 'Copilot の利用上限に達しました。しばらく時間をおいてから、もう一度お試しください。',
+    ERR_COPILOT_CAPTCHA: 'Copilot の画面でセキュリティ確認が求められています。Copilot 用の Edge の画面で確認を済ませてから、もう一度お試しください。',
+    ERR_COPILOT_BUSY: 'Copilot が混雑しているため、応答を得られませんでした。少し待ってから、もう一度お試しください。',
+    ERR_COPILOT_ERROR: 'Copilot の画面にエラーが表示されたため、中断しました。少し待ってからもう一度お試しください。続く場合は Copilot の画面を確認してください。',
+    ERR_PATH_NOT_ALLOWED: 'このファイルは Yakulingo から開けません。翻訳結果のブックは、完了画面の［Excel で開く］から開いてください。',
+    ERR_UPLOAD_LENGTH_REQUIRED: 'ファイルを受け取れませんでした。画面を再読み込みしてから、もう一度ファイルを選んでください。',
     ERR_OPENXML_INTEGRITY_FAILED: '仕上がりの検証で原本との違いが見つかったため、出力を中止しました。元のファイルは変更されていません。',
     ERR_NETWORK: 'アプリ本体と通信できませんでした。少し待ってから、もう一度お試しください。',
     ERR_PREVIEW: 'プレビュー表示のため、この操作は実行できません。Yakulingo を起動してお使いください。'
@@ -145,6 +151,14 @@
   function errText(err) {
     var e = err || {};
     return ERR_TEXT[e.code] || safeText(e.message, '処理を完了できませんでした。もう一度お試しください。');
+  }
+  // サインイン・セキュリティ確認は Copilot 用の Edge 画面で利用者が済ませる必要がある。
+  // その文言を出すすべての箇所で、画面を開くボタンを同じ名前で添える。
+  function copilotFixAction(err) {
+    var code = err && err.code;
+    if (code === 'ERR_COPILOT_SIGNIN_REQUIRED') { return { label: 'サインイン画面を開く', fn: signin }; }
+    if (code === 'ERR_COPILOT_CAPTCHA') { return { label: 'Copilot の画面を開く', fn: signin }; }
+    return null;
   }
 
   function api(method, path, body, raw) {
@@ -191,7 +205,10 @@
   }
 
   /* ================= ダイアログ・お知らせ帯 ================= */
+  var dlgDone = null;
   function dialog(o) {
+    /* 開いているダイアログに重ねて呼ばれたら、先の呼び出しを「キャンセル」（false）で解決してから差し替える */
+    if (dlgDone) { dlgDone(false); }
     return new Promise(function (resolve) {
       var d = $('dlg'), ok = $('dlgOk'), cancel = $('dlgCancel');
       $('dlgTitle').textContent = o.title || '';
@@ -200,10 +217,12 @@
       cancel.textContent = o.cancel || 'キャンセル';
       cancel.hidden = !!o.single;
       function done(v) {
+        if (dlgDone === done) { dlgDone = null; }
         ok.onclick = null; cancel.onclick = null; d.oncancel = null;
         if (d.open) { d.close(); }
         resolve(v);
       }
+      dlgDone = done;
       ok.onclick = function () { done(true); };
       cancel.onclick = function () { done(false); };
       d.oncancel = function (e) { e.preventDefault(); done(!!o.single); };
@@ -364,7 +383,7 @@
     if (err.code === 'ERR_AUTH_FORBIDDEN') { return; }
     if (err.code === 'ERR_COPILOT_SIGNIN_REQUIRED') {
       setS1Msg('warn', ERR_TEXT.ERR_COPILOT_SIGNIN_REQUIRED, { label: 'サインイン画面を開く', fn: signin });
-    } else { setS1Msg('err', errText(err)); }
+    } else { setS1Msg('err', errText(err), copilotFixAction(err)); }
   }
 
   function inspectSources(sources, override, keep) {
@@ -758,7 +777,10 @@
     } else if (S.inspect && S.inspectDir !== S.settings.direction) {
       /* 方向切替後の数え直しに失敗：件数が古いままなので、やり直しの手段を添える */
       stripe('s2Stripe', 'err', '翻訳方向の変更を対象件数に反映できませんでした。' + errText(err), [{ label: 'もう一度確認する', fn: reinspectForDirection }]);
-    } else { stripe('s2Stripe', 'err', errText(err)); }
+    } else {
+      var s2Fix = copilotFixAction(err);
+      stripe('s2Stripe', 'err', errText(err), s2Fix ? [s2Fix] : undefined);
+    }
   }
   function reloadInspect() {
     if (S.s2Busy || !S.sources.length) { return; }
@@ -976,9 +998,19 @@
     S.job = null; S.jobId = null;
     renderResume();
     setStage('s1');
-    setS1Msg(byUser ? '' : 'warn', byUser
-      ? 'ここまでの翻訳を保存しました。［続きから再開］で残りを翻訳できます。'
-      : '通信が不安定なため一時停止しました。ここまでの翻訳は保存済みです。［続きから再開］で続けられます。');
+    if (byUser) { setS1Msg('', 'ここまでの翻訳を保存しました。［続きから再開］で残りを翻訳できます。'); return; }
+    /* Copilot 側の理由（サインイン・利用上限・セキュリティ確認・混雑・画面のエラー）が分かるときは、原因と次の行動を示す */
+    var e = (job && job.error) || null, code = (e && e.code) || '';
+    var saved = 'ここまでの翻訳は保存済みです。［続きから再開］で続けられます。';
+    if (code === 'ERR_COPILOT_SIGNIN_REQUIRED') {
+      setS1Msg('warn', ERR_TEXT.ERR_COPILOT_SIGNIN_REQUIRED + saved, { label: 'サインイン画面を開く', fn: signin });
+    } else if (code === 'ERR_COPILOT_CAPTCHA') {
+      setS1Msg('warn', ERR_TEXT.ERR_COPILOT_CAPTCHA + saved, copilotFixAction({ code: code }));
+    } else if (code === 'ERR_COPILOT_LIMIT' || code === 'ERR_COPILOT_BUSY' || code === 'ERR_COPILOT_ERROR') {
+      setS1Msg('warn', errText(e) + saved);
+    } else {
+      setS1Msg('warn', '通信が不安定なため一時停止しました。' + saved);
+    }
   }
   function onPause() {
     var id = S.jobId, b = $('btnPause');
@@ -1205,9 +1237,9 @@
     return miss;
   }
 
-  function setItemMsg(id, level, text) {
+  function setItemMsg(id, level, text, action) {
     if (!S.s4) { return; }
-    if (text) { S.s4.msgs[id] = { level: level, text: text }; } else { delete S.s4.msgs[id]; }
+    if (text) { S.s4.msgs[id] = { level: level, text: text, action: action || null }; } else { delete S.s4.msgs[id]; }
   }
 
   function renderDetail() {
@@ -1308,6 +1340,7 @@
     var msg = S.s4.msgs[it.itemId];
     var msgEl = h('p', { class: 'bd-msg' + (msg ? ' m-' + msg.level : ''), role: 'status', 'aria-live': 'polite' });
     if (msg) { add(msgEl, [SYM[msg.level] ? mk(msg.level) : null, msg.text]); }
+    if (msg && msg.action) { add(msgEl, [' ', btn(msg.action.label, 'btn-sm', msg.action.fn)]); }
     add(box, msgEl);
 
     var lock = lockOf(it.fileKey);
@@ -1408,7 +1441,7 @@
         });
       }
       S.s4.busy = false;
-      setItemMsg(itemId, 'err', errText(err));
+      setItemMsg(itemId, 'err', errText(err), copilotFixAction(err));
       renderDetail();
       return null;
     });
@@ -1560,7 +1593,8 @@
       add(out, h('p', { class: 'tx-busy', text: tx.shortening ? '短めの表現を作っています…（数値と条件は保ちます）' : '翻訳しています…（数値と条件を照合しながら進めます）' }));
     } else if (tx.error) {
       var p = h('p', { class: 'tx-err' }, [mk('err'), ' ' + errText(tx.error)]);
-      if (tx.error.code === 'ERR_COPILOT_SIGNIN_REQUIRED') { p.appendChild(btn('サインイン画面を開く', 'btn-sm', signin)); }
+      var txFix = copilotFixAction(tx.error);
+      if (txFix) { p.appendChild(btn(txFix.label, 'btn-sm', txFix.fn)); }
       add(out, p);
     } else if (!res) {
       add(out, h('p', { class: 'tx-empty', text: 'ここに訳文が表示されます。数値は原文と自動で照合します。' }));
@@ -1654,6 +1688,8 @@
         note.className = 'tx-line l-warn';
         note.textContent = '△ 短い表現を作れませんでした。' + errText(err);
         note.title = note.textContent;
+        var shortFix = copilotFixAction(err);
+        if (shortFix) { note.appendChild(D.createTextNode(' ')); note.appendChild(btn(shortFix.label, 'btn-sm', shortFix.fn)); }
         return;
       }
       tx.error = err; tx.res = null;
