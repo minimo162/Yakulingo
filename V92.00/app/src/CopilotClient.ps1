@@ -148,14 +148,14 @@ function Start-YakuCopilotEdge {
     if ($null -eq $Selectors) { $Selectors = Get-YakuSelectors }
     if (Test-YakuCdpAlive -Port $Port) { if ($Show) { Show-YakuCopilotEdgeWindow -Port $Port }; return $true }
     $profile = Get-YakuEdgeProfileDir
-    $args = @(
+    $edgeArgs = @(
         "--remote-debugging-port=$Port", '--remote-debugging-address=127.0.0.1', "--user-data-dir=`"$profile`"", '--no-first-run',
         '--no-default-browser-check', '--disable-sync',
         '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
         '--disable-features=CalculateNativeWinOcclusion,msEdgeTranslate', [string]$Selectors.entryUrl
     )
     $style = if ($Show) { 'Normal' } else { 'Minimized' }
-    Start-Process -FilePath (Get-YakuEdgePath) -ArgumentList $args -WindowStyle $style | Out-Null
+    Start-Process -FilePath (Get-YakuEdgePath) -ArgumentList $edgeArgs -WindowStyle $style | Out-Null
     $dl = New-YakuDeadline -Seconds 20
     while (-not (Test-YakuDeadlineExpired -Deadline $dl)) {
         if (Test-YakuCdpAlive -Port $Port) { return $true }
