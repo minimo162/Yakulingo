@@ -488,10 +488,19 @@ function Invoke-V92Raw {
         foreach ($k in $hdr.Keys) { if ($null -ne $hdr[$k]) { [void]$h.Append("${k}: $($hdr[$k])`r`n") } }
         $len = if ($null -ne $Body) { $Body.Length } else { 0 }
         [void]$h.Append("Content-Length: $len`r`nConnection: close`r`n`r`n")
-        $hb = [Text.Encoding]::UTF8.GetBytes($h.ToString()); $s.Write($hb, 0, $hb.Length)
-        if ($len -gt 0) { $s.Write($Body, 0, $Body.Length) }
+        # ヘッダーと本文は 1 回で書き込む（分けると、本文を読まずに 403 等を返したサーバーの切断が RST になり、応答を読めないことがある）。
+        $hb = [Text.Encoding]::UTF8.GetBytes($h.ToString())
+        $req = New-Object byte[] ($hb.Length + $len)
+        [Array]::Copy($hb, 0, $req, 0, $hb.Length)
+        if ($len -gt 0) { [Array]::Copy($Body, 0, $req, $hb.Length, $len) }
+        $s.Write($req, 0, $req.Length)
         $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 65536
-        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        try {
+            while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        } catch [IO.IOException] {
+            # 応答を受け取り終えた後の接続リセットは許容する（応答ヘッダーが届いていなければ失敗として扱う）。
+            if ([Text.Encoding]::UTF8.GetString($ms.ToArray()).IndexOf("`r`n`r`n") -lt 0) { throw }
+        }
         $all = $ms.ToArray()
         $text = [Text.Encoding]::UTF8.GetString($all)
         $i = $text.IndexOf("`r`n`r`n")
@@ -1671,10 +1680,20 @@ function Invoke-V92T6Gate3 {
         $sent = Send-YakuCopilotPrompt -WsUrl $ws -Selectors $sel
         $clicks = Invoke-YakuCdpEval -WsUrl $ws -Expression 'JSON.stringify(window.__clicks)'
         $env:YAKULINGO_CDP_PORT = [string]$edge.Port
-        $before = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { $_.type -eq 'page' }).Count
+        # 起動直後のヘッドレス Edge は内部ページ（edge:// 等）を遅れて開くことがあり、単純なタブ数比較は揺れる。
+        # 一覧が落ち着くのを待ってから、状態確認の前後で「増えた利用者ページ」（edge://・chrome://・devtools:// 等の内部ページを除く）を ID で比べる。
+        $isUserPage = { param($t) $t.type -eq 'page' -and -not ([string]$t.url -match '^(edge|chrome|devtools|chrome-extension|extension|edge-extension)://') }
+        $snapIds = { @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ } | ForEach-Object { [string]$_.id } | Sort-Object) -join ',' }
+        $prevIds = & $snapIds; $settleDl = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $settleDl) { Start-Sleep -Milliseconds 500; $curIds = & $snapIds; if ($curIds -eq $prevIds) { break }; $prevIds = $curIds }
+        $beforeTargets = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ })
+        $before = $beforeTargets.Count
         $sts = @(); for ($i = 0; $i -lt 3; $i++) { $sts += [string](Get-YakuCopilotStatus -NoLaunch).state }
-        $after = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { $_.type -eq 'page' }).Count
-        Assert-V92 'T6' 'ゲート③ HIGH-4（実 Edge）：無効→有効になる送信ボタンを待って 1 回だけ押す・状態確認を繰り返してもタブ数不変' ($sent.ok -and [int]$sent.waitedMs -ge 250 -and $clicks -eq '["送信"]' -and $before -ge 1 -and $after -eq $before -and @($sts | Where-Object { $_ -eq 'error' }).Count -eq 0) ("waited=$($sent.waitedMs) clicks=$clicks pages=$before->$after states=" + ($sts -join ','))
+        $afterTargets = @(Get-YakuCdpTargets -Port $edge.Port | Where-Object { & $isUserPage $_ })
+        $after = $afterTargets.Count
+        $beforeIdSet = @($beforeTargets | ForEach-Object { [string]$_.id })
+        $added = @($afterTargets | Where-Object { $beforeIdSet -notcontains [string]$_.id })
+        Assert-V92 'T6' 'ゲート③ HIGH-4（実 Edge）：無効→有効になる送信ボタンを待って 1 回だけ押す・状態確認を繰り返しても利用者ページ（タブ）が増えない' ($sent.ok -and [int]$sent.waitedMs -ge 250 -and $clicks -eq '["送信"]' -and $before -ge 1 -and $added.Count -eq 0 -and @($sts | Where-Object { $_ -eq 'error' }).Count -eq 0) ("waited=$($sent.waitedMs) clicks=$clicks pages=$before->$after added=" + (@($added | ForEach-Object { [string]$_.url }) -join '|') + " states=" + ($sts -join ','))
     } finally { $env:YAKULINGO_CDP_PORT = $saveCdp; Stop-V92HeadlessEdge $edge }
 }
 
@@ -1816,7 +1835,7 @@ function Invoke-V92T7Review {
     $index = Join-Path $AppRoot 'www\index.html'
     if (-not (Test-Path -LiteralPath $appJsPath) -or -not (Test-Path -LiteralPath $index)) { Skip-V92 'T7' 'app\www が無いため'; return }
     $js = [IO.File]::ReadAllText($appJsPath)
-    $m = [regex]::Match($js, '(?s)  var dlgDone = null;\n  function dialog\(o\) \{.*?\n  \}\n')
+    $m = [regex]::Match($js, '(?s)  var dlgDone = null;\r?\n  function dialog\(o\) \{.*?\r?\n  \}\r?\n')
     if (-not $m.Success) { Assert-V92 'T7' 'G-11：dialog() のソースを抽出できる' $false; return }
     $dom = Join-Path $WorkDir 't7r'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
     $html = [regex]::Match([IO.File]::ReadAllText($index), '(?s)<dialog class="dlg" id="dlg".*?</dialog>').Value
@@ -1828,15 +1847,76 @@ function Invoke-V92T7Review {
         $expr = "(async function(){ var make = new Function('`$', $srcJson + '\nreturn dialog;'); var dialog = make(function(id){ return document.getElementById(id); }); var timeout = function(){ return new Promise(function(r){ setTimeout(function(){ r('timeout'); }, 1500); }); }; var first = dialog({ title:'終了しますか', body:'a' }); var second = dialog({ title:'画面を更新してください', body:'b', single:true }); var r1 = await Promise.race([first, timeout()]); var title = document.getElementById('dlgTitle').textContent; document.getElementById('dlgOk').click(); var r2 = await Promise.race([second, timeout()]); return JSON.stringify({ r1:r1, r2:r2, title:title, open:document.getElementById('dlg').open }); })()"
         $res = Invoke-YakuCdpEval -WsUrl $ws -Expression $expr | ConvertFrom-Json
         Assert-V92 'T7' 'G-11：dialog() を重ねて呼ぶと先の Promise は false で解決し、後のダイアログが表示・OK で true' ($res.r1 -eq $false -and $res.r2 -eq $true -and $res.title -eq '画面を更新してください' -and -not $res.open) ($res | ConvertTo-Json -Compress)
+        Invoke-V92T7CopilotFixButtons -Edge $edge -Dom $dom
     } finally { Stop-V92HeadlessEdge $edge }
+}
+
+function Invoke-V92T7CopilotFixButtons {
+    # XG-02：Copilot のセキュリティ確認（ERR_COPILOT_CAPTCHA）を返しうる短縮再提案の 2 経路
+    # （S4「さらに短く再提案」・テキスト「短めの表現にする」）でも、文言と同じ名前のボタンが出て、押すとサインイン API を呼ぶことを
+    # 実際の index.html・app.js をヘッドレス Edge で動かして確かめる（fetch はページ内で差し替え、本体・Copilot には接続しない）。
+    param($Edge, [string]$Dom)
+    $www = Join-Path $AppRoot 'www'
+    foreach ($f in @('app.js', 'styles.css')) { Copy-Item -LiteralPath (Join-Path $www $f) -Destination (Join-Path $Dom $f) -Force }
+    $indexHtml = [IO.File]::ReadAllText((Join-Path $www 'index.html'))
+    $stub = @'
+window.__calls = []; window.__errs = [];
+window.addEventListener('error', function (e) { window.__errs.push(String(e.message)); });
+window.addEventListener('unhandledrejection', function (e) { window.__errs.push('rejection:' + String(e.reason && (e.reason.code || e.reason.message || e.reason))); });
+window.fetch = function (url, init) {
+  var path = String(url), body = {};
+  try { body = init && init.body ? JSON.parse(init.body) : {}; } catch (e) { body = {}; }
+  window.__calls.push(path);
+  function reply(status, obj) { return Promise.resolve(new Response(JSON.stringify(obj), { status: status, headers: { 'Content-Type': 'application/json' } })); }
+  var captcha = { ok: false, error: { code: 'ERR_COPILOT_CAPTCHA', message: '', meta: {} } };
+  if (path.indexOf('/api/health') === 0) { return reply(200, { ok: true, copilot: { state: 'ready', message: '' } }); }
+  if (path.indexOf('/api/copilot/signin') === 0) { return reply(200, { ok: true, copilot: { state: 'ready', message: '' } }); }
+  if (path.indexOf('/api/translate/text') === 0) {
+    if (body.shorten) { return reply(503, captcha); }
+    return reply(200, { ok: true, inputKind: 'plain', directionResolved: 'ja_to_en', displayText: 'Sales were 100.', checks: [] });
+  }
+  if (/\/review-action$/.test(path)) { return reply(503, captcha); }
+  return reply(200, { ok: true });
+};
+'@
+    $job = @{ jobId = 'jobxg02'; status = 'completed'; directionResolved = 'ja_to_en'; ledger = @{ totalItems = 1 }
+        outputs = @(@{ fileKey = 'f1'; outputName = 'book_EN.xlsx'; outputPath = 'C:\nowhere\book_EN.xlsx' })
+        reviewItems = @(@{ itemId = 'i1'; fileKey = 'f1'; reasonCode = 'overflow'; severity = 'warning'; reasonLabel = '枠に収まらない可能性'; sourceText = '売上高は 100 です'; currentText = 'Net sales were 100.'; protectedTokens = @('100'); targetKind = 'cell'; sheetName = 'Sheet1'; address = 'A1'; resolved = $false }) }
+    $boots = @{
+        'xg02_text.html' = @{ token = 'x'; version = 'V92.00'; initialStage = 's1'; initialTab = 'text'; copilot = @{ state = 'ready'; message = '' } }
+        'xg02_s4.html'   = @{ token = 'x'; version = 'V92.00'; initialStage = 's4'; initialTab = 'file'; copilot = @{ state = 'ready'; message = '' }; activeJob = $job }
+    }
+    foreach ($name in $boots.Keys) {
+        $inject = 'window.__YAKU_BOOT__ = ' + ($boots[$name] | ConvertTo-Json -Depth 8 -Compress) + ";`n" + $stub
+        [IO.File]::WriteAllText((Join-Path $Dom $name), $indexHtml.Replace('/*__YAKU_BOOT_INJECT__*/', $inject), (New-Object Text.UTF8Encoding($false)))
+    }
+    $wait = 'var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); }; var until = async function (fn) { for (var i = 0; i < 40; i++) { var v = fn(); if (v) { return v; } await sleep(100); } return null; };'
+    $findBtn = 'var findBtn = function (root, label) { return root ? Array.prototype.filter.call(root.querySelectorAll(''button''), function (b) { return b.textContent.trim() === label; })[0] || null : null; };'
+
+    $ws = Get-V92EdgePage -Edge $Edge -Url ([Uri](Join-Path $Dom 'xg02_text.html')).AbsoluteUri
+    $exprText = "(async function(){ $wait $findBtn var inp = document.getElementById('txInput'); inp.value = '売上高は 100 です'; inp.dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('btnTranslate').click(); await until(function () { return !document.getElementById('btnShorten').disabled; }); document.getElementById('btnShorten').click(); var note = document.getElementById('txNote'); var b = await until(function () { return findBtn(note, 'Copilot の画面を開く'); }); var text = note.textContent; var before = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; if (b) { b.click(); } await sleep(300); var after = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; return JSON.stringify({ hasBtn: !!b, text: text, signinCalls: after - before, errs: window.__errs }); })()"
+    $rt = Invoke-YakuCdpEval -WsUrl $ws -Expression $exprText | ConvertFrom-Json
+    Assert-V92 'T7' 'XG-02：テキスト「短めの表現にする」で ERR_COPILOT_CAPTCHA のとき、案内の横に［Copilot の画面を開く］が出て押すとサインイン API を呼ぶ（文言はボタン名に依存しない）' ($rt.hasBtn -and [int]$rt.signinCalls -ge 1 -and ([string]$rt.text).Contains('セキュリティ確認') -and -not ([string]$rt.text).Contains('［Copilot の画面を開く］') -and @($rt.errs).Count -eq 0) ($rt | ConvertTo-Json -Compress)
+
+    $ws = Get-V92EdgePage -Edge $Edge -Url ([Uri](Join-Path $Dom 'xg02_s4.html')).AbsoluteUri
+    $exprS4 = "(async function(){ $wait $findBtn var detail = document.getElementById('benchDetail'); var p = await until(function () { return findBtn(detail, 'さらに短く再提案'); }); if (!p) { return JSON.stringify({ hasPropose: false, stage: document.documentElement.getAttribute('data-stage'), errs: window.__errs }); } p.click(); var msg = null; var b = await until(function () { msg = detail.querySelector('.bd-msg'); return findBtn(msg, 'Copilot の画面を開く'); }); var text = msg ? msg.textContent : ''; var before = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; if (b) { b.click(); } await sleep(300); var after = window.__calls.filter(function (c) { return c.indexOf('/api/copilot/signin') === 0; }).length; return JSON.stringify({ hasPropose: true, hasBtn: !!b, text: text, signinCalls: after - before, errs: window.__errs }); })()"
+    $r4 = Invoke-YakuCdpEval -WsUrl $ws -Expression $exprS4 | ConvertFrom-Json
+    Assert-V92 'T7' 'XG-02：S4「さらに短く再提案」で ERR_COPILOT_CAPTCHA のとき、メッセージ欄に［Copilot の画面を開く］が出て押すとサインイン API を呼ぶ' ($r4.hasPropose -and $r4.hasBtn -and [int]$r4.signinCalls -ge 1 -and ([string]$r4.text).Contains('セキュリティ確認') -and @($r4.errs).Count -eq 0) ($r4 | ConvertTo-Json -Compress)
 }
 
 function Get-V92AutomationExcel {
     # テストが COM で起動した Excel（/automation -Embedding で起動される）だけを対象にする。利用者が開いた Excel は含めない。
+    # CIM が使えなければ WMI へフォールバックし、どちらも失敗したら Ok=$false を返す（取得失敗を「残存なし」と取り違えない）。
     param([datetime]$Since)
-    $list = @()
-    try { $list = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop | Where-Object { [string]$_.CommandLine -match '(?i)(/automation|-Embedding)' }) } catch { $list = @() }
-    return @($list | Where-Object { try { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime -ge $Since } catch { $false } })
+    $procs = $null
+    try { $procs = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop) } catch {
+        try { $procs = @(Get-WmiObject -Class Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop) } catch { $procs = $null }
+    }
+    if ($null -eq $procs) { return [pscustomobject]@{ Ok = $false; Items = @() } }
+    $items = @($procs | Where-Object { [string]$_.CommandLine -match '(?i)(/automation|-Embedding)' } |
+        Where-Object { try { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime -ge $Since } catch { $false } } |
+        Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
+    return [pscustomobject]@{ Ok = $true; Items = $items }
 }
 
 # ======================================================================== main
@@ -1864,14 +1944,21 @@ foreach ($t in $Only) {
 if (@($Only | Where-Object { $_ -in 'T4', 'T5' }).Count -gt 0) {
     $xlTest = if ($Only -contains 'T4') { 'T4' } else { 'T5' }
     $dlX = (Get-Date).AddSeconds(20)
-    $left = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
-    while ($left.Count -gt 0 -and (Get-Date) -lt $dlX) { Start-Sleep -Milliseconds 500; $left = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) }) }
-    $leftIds = @($left | ForEach-Object { [int]$_.ProcessId })
+    $scan = Get-V92AutomationExcel -Since $script:SuiteStartedAt
+    while ($scan.Ok -and @($scan.Items).Count -gt 0 -and (Get-Date) -lt $dlX) { Start-Sleep -Milliseconds 500; $scan = Get-V92AutomationExcel -Since $script:SuiteStartedAt }
+    if (-not $scan.Ok) {
+        # プロセス一覧（CIM・WMI とも）を取れないと起動引数で利用者の Excel と見分けられないため、停止も合否判定もしない。
+        Write-Host '  [WARN] Excel のプロセス一覧（CIM/WMI）を取得できないため、テストが起動した Excel の残存を確認できません。タスク マネージャーで EXCEL.EXE を確認してください。' -ForegroundColor Yellow
+        Skip-V92 $xlTest 'G-13：Excel のプロセス一覧（CIM/WMI）を取得できないため、残存検査を実施できない'
+    } else {
+    $leftIds = @($scan.Items | ForEach-Object { [int]$_.ProcessId })
     foreach ($id in $leftIds) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch {} }
     if ($leftIds.Count -gt 0) { Write-Host ("  テストが起動した Excel を停止しました: PID " + ($leftIds -join ', ')) -ForegroundColor Yellow }
     Start-Sleep -Milliseconds 500
-    $after = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
-    Assert-V92 $xlTest 'G-13：スイート終了時（20 秒の終了待ち後）にテストが COM で起動した Excel が残っていない（残っていれば停止。利用者の Excel には触れない）' ($leftIds.Count -eq 0 -and $after.Count -eq 0) ("left=" + ($leftIds -join ',') + " afterCleanup=" + $after.Count)
+    $afterScan = Get-V92AutomationExcel -Since $script:SuiteStartedAt
+    $after = @($afterScan.Items)
+    Assert-V92 $xlTest 'G-13：スイート終了時（20 秒の終了待ち後）にテストが COM で起動した Excel が残っていない（残っていれば停止。利用者の Excel には触れない）' ($leftIds.Count -eq 0 -and $afterScan.Ok -and $after.Count -eq 0) ("left=" + ($leftIds -join ',') + " afterCleanup=" + $after.Count + " afterScanOk=" + $afterScan.Ok)
+    }
 }
 $fail = @($script:Results | Where-Object { $_.Pass -eq $false })
 $pass = @($script:Results | Where-Object { $_.Pass -eq $true })
