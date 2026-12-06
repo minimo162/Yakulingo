@@ -34,6 +34,7 @@ foreach ($c in @(
     @{ Raw = 'COPILOT_RATE_LIMIT: Copilotの利用上限に達しました。Detail=limit'; Expect = '*利用上限*' },
     @{ Raw = 'COPILOT_BUSY: Copilotが混み合っています。Detail=high demand'; Expect = '*混み合って*' },
     @{ Raw = 'COPILOT_REPLY_ERROR: エラー応答 Detail=Something went wrong'; Expect = '*エラー応答*' },
+    @{ Raw = 'COPILOT_REFUSAL: Copilotが翻訳要求に応答しませんでした。Detail=refusal'; Expect = '*応答しませんでした*' },
     @{ Raw = 'COPILOT_ORIGIN_MISMATCH: send の接続先が承認済みCopilot URLではありません。'; Expect = '*承認外のページ*' },
     @{ Raw = 'COPILOT_TARGET_UNRESPONSIVE: Copilotタブが応答しません。'; Expect = '*応答していない*' },
     @{ Raw = 'COPILOT_SEND_NOT_CONFIRMED: 送信失敗 Log=a.jsonl Reason=x Context=y'; Expect = '*送信を確認できません*' },

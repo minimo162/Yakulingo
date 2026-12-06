@@ -54,9 +54,12 @@ $urlCases = @(
     @{ Url = 'https://m365.cloud.microsoft/'; Expected = $false; Label = 'ルート / 単体は拒否' },
     @{ Url = 'http://m365.cloud.microsoft/home'; Expected = $false; Label = 'http は拒否' },
     @{ Url = 'https://m365.cloud.microsoft.evil.example/home'; Expected = $false; Label = '類似ドメインは拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?next=https://evil.example'; Expected = $false; Label = 'next= オープンリダイレクト拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=//evil.example'; Expected = $false; Label = 'returnUrl=// オープンリダイレクト拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?foo=https://evil.example'; Expected = $false; Label = 'クエリ内 https:// 拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?next=https://evil.example'; Expected = $false; Label = '多層防御: next= リダイレクト系クエリ拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=//evil.example'; Expected = $false; Label = '多層防御: returnUrl=// リダイレクト系クエリ拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?foo=https://evil.example'; Expected = $false; Label = '多層防御: クエリ内 https:// 拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=https%3A%2F%2Fevil.example'; Expected = $false; Label = '多層防御: パーセントエンコード済み ru=https%3A%2F%2F 拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?foo=https%3A%2F%2Fevil.example'; Expected = $false; Label = '多層防御: パーセントエンコード済みクエリ内 https%3A%2F%2F 拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?redirect_uri=bar'; Expected = $false; Label = '多層防御: redirect_uri= 拒否' },
     @{ Url = 'https://user@m365.cloud.microsoft/home'; Expected = $false; Label = 'UserInfo 付き拒否' },
     @{ Url = 'https://m365.cloud.microsoft:8443/home'; Expected = $false; Label = '非標準ポート拒否' }
 )
@@ -103,7 +106,7 @@ Assert-Yaku2612 (-not $int4.Ok -and -not $int4.CompactMatch -and $int4.ActualCom
 $spec = Get-YakuEdgeLaunchSpec -Port 9433 -Url 'https://m365.cloud.microsoft/home'
 Assert-Yaku2612 ($spec.Arguments.Contains('--hide-crash-restore-bubble') -and $spec.Arguments.Contains('--disable-session-crashed-bubble') -and $spec.Arguments.Contains('--no-default-browser-check')) 'Edge起動引数に復元バブル抑止フラグが含まれる' $spec.Arguments
 
-# A4: copilotFirstActivityTimeoutMs 既定値 45000 ＆ ユーザー設定尊重 (C91-03)
+# A4: copilotFirstActivityTimeoutMs 既定値 45000 ＆ 旧既定 10000→45000 移行 ＆ ユーザー設定尊重 (C91-03, X91-03)
 $tmpSetRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('YakuLingo-set2612-' + [guid]::NewGuid().ToString('N'))
 $tmpDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ('YakuLingo-data2612-' + [guid]::NewGuid().ToString('N'))
 $prevDataDir = $env:YAKULINGO_DATA_DIR
@@ -117,28 +120,42 @@ try {
     $uPath = Get-YakuUserSettingsPath
     $uDir = Split-Path -Parent $uPath
     if (-not (Test-Path -LiteralPath $uDir)) { New-Item -ItemType Directory -Path $uDir -Force | Out-Null }
+    [System.IO.File]::WriteAllText($uPath, '{"copilotFirstActivityTimeoutMs":10000}', (New-Object System.Text.UTF8Encoding($true)))
+    $sMigrated = Read-YakuSettings -Root $tmpSetRoot
+    $persistedMigrated = (Get-Content -LiteralPath $uPath -Raw -Encoding UTF8 | ConvertFrom-Json).copilotFirstActivityTimeoutMs
+    Assert-Yaku2612 ([int]$sMigrated.copilotFirstActivityTimeoutMs -eq 45000 -and [int]$persistedMigrated -eq 45000) 'X91-03: 旧既定値 copilotFirstActivityTimeoutMs=10000 を 45000 へ移行し書き戻す' ("actual=$($sMigrated.copilotFirstActivityTimeoutMs) persisted=$persistedMigrated")
     [System.IO.File]::WriteAllText($uPath, '{"copilotFirstActivityTimeoutMs":12000}', (New-Object System.Text.UTF8Encoding($true)))
     $sUser = Read-YakuSettings -Root $tmpSetRoot
-    Assert-Yaku2612 ([int]$sUser.copilotFirstActivityTimeoutMs -eq 12000) '利用者が明示設定した copilotFirstActivityTimeoutMs=12000 を尊重' ("actual=$($sUser.copilotFirstActivityTimeoutMs)")
+    Assert-Yaku2612 ([int]$sUser.copilotFirstActivityTimeoutMs -eq 12000) 'X91-03: 利用者が明示設定した copilotFirstActivityTimeoutMs=12000 を維持' ("actual=$($sUser.copilotFirstActivityTimeoutMs)")
 } finally {
     if ([string]::IsNullOrEmpty($prevDataDir)) { Remove-Item Env:YAKULINGO_DATA_DIR -ErrorAction SilentlyContinue } else { $env:YAKULINGO_DATA_DIR = $prevDataDir }
     if (Test-Path -LiteralPath $tmpSetRoot) { Remove-Item -LiteralPath $tmpSetRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $tmpDataDir) { Remove-Item -LiteralPath $tmpDataDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# A5: FileTranslation.ps1 の拒否先行検知 (C91-07) と RESPONSE_END_MARKER_MISSING 分割再試行 (C91-06 #5)
+# A5: FileTranslation.ps1 の拒否先行検知 (C91-07) と RESPONSE_END_MARKER_MISSING 分割再試行条件 (C91-06 #5, X91-08, X91-12)
 $refusalErr = ''
 try { $null = Parse-YakuNumberedBatchResponse -Raw '申し訳ございませんが対応できません。' -ExpectedIds @(1) -RequestId '0123456789abcdef0123456789abcdef' } catch { $refusalErr = $_.Exception.Message }
 Assert-Yaku2612 ($refusalErr -match '^COPILOT_REFUSAL_OR_LOGIN:') '終端マーカーなしの拒否文が COPILOT_REFUSAL_OR_LOGIN として検知される' $refusalErr
 
+$a5TmpDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ('YakuLingo-a5data-' + [guid]::NewGuid().ToString('N'))
+$a5PrevDataDir = $env:YAKULINGO_DATA_DIR
+$env:YAKULINGO_DATA_DIR = $a5TmpDataDir
 $origInvokePrompt = (Get-Item Function:\Invoke-YakuCopilotPrompt).ScriptBlock
 $script:SplitRetryCalls = 0
+$script:SplitRetryMode = 'incomplete-2items'
 try {
     Set-Item Function:\Invoke-YakuCopilotPrompt -Value {
         param($Prompt, $Settings, [switch]$SkipFreshChatWait, $AnswerFormat, [switch]$PreserveEndMarker, $Warnings, $ProgressState)
         $script:SplitRetryCalls++
-        if ($script:SplitRetryCalls -eq 1) {
-            throw 'RESPONSE_END_MARKER_MISSING: mock truncated batch'
+        if ($script:SplitRetryMode -eq 'incomplete-2items' -and $script:SplitRetryCalls -eq 1) {
+            throw 'RESPONSE_END_MARKER_MISSING: mock truncated batch Context=Wait-YakuCopilotResponse Error= Reason=incomplete-output-stopped'
+        }
+        if ($script:SplitRetryMode -eq 'deadline-exceeded') {
+            throw 'RESPONSE_END_MARKER_MISSING: mock overall timeout Context=Wait-YakuCopilotResponse Error= Reason=deadline-exceeded'
+        }
+        if ($script:SplitRetryMode -eq 'incomplete-1item') {
+            throw 'RESPONSE_END_MARKER_MISSING: mock single item stopped Context=Wait-YakuCopilotResponse Error= Reason=incomplete-output-stopped'
         }
         $m = [regex]::Match($Prompt, 'YAKULINGO_END:([a-fA-F0-9]{32})')
         $reqId = if ($m.Success) { $m.Groups[1].Value } else { '0123456789abcdef0123456789abcdef' }
@@ -148,19 +165,56 @@ try {
         $lines = foreach ($id in $ids) { "[[ID:$id]] $id. Translated item $id" }
         return (($lines -join "`n") + "`nYAKULINGO_END:$reqId")
     }
+    $a5Settings = Read-YakuSettings -Root $root
     $splitItems = @(
         [pscustomobject]@{ Index = 1; Text = ('売上高の推移に関する詳細な説明です。' * 15); BlockIds = @('b1') },
         [pscustomobject]@{ Index = 2; Text = ('営業利益の増減要因に関する詳細な説明です。' * 15); BlockIds = @('b2') }
     )
     $splitWarnings = New-Object System.Collections.Generic.List[object]
     $splitCtx = @{ BatchOrdinal = 0; TotalBatches = 1; UniqueTotal = 2; TranslatedSoFar = 0; CacheHits = 0; CopilotCalls = 0 }
-    $splitMap = Invoke-YakuFileTranslationItems -Root $root -Items $splitItems -Settings (Read-YakuSettings -Root $root) -Direction 'to_en' -MaxChars 800 -Warnings $splitWarnings -ProgressState $null -Context $splitCtx -Depth 0
+    $splitMap = Invoke-YakuFileTranslationItems -Root $root -Items $splitItems -Settings $a5Settings -Direction 'to_en' -MaxChars 800 -Warnings $splitWarnings -ProgressState $null -Context $splitCtx -Depth 0
     $hasTruncWarn = (@($splitWarnings | Where-Object { $_.Category -eq 'truncated-retry' }).Count -ge 1)
-    Assert-Yaku2612 ($splitMap.Count -eq 2 -and $hasTruncWarn -and $script:SplitRetryCalls -ge 2) 'RESPONSE_END_MARKER_MISSING 発生時に半減分割リトライが発動し完走する' ("count=$($splitMap.Count) calls=$script:SplitRetryCalls warn=$hasTruncWarn")
+    Assert-Yaku2612 ($splitMap.Count -eq 2 -and $hasTruncWarn -and $script:SplitRetryCalls -ge 2) 'X91-08: incomplete-output-stopped かつ複数項目で半減分割リトライが発動し完走する' ("count=$($splitMap.Count) calls=$script:SplitRetryCalls warn=$hasTruncWarn")
+
+    # 全体タイムアウト (deadline-exceeded) では再帰分割しない
+    $script:SplitRetryCalls = 0
+    $script:SplitRetryMode = 'deadline-exceeded'
+    $deadlineThrew = $false
+    try {
+        $null = Invoke-YakuFileTranslationItems -Root $root -Items $splitItems -Settings $a5Settings -Direction 'to_en' -MaxChars 800 -Warnings (New-Object System.Collections.Generic.List[object]) -ProgressState $null -Context @{ BatchOrdinal=0; TotalBatches=1; UniqueTotal=2; TranslatedSoFar=0; CacheHits=0; CopilotCalls=0 } -Depth 0
+    } catch { $deadlineThrew = ($_.Exception.Message -match 'Reason=deadline-exceeded') }
+    Assert-Yaku2612 ($deadlineThrew -and $script:SplitRetryCalls -eq 1) 'X91-08: 全体タイムアウト (deadline-exceeded) では分割再帰せず 1 回で失敗する' ("threw=$deadlineThrew calls=$script:SplitRetryCalls")
+
+    # 単一項目 (Items.Count == 1) では incomplete-output-stopped でも再帰しない
+    $script:SplitRetryCalls = 0
+    $script:SplitRetryMode = 'incomplete-1item'
+    $singleThrew = $false
+    $singleItem = @([pscustomobject]@{ Index = 1; Text = ('売上高の推移に関する詳細な説明です。' * 15); BlockIds = @('b1') })
+    try {
+        $null = Invoke-YakuFileTranslationItems -Root $root -Items $singleItem -Settings $a5Settings -Direction 'to_en' -MaxChars 800 -Warnings (New-Object System.Collections.Generic.List[object]) -ProgressState $null -Context @{ BatchOrdinal=0; TotalBatches=1; UniqueTotal=1; TranslatedSoFar=0; CacheHits=0; CopilotCalls=0 } -Depth 0
+    } catch { $singleThrew = ($_.Exception.Message -match 'Reason=incomplete-output-stopped') }
+    Assert-Yaku2612 ($singleThrew -and $script:SplitRetryCalls -eq 1) 'X91-08: 単一項目 (Items.Count=1) では incomplete-output-stopped でも再帰しない' ("threw=$singleThrew calls=$script:SplitRetryCalls")
 } finally {
     Set-Item Function:\Invoke-YakuCopilotPrompt -Value $origInvokePrompt
     Remove-Variable -Name SplitRetryCalls -Scope Script -ErrorAction SilentlyContinue
+    Remove-Variable -Name SplitRetryMode -Scope Script -ErrorAction SilentlyContinue
+    if ([string]::IsNullOrEmpty($a5PrevDataDir)) { Remove-Item Env:YAKULINGO_DATA_DIR -ErrorAction SilentlyContinue } else { $env:YAKULINGO_DATA_DIR = $a5PrevDataDir }
+    if (Test-Path -LiteralPath $a5TmpDataDir) { Remove-Item -LiteralPath $a5TmpDataDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
+
+# A7: X91-10 DOM 由来拒否 (COPILOT_REFUSAL) とログイン切れ (COPILOT_REFUSAL_OR_LOGIN) の分離
+$refusalFriendly = Get-YakuFriendlyError -Message 'COPILOT_REFUSAL: Copilotが翻訳要求に応答しませんでした。Detail=申し訳ございませんが応答できません。'
+Assert-Yaku2612 ($refusalFriendly.Message -like '*応答しませんでした*' -and $refusalFriendly.Message -notlike '*ログイン*') 'X91-10: COPILOT_REFUSAL はログイン切れ案内ではなく応答拒否文言へ変換される' ("msg=$($refusalFriendly.Message)")
+$compatLoginFriendly = Get-YakuFriendlyError -Message 'COPILOT_REFUSAL_OR_LOGIN: 拒否・ログイン要求'
+Assert-Yaku2612 ($compatLoginFriendly.Message -like '*ログイン*') 'X91-10: 既存の COPILOT_REFUSAL_OR_LOGIN は従来どおりログイン案内を維持' ("msg=$($compatLoginFriendly.Message)")
+$serverPathA7 = Join-Path $root 'src\Server.ps1'
+$tokA7 = $null; $errA7 = $null
+$astA7 = [System.Management.Automation.Language.Parser]::ParseFile($serverPathA7, [ref]$tokA7, [ref]$errA7)
+foreach ($fn in @($astA7.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false))) {
+    if ($fn.Name -eq 'Test-YakuCopilotConnectionLostMessage') { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+Assert-Yaku2612 (-not (Test-YakuCopilotConnectionLostMessage -Message 'COPILOT_REFUSAL: Copilotが翻訳要求に応答しませんでした。')) 'X91-10: COPILOT_REFUSAL は warmup 再接続トリガーへ流さない'
+Assert-Yaku2612 (Test-YakuCopilotConnectionLostMessage -Message 'COPILOT_REFUSAL_OR_LOGIN: 既存経路') 'X91-10: 既存の COPILOT_REFUSAL_OR_LOGIN は warmup 再接続トリガー互換を維持'
 
 # A6: Open-Copilot-Login.ps1 の $page 再取得構文検証 (C91-13)
 $loginSrc = Get-Content -LiteralPath (Join-Path $root 'tools\Open-Copilot-Login.ps1') -Raw -Encoding UTF8
@@ -195,6 +249,10 @@ $silentBodyMatch = [regex]::Match($copilotSource, "(?s)function Invoke-YakuCopil
 Assert-Yaku2612 $silentBodyMatch.Success '本番 Invoke-YakuCopilotSilentStartConfirmation の JS 本体を抽出できる'
 $silentJsTemplate = if ($silentBodyMatch.Success) { $silentBodyMatch.Groups[1].Value } else { '' }
 
+$readyWaitBodyMatch = [regex]::Match($copilotSource, "(?s)function Wait-YakuCopilotInputReadyState \{.*?\$body = @'\r?\n(.*?)\r?\n'@")
+Assert-Yaku2612 $readyWaitBodyMatch.Success '本番 Wait-YakuCopilotInputReadyState の JS 本体を抽出できる'
+$readyWaitJsTemplate = if ($readyWaitBodyMatch.Success) { $readyWaitBodyMatch.Groups[1].Value } else { '' }
+
 $clickRecorder = '<script>window.__clicks=[];document.addEventListener("click",function(e){var b=e.target.closest("button,a,[role=button],[role=link],[role=menuitem]");if(b){window.__clicks.push(b.getAttribute("aria-label")||b.textContent.trim());}},true);</script>'
 
 $fixtures = @{
@@ -202,7 +260,7 @@ $fixtures = @{
 <!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
 $clickRecorder
 <nav>
-  <a href="/home" aria-label="新規">新規</a>
+  <a href="/home" aria-label="新規" onclick="event.preventDefault();">新規</a>
   <button type="button" aria-label="一時的なチャット" aria-pressed="false">一時的なチャット</button>
 </nav>
 <main>
@@ -320,8 +378,133 @@ $clickRecorder
     <div data-testid="cot-2-activity-panel">内部推論: これは回答本文に含めてはいけない</div>
     <div data-testid="markdown-reply" aria-hidden="true">
       <p>FULL_TEXT:</p>
-      <p>Final translated answer</p>
+      <p>Final translated answer<sup aria-hidden="true">[99]</sup></p>
     </div>
+  </div>
+</main>
+</body></html>
+"@
+    'followup_chip_stop.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<main>
+  <div data-content="ai-message"><div data-testid="markdown-reply">FULL_TEXT: Done YAKULINGO_END:0123456789abcdef0123456789abcdef</div></div>
+  <div class="suggestions" style="margin-bottom:260px;">
+    <button type="button" aria-label="生産停止の影響を分析して" style="width:240px;height:36px;">生産停止の影響を分析して</button>
+    <button type="button" style="width:200px;height:36px;">会議を中止する連絡文</button>
+    <button type="button" style="width:80px;height:36px;">停止</button>
+  </div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+    <button type="button" aria-label="送信" style="width:40px;height:32px;">送信</button>
+  </div>
+</main>
+</body></html>
+"@
+    'generic_composer_stop.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+    <button type="button" style="width:60px;height:32px;">停止</button>
+  </div>
+</main>
+</body></html>
+"@
+    'thinking_false_positive.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<aside><div role="progressbar" style="width:40px;height:12px;"></div></aside>
+<main>
+  <div style="height:400px;">
+    <div aria-busy="true" style="width:40px;height:20px;"></div>
+  </div>
+  <div data-testid="user-message">翻訳してください</div>
+  <div data-content="ai-message"><div data-testid="markdown-reply">回答本文です</div></div>
+  <div class="followup-area">
+    <button type="button" style="width:180px;height:32px;"><span>市場分析を詳しく</span></button>
+    <button type="button" style="width:180px;height:32px;"><span>分析中レポートを見る</span></button>
+    <div style="width:180px;height:24px;">推論モデルの比較</div>
+    <div style="width:180px;height:24px;">Thinking</div>
+  </div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'login_dialog.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<div role="dialog" aria-label="セッションの有効期限が切れました" style="width:320px;height:200px;">
+  <p>セッションの有効期限が切れました。再度サインインしてください。</p>
+  <button type="button" aria-label="サインイン">サインイン</button>
+  <button type="button" aria-label="閉じる">閉じる</button>
+</div>
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'notice_dialog.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<div role="dialog" class="fui-DialogSurface" aria-label="新機能のお知らせ" style="width:320px;height:200px;">
+  <p>新しいモデルが利用可能になりました。</p>
+  <button type="button" class="fui-Button" aria-label="送信">送信</button>
+  <button type="button" class="fui-Button" aria-label="閉じる" onclick="this.closest('[role=dialog]').remove()">閉じる</button>
+</div>
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'login_soft_button.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <p>Microsoft 365 Copilot を開始するにはサインインしてください。</p>
+  <button type="button" style="width:120px;height:36px;">サインイン</button>
+</main>
+</body></html>
+"@
+    'enter_guard.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<div id="guardDialog" role="dialog" style="display:none;width:320px;height:160px;">
+  <p>確認ダイアログ</p>
+  <button id="dlgOk" type="button">続行</button>
+</div>
+<main>
+  <button id="otherBtn" type="button" style="width:120px;height:32px;">別ボタン</button>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;">送信予定のプロンプト本文テキストです。Stage 3 ガード検証用の十分な長さの文字列です。</div>
+  </div>
+</main>
+</body></html>
+"@
+    'refusal_reply.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div data-content="ai-message" class="fai-CopilotMessage">
+    <div data-testid="markdown-reply">申し訳ございませんが、それに応答できません。</div>
+  </div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'live_region_marker.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div aria-live="polite" class="fui-MessageBar" style="width:100px;height:20px;">エラーが発生しました</div>
+  <div role="status" class="fui-MessageBar" style="width:200px;height:20px;">FULL_TEXT: エラーが発生しました YAKULINGO_END:0123456789abcdef0123456789abcdef</div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
   </div>
 </main>
 </body></html>
@@ -399,6 +582,8 @@ $edgePath = Get-YakuEdgePath
 $cdpPort = Get-YakuTestFreePort
 $edgeProc = $null
 $page = $null
+$partBPrevDataDir = $env:YAKULINGO_DATA_DIR
+$env:YAKULINGO_DATA_DIR = (Join-Path $workDir 'data')
 try {
     $edgeArgs = @(
         '--headless=new',
@@ -442,12 +627,17 @@ try {
     function Invoke-PatchedUrlEval {
         param([string]$Body, [string]$MockUrl)
         $expr = New-YakuCopilotDomExpression -Body $Body
+        $u = [System.Uri]$MockUrl
         $urlJson = $MockUrl | ConvertTo-Json -Compress
-        $patched = [regex]::Replace($expr, 'location\.href(?!\s*=)', $urlJson)
+        $hostJson = $u.Host | ConvertTo-Json -Compress
+        $protoJson = ($u.Scheme + ':') | ConvertTo-Json -Compress
+        $patched = [regex]::Replace($expr, 'location\.href(?!\s*=(?!=))', $urlJson)
+        $patched = [regex]::Replace($patched, 'location\.hostname(?!\s*=(?!=))', $hostJson)
+        $patched = [regex]::Replace($patched, 'location\.protocol(?!\s*=(?!=))', $protoJson)
         return (Invoke-YakuCdpEval -Page $page -Expression $patched -TimeoutSeconds 15)
     }
 
-    # B1: 空の /home（フィード長 > 4000）→ fresh 判定（クリック 0 回）
+    # B1: 空の /home（フィード長 > 4000）→ fresh 判定（クリック 0 回）＆ /chat は 4000 字上限維持 (X91-04)
     Open-FixturePage 'home_empty.html'
     $stHome = Get-YakuCopilotState -Page $page -TimeoutSeconds 10
     Assert-Yaku2612 ($stHome.inputReady -eq $true -and $stHome.responseCount -eq 0 -and $stHome.userMessageCount -eq 0 -and $stHome.tempChatOn -eq $false -and $stHome.mainTextLength -gt 4000) 'DOM B1: 空の /home で tempChatOn=false, users=0, responses=0, mainTextLength>4000' ("mainLen=$($stHome.mainTextLength)")
@@ -456,6 +646,9 @@ try {
     $freshHomeRes = Invoke-PatchedUrlEval -Body $freshHomeJs -MockUrl 'https://m365.cloud.microsoft/home?auth=2'
     $clicksHome = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
     Assert-Yaku2612 ($freshHomeRes.ok -eq $true -and $freshHomeRes.alreadyFresh -eq $true -and $clicksHome -eq '[]') 'DOM B1: 空の /home（4000字超おすすめカードあり）でクリックせず already-fresh 通過' ("ok=$($freshHomeRes.ok) reason=$($freshHomeRes.reason) clicks=$clicksHome")
+    # X91-04: 旧 /chat ルートでは本文 4000 字超のとき already-fresh にしない
+    $freshChatRouteRes = Invoke-PatchedUrlEval -Body $freshHomeJs -MockUrl 'https://m365.cloud.microsoft/chat/'
+    Assert-Yaku2612 ($freshChatRouteRes.alreadyFresh -ne $true) 'DOM B1 (X91-04): 旧 /chat ルートは本文 4000 字超を already-fresh 通過させない' ("ok=$($freshChatRouteRes.ok) alreadyFresh=$($freshChatRouteRes.alreadyFresh) reason=$($freshChatRouteRes.reason)")
 
     # B2: 会話あり＋新規/一時的/ボイス/履歴 → 「新規」のみ 1 回クリック
     Open-FixturePage 'chat_with_history.html'
@@ -494,18 +687,35 @@ try {
     # B6: 進捗パネル（cot-1-activity-panel・12s 間の推論・コーディングと実行）＋停止ボタン（共有停止除外）＋初動無応答誤打ち切り防止
     Open-FixturePage 'thinking_and_stop.html'
     $think = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.thinkingInfo();') -TimeoutSeconds 10
-    $stopBtn = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'const s = YakuCopilotDom.findStopButton(); return s ? { label: s.label, selector: s.selector } : null;') -TimeoutSeconds 10
+    $stopBtn = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'const s = YakuCopilotDom.findStopButton(); return s ? { label: s.label, selector: s.selector, fromStopSelector: s.fromStopSelector } : null;') -TimeoutSeconds 10
+    $stopStrict = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'const s = YakuCopilotDom.findStopButton(true); return s ? { label: s.label, selector: s.selector } : null;') -TimeoutSeconds 10
     Assert-Yaku2612 ($think.active -eq $true) 'DOM B6: cot-1-activity-panel / 12s 間の推論 / コーディングと実行 を thinkingInfo で検知' ("sel=$($think.selector) preview=$($think.preview)")
-    Assert-Yaku2612 ($null -ne $stopBtn -and $stopBtn.label -eq '応答を停止') 'DOM B6: fai-SendButton クラス無しの「応答を停止」を検知し「画面共有を停止」を除外' ("label=$($stopBtn.label)")
+    Assert-Yaku2612 ($null -ne $stopBtn -and $stopBtn.label -eq '応答を停止' -and $null -ne $stopStrict) 'DOM B6: fai-SendButton クラス無しの「応答を停止」を検知し「画面共有を停止」を除外' ("label=$($stopBtn.label)")
     $silentJs = $silentJsTemplate.Replace('__BASELINE_JSON__', '{"latestResponseText":"","responseCount":0}').Replace('__CONFIRM_MS__', '1000')
     $silentRes = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body $silentJs) -TimeoutSeconds 10
     $clicksStop = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
     Assert-Yaku2612 ($silentRes.silent -eq $false -and $clicksStop -eq '[]') 'DOM B6: 推論中・停止ボタン可視時は silent=false で継続待機し停止ボタンをクリックしない' ("silent=$($silentRes.silent) kind=$($silentRes.activity.kind) clicks=$clicksStop")
 
-    # B7: 応答本文抽出（[data-content="ai-message"]・aria-hidden 非削除・CoT 除外・包含重複除外・DOM 順末尾）
+    # B6b (X91-01): フォローアップ候補チップ（「生産停止の影響を分析して」等）を停止ボタン扱い・クリックしない＆汎用停止ボタンは自動クリックしない
+    Open-FixturePage 'followup_chip_stop.html'
+    $chipStop = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return { found: YakuCopilotDom.findStopButton(), generating: YakuCopilotDom.generating(), clickRes: await YakuCopilotDom.clickStopButton() };') -TimeoutSeconds 10
+    $chipClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    Assert-Yaku2612 ($null -eq $chipStop.found -and $chipStop.generating -eq $false -and $chipStop.clickRes.ok -eq $false -and $chipClicks -eq '[]') 'DOM B6b (X91-01): フォローアップチップ「生産停止の影響を分析して」等を停止扱い・クリックしない' ("gen=$($chipStop.generating) clicks=$chipClicks")
+
+    Open-FixturePage 'generic_composer_stop.html'
+    $genStop = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'const s = YakuCopilotDom.findStopButton(); const strict = YakuCopilotDom.findStopButton(true); const clickRes = await YakuCopilotDom.clickStopButton(); return { found: s ? s.label : null, strictFound: !!strict, clickOk: !!clickRes.ok };') -TimeoutSeconds 10
+    $genStopClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    Assert-Yaku2612 ($genStop.found -eq '停止' -and $genStop.strictFound -eq $false -and $genStop.clickOk -eq $false -and $genStopClicks -eq '[]') 'DOM B6b (X91-01): コンポーザー内の汎用「停止」は生成中検知するが自動クリックは STOP_SELECTORS 厳密候補のみ' ("found=$($genStop.found) strict=$($genStop.strictFound) clicks=$genStopClicks")
+
+    # B6c (X91-07): 素の「分析」「推論」「Thinking」・ボタン内テキスト・遠方 aria-busy/progressbar で thinkingInfo が誤爆しない
+    Open-FixturePage 'thinking_false_positive.html'
+    $thinkFp = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.thinkingInfo();') -TimeoutSeconds 10
+    Assert-Yaku2612 ($thinkFp.active -eq $false) 'DOM B6c (X91-07): 素の分析/推論/Thinking・ボタン・遠方 progressbar/aria-busy で thinkingInfo が誤検知しない' ("active=$($thinkFp.active) sel=$($thinkFp.selector) preview=$($thinkFp.preview)")
+
+    # B7: 応答本文抽出（[data-content="ai-message"]・aria-hidden 非削除・引用 sup[aria-hidden] 除外・CoT 除外・包含重複除外・DOM 順末尾）
     Open-FixturePage 'response_extraction.html'
     $latest = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.latestResponse();') -TimeoutSeconds 10
-    Assert-Yaku2612 ($latest.count -eq 2 -and $latest.text.Contains('Final translated answer') -and -not $latest.text.Contains('内部推論') -and -not $latest.text.Contains('OLD_ANSWER')) 'DOM B7: aria-hidden 付き markdown-reply 本文を保持・CoT 除外・包含重複除外・DOM 末尾採用' ("count=$($latest.count) text=$($latest.text)")
+    Assert-Yaku2612 ($latest.count -eq 2 -and $latest.text.Contains('Final translated answer') -and -not $latest.text.Contains('[99]') -and -not $latest.text.Contains('内部推論') -and -not $latest.text.Contains('OLD_ANSWER')) 'DOM B7 (X91-14): aria-hidden 付き markdown-reply 本文を保持しつつ sup[aria-hidden] 引用番号・CoT を除外' ("count=$($latest.count) text=$($latest.text)")
 
     # B8: 上限バナー検知＆Auto 切替バナー非停止
     Open-FixturePage 'rate_limit_banner.html'
@@ -516,7 +726,7 @@ try {
     $issueAuto = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
     Assert-Yaku2612 ($null -eq $issueAuto) 'DOM B8: 週次上限による Auto 切替通知はレート制限停止扱いしない'
 
-    # B9: セキュリティ確認ダイアログは絶対クリックせず検知／アンケートのみ安全クローズ
+    # B9: セキュリティ確認は絶対クリックせず検知／ログイン系は login-required 停止／アンケート・お知らせは厳密クローズ (X91-05)
     Open-FixturePage 'security_dialog.html'
     $secDlg = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.blockingDialogInfo();') -TimeoutSeconds 10
     $secIssue = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
@@ -527,17 +737,81 @@ try {
     Open-FixturePage 'survey_dialog.html'
     $survClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
     $survClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
-    Assert-Yaku2612 ($survClose.ok -eq $true -and $survClose.reason -eq 'blocking-dialog-closed' -and $survClicks -eq '["キャンセル"]') 'DOM B9: アンケートダイアログのみ安全に自動クローズする' ("reason=$($survClose.reason) clicks=$survClicks")
+    Assert-Yaku2612 ($survClose.ok -eq $true -and $survClose.reason -eq 'blocking-dialog-closed' -and $survClicks -eq '["キャンセル"]') 'DOM B9: アンケートダイアログを安全に自動クローズする' ("reason=$($survClose.reason) clicks=$survClicks")
 
-    # B10: サインイン判定の分離（ハイドレーション中本文誤爆防止 vs パスワード欄即検知）
+    Open-FixturePage 'login_dialog.html'
+    $loginDlg = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.blockingDialogInfo();') -TimeoutSeconds 10
+    $loginClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
+    $loginDlgClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    $loginStatePs = Invoke-PatchedUrlEval -Body 'return YakuCopilotDom.state();' -MockUrl 'https://m365.cloud.microsoft/home'
+    $loginPsErr = ''
+    try { $null = Close-YakuCopilotBlockingDialog -Page $page -State $loginStatePs -Stage 'test-login-dlg' } catch { $loginPsErr = $_.Exception.Message }
+    Assert-Yaku2612 ($loginDlg.loginLike -eq $true -and $loginClose.ok -eq $false -and $loginClose.reason -eq 'login-dialog-not-auto-closed' -and $loginDlgClicks -eq '[]' -and $loginPsErr -match 'Reason=login-required') 'DOM B9b (X91-05): ログイン系ダイアログは自動操作せず Reason=login-required で停止' ("reason=$($loginClose.reason) clicks=$loginDlgClicks err=$loginPsErr")
+
+    Open-FixturePage 'notice_dialog.html'
+    $noticeClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
+    $noticeClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    Assert-Yaku2612 ($noticeClose.ok -eq $true -and $noticeClose.reason -eq 'blocking-dialog-closed' -and $noticeClicks -eq '["閉じる"]') 'DOM B9b (X91-05): お知らせ系ダイアログは厳密完全一致（閉じる）で安全クローズし送信を押さない' ("reason=$($noticeClose.reason) clicks=$noticeClicks")
+
+    # B10: サインイン判定の分離（信頼オリジン上での実質検査＋ソフト判定 10 秒持続）(X91-06, X91-12)
     Open-FixturePage 'login_hydration.html'
-    $stHyd = Get-YakuCopilotState -Page $page -TimeoutSeconds 10
-    Assert-Yaku2612 ($stHyd.loginHardDetected -eq $false -and $stHyd.loginButtonDetected -eq $false -and $stHyd.loginDetected -eq $false) 'DOM B10: 入力欄未マウント＋本文の「認証」「サインイン」語だけでは loginDetected=false' ("hard=$($stHyd.loginHardDetected) btn=$($stHyd.loginButtonDetected)")
+    $stHyd = Invoke-PatchedUrlEval -Body 'return YakuCopilotDom.state();' -MockUrl 'https://m365.cloud.microsoft/home?auth=2'
+    Assert-Yaku2612 ($stHyd.onTrustedOrigin -eq $true -and $stHyd.loginHardDetected -eq $false -and $stHyd.loginButtonDetected -eq $false -and $stHyd.loginDetected -eq $false) 'DOM B10 (X91-12): 信頼オリジン /home?auth=2 上でハイドレーション中の本文語だけでは loginDetected=false' ("trusted=$($stHyd.onTrustedOrigin) hard=$($stHyd.loginHardDetected) btn=$($stHyd.loginButtonDetected)")
+
+    Open-FixturePage 'login_soft_button.html'
+    $stSoftBtn = Invoke-PatchedUrlEval -Body 'return YakuCopilotDom.state();' -MockUrl 'https://m365.cloud.microsoft/home?auth=2'
+    $readyShortJs = $readyWaitJsTemplate.Replace('__TIMEOUT_MS__', '1200')
+    $readyShortRes = Invoke-PatchedUrlEval -Body $readyShortJs -MockUrl 'https://m365.cloud.microsoft/home?auth=2'
+    Assert-Yaku2612 ($stSoftBtn.onTrustedOrigin -eq $true -and $stSoftBtn.loginHardDetected -eq $false -and $stSoftBtn.loginButtonDetected -eq $true -and $readyShortRes.reason -eq 'timeout') 'DOM B10 (X91-06/X91-12): 信頼オリジン上のサインインボタンを検知しつつ 10 秒未満では login-required にしない' ("btn=$($stSoftBtn.loginButtonDetected) shortReason=$($readyShortRes.reason)")
 
     Open-FixturePage 'login_password.html'
     $stPwd = Get-YakuCopilotState -Page $page -TimeoutSeconds 10
     Assert-Yaku2612 ($stPwd.loginHardDetected -eq $true -and $stPwd.loginDetected -eq $true) 'DOM B10: パスワード入力欄ありは即 loginHardDetected=true' ("hard=$($stPwd.loginHardDetected)")
+
+    # B11 (X91-02): Enter 送信フォールバック直前ガード（フォーカス外・信頼外 URL・ダイアログありで拒否／正常時のみ許可）
+    Open-FixturePage 'enter_guard.html'
+    $guardUnfocused = Invoke-PatchedUrlEval -Body 'document.getElementById("otherBtn").focus(); return YakuCopilotDom.enterSendGuard();' -MockUrl 'https://m365.cloud.microsoft/home'
+    Assert-Yaku2612 ($guardUnfocused.ok -eq $false -and $guardUnfocused.reason -eq 'focus-not-in-input') 'DOM B11 (X91-02): フォーカスが入力欄外のとき enterSendGuard が拒否' ("ok=$($guardUnfocused.ok) reason=$($guardUnfocused.reason)")
+
+    $guardUntrusted = Invoke-PatchedUrlEval -Body 'document.getElementById("m365-chat-editor-target-element").focus(); return YakuCopilotDom.enterSendGuard();' -MockUrl 'https://evil.example/home'
+    Assert-Yaku2612 ($guardUntrusted.ok -eq $false -and $guardUntrusted.reason -eq 'untrusted-location') 'DOM B11 (X91-02): 信頼外 URL では入力欄フォーカス中でも enterSendGuard が拒否' ("ok=$($guardUntrusted.ok) reason=$($guardUntrusted.reason)")
+
+    $guardDialog = Invoke-PatchedUrlEval -Body 'document.getElementById("guardDialog").style.display="block"; document.getElementById("m365-chat-editor-target-element").focus(); return YakuCopilotDom.enterSendGuard();' -MockUrl 'https://m365.cloud.microsoft/home'
+    Assert-Yaku2612 ($guardDialog.ok -eq $false -and $guardDialog.blockingDialogCount -ge 1) 'DOM B11 (X91-02): ブロッキングダイアログ存在時は enterSendGuard が拒否' ("ok=$($guardDialog.ok) count=$($guardDialog.blockingDialogCount) reason=$($guardDialog.reason)")
+
+    $guardOk = Invoke-PatchedUrlEval -Body 'document.getElementById("guardDialog").style.display="none"; const f = await YakuCopilotDom.focusInput(); const g = YakuCopilotDom.enterSendGuard(); return { fOk: !!f.ok, gOk: !!g.ok, reason: g.reason };' -MockUrl 'https://m365.cloud.microsoft/home'
+    Assert-Yaku2612 ($guardOk.fOk -eq $true -and $guardOk.gOk -eq $true -and $guardOk.reason -eq 'ok') 'DOM B11 (X91-02): 入力欄フォーカス＋ダイアログ0件＋信頼オリジン時のみ enterSendGuard が許可' ("fOk=$($guardOk.fOk) gOk=$($guardOk.gOk) reason=$($guardOk.reason)")
+
+    # PS 側 Stage 3 Enter ガード: ダイアログあり/フォーカス外で Invoke-YakuCdpPressEnter を一切呼ばないことを検証
+    $origAssertTrusted = (Get-Item Function:\Assert-YakuCopilotPageTrusted).ScriptBlock
+    $origWaitSendBtn = (Get-Item Function:\Wait-YakuCopilotSendButton).ScriptBlock
+    $origPressEnter = (Get-Item Function:\Invoke-YakuCdpPressEnter).ScriptBlock
+    $script:B11EnterPressed = 0
+    try {
+        Set-Item Function:\Assert-YakuCopilotPageTrusted -Value { param($Page, $Stage) return [pscustomobject]@{ ok=$true; url='https://m365.cloud.microsoft/home' } }
+        Set-Item Function:\Wait-YakuCopilotSendButton -Value { param($Page, $TimeoutMs) return [pscustomobject]@{ ok=$false; state=(Get-YakuCopilotState -Page $Page -TimeoutSeconds 5); sendButtonCandidates=@() } }
+        Set-Item Function:\Invoke-YakuCdpPressEnter -Value { param($Page) $script:B11EnterPressed++ }
+        $null = Invoke-YakuCdpEval -Page $page -Expression 'document.getElementById("guardDialog").style.display="block";' -TimeoutSeconds 5
+        $b11Baseline = Get-YakuCopilotState -Page $page -TimeoutSeconds 5
+        $b11SendRes = Invoke-YakuCopilotSendPrompt -Page $page -BaselineState $b11Baseline -Prompt '送信予定のプロンプト本文テキストです。Stage 3 ガード検証用の十分な長さの文字列です。'
+        Assert-Yaku2612 ($b11SendRes.ok -eq $false -and $b11SendRes.enterAttempted -eq $false -and $script:B11EnterPressed -eq 0 -and ([string]$b11SendRes.reason -like 'guarded-enter-aborted-*')) 'DOM B11 (X91-02): PS Stage 3 はガード失敗時に Enter を押さず失敗を返す' ("ok=$($b11SendRes.ok) enterAttempted=$($b11SendRes.enterAttempted) pressed=$($script:B11EnterPressed) reason=$($b11SendRes.reason)")
+    } finally {
+        Set-Item Function:\Assert-YakuCopilotPageTrusted -Value $origAssertTrusted
+        Set-Item Function:\Wait-YakuCopilotSendButton -Value $origWaitSendBtn
+        Set-Item Function:\Invoke-YakuCdpPressEnter -Value $origPressEnter
+        Remove-Variable -Name B11EnterPressed -Scope Script -ErrorAction SilentlyContinue
+    }
+
+    # B12 (X91-10, X91-11): DOM 由来拒否は COPILOT_REFUSAL／通知走査の出力マーカー＆role無し aria-live 除外
+    Open-FixturePage 'refusal_reply.html'
+    $issueRefusal = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
+    Assert-Yaku2612 ($null -ne $issueRefusal -and $issueRefusal.kind -eq 'refusal' -and $issueRefusal.errorCode -eq 'COPILOT_REFUSAL') 'DOM B12 (X91-10): DOM 由来の拒否応答が COPILOT_REFUSAL として検知される' ("code=$($issueRefusal.errorCode)")
+
+    Open-FixturePage 'live_region_marker.html'
+    $issueLive = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
+    Assert-Yaku2612 ($null -eq $issueLive) 'DOM B12 (X91-11): role 無し aria-live と出力マーカー付き通知はエラー検知しない' ("issue=$(if ($issueLive) { $issueLive.errorCode } else { 'null' })")
 } finally {
+    if ([string]::IsNullOrEmpty($partBPrevDataDir)) { Remove-Item Env:YAKULINGO_DATA_DIR -ErrorAction SilentlyContinue } else { $env:YAKULINGO_DATA_DIR = $partBPrevDataDir }
     try { $null = Clear-YakuCdpSocketCache } catch {}
     if ($null -ne $edgeProc) {
         try { if (-not $edgeProc.HasExited) { Stop-Process -Id $edgeProc.Id -Force -ErrorAction SilentlyContinue } } catch {}
