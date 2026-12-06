@@ -964,17 +964,19 @@ function Test-YakuCopilotUrl {
                 if ([string]::Equals($nextVal, $decodedVal, [StringComparison]::Ordinal)) { break }
                 $decodedVal = $nextVal
             }
-            $val = $decodedVal.Trim()
+            # ブラウザはタブ・改行を取り除き、特別スキームでは \ を / と同じに扱う（/\host・\\host・https:\\host はプロトコル相対／絶対 URL。R3-05）。
+            $val = ($decodedVal -replace '[\t\r\n]', '').Trim()
             if ([string]::IsNullOrEmpty($val)) { continue }
             $targetUri = $null
             $isAbsUrl = $false
-            if ($val -match '^[a-zA-Z][a-zA-Z0-9+.\-]*://') {
+            if ($val -match '^[a-zA-Z][a-zA-Z0-9+.\-]*:[/\\]{2,}') {
                 $isAbsUrl = $true
-                if (-not [System.Uri]::TryCreate($val, [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+                $normVal = [regex]::Replace($val, '^([a-zA-Z][a-zA-Z0-9+.\-]*:)[/\\]{2,}', '$1//')
+                if (-not [System.Uri]::TryCreate($normVal, [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
                 if ($targetUri.Scheme -ne 'https') { return $false }
-            } elseif ($val -match '^//[^/?#\s]+') {
+            } elseif ($val -match '^[/\\]{2,}[^/\\?#\s]') {
                 $isAbsUrl = $true
-                if (-not [System.Uri]::TryCreate(('https:' + $val), [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
+                if (-not [System.Uri]::TryCreate(('https://' + ($val -replace '^[/\\]+', '')), [System.UriKind]::Absolute, [ref]$targetUri)) { return $false }
             }
             if ($isAbsUrl) {
                 $targetHost = ([string]$targetUri.IdnHost).ToLowerInvariant()
@@ -2127,7 +2129,11 @@ const YakuCopilotDom = (() => {
     const input = findInput();
     try { return !!(input && dialog.contains(input.el)); } catch (e) { return false; }
   };
-  const isSecurityCheckText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|\b(?:identity|verify|approve|mfa|2fa|authenticator)\b|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認|追加の確認|多要素|認証|承認|不審なアクティビティ/i.test(String(text || ''));
+  // R3-02：ダイアログ判定用（広い）。モーダルの文面にだけ使う（R2-04 で追加した本人確認・認証・承認・MFA 等を含む）。
+  const isSecurityDialogText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|\b(?:identity|verify|approve|mfa|2fa|authenticator)\b|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認|追加の確認|多要素|認証|承認|不審なアクティビティ/i.test(String(text || ''));
+  // R3-02：通知・バナー走査用（狭い）。CAPTCHA・セキュリティ確認・人間であることの確認など明確な語だけに一致させ、
+  // 「認証」「承認」「verify」等を含む一般のお知らせで COPILOT_SECURITY_CHECK 停止しないようにする。
+  const isSecurityNoticeText = (text) => /security\s*check|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|captcha|are\s+you\s+a\s+robot|not\s+a\s+robot|unusual\s+activity|セキュリティ\s*(?:チェック|確認)|ロボットではない|人間であることを確認|本人確認が必要|不審なアクティビティ/i.test(String(text || ''));
   const isLoginDialogText = (text) => /サインイン|ログイン|sign\s*in|log\s*in|セッション(?:の有効期限)?が切れ|session\s+(?:has\s+)?expired|再度サインイン|パスワード|password|verification\s*code|確認コード/i.test(String(text || ''));
   const isAnnouncementDialogText = (text) => /新機能|お知らせ|アップデート|新しいモデル|ヒント|チュートリアル|はじめよう|ようこそ|what'?s\s+new|new\s+feature|announcement|introducing|welcome\s+to|get\s+started|release\s+notes|\btips?\b/i.test(String(text || ''));
   const ownDialogButtonLabels = (b) => [b.getAttribute('aria-label'), b.getAttribute('title'), b.innerText || b.textContent]
@@ -2150,7 +2156,7 @@ const YakuCopilotDom = (() => {
       const text = (aria ? aria + ' ' : '') + getText(dialog).replace(/\s+/g, ' ').trim();
       const classText = String(dialog.className || '');
       const combined = classText + ' ' + text;
-      const securityCheckLike = isSecurityCheckText(combined);
+      const securityCheckLike = isSecurityDialogText(combined);
       const loginLike = !securityCheckLike && isLoginDialogText(combined);
       const surveyLike = !securityCheckLike && !loginLike && /obf-|\u3054\u610f\u898b|\u30d5\u30a3\u30fc\u30c9\u30d0\u30c3\u30af|\u52e7\u3081\u308b\u53ef\u80fd\u6027|survey|feedback|recommend/i.test(combined);
       const announcementLike = !securityCheckLike && !loginLike && !surveyLike && isAnnouncementDialogText(combined);
@@ -2271,7 +2277,8 @@ const YakuCopilotDom = (() => {
     if (sec) {
       return { kind:'security_check', errorCode:'COPILOT_SECURITY_CHECK', source:'dialog', preview:sec.text.slice(0, 200) };
     }
-    const rateLimitRx = /too\s+many\s+requests|rate\s*limit|(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:daily\s+|message\s+|usage\s+|conversation\s+)?limit|usage\s+limit|リクエストが多すぎ|リクエスト数が上限|(?:利用|使用|メッセージ|会話)(?:の)?(?:回数)?(?:の)?上限に達し|制限に達し|しばらく(?:時間を(?:置|お)いて|して)から/i;
+    // R3-B：上限は「達した」意味だけに一致させる（approaching / almost reached / 上限に達しそう 等の警告文には一致しない）。
+    const rateLimitRx = /too\s+many\s+requests|rate[\s-]*limited|\b(?:limit|quota)\s+(?:has\s+been\s+|was\s+)?(?:reached|exceeded)|(?<!almost\s|nearly\s|close\s+to\s|approaching\s)(?:reached|hit|exceeded)\s+(?:your|the|our)\s+(?:daily\s+|weekly\s+|message\s+|usage\s+|conversation\s+|rate\s+)?(?:limit|quota)|リクエストが多すぎ|リクエスト数が上限に達|(?:利用|使用|メッセージ|会話)(?:の)?(?:回数)?(?:の)?上限に達し(?!そう|かけ)|制限に達し(?!そう|かけ)|しばらく(?:時間を(?:置|お)いて|して)から/i;
     const autoFallbackRx = /(?:Auto|自動)\s*を使用|using\s+(?:Auto|automatic)|switched\s+(?:you\s+)?to\s+(?:Auto|automatic)/i;
     const busyRx = /混み合って|混雑して|high\s+demand|temporarily\s+unavailable|service\s+is\s+(?:busy|overloaded)|サーバーが混雑|現在大変混み合って/i;
     const replyErrorRx = /申し訳ございません[。\s]*(?:問題が発生しました|エラーが発生しました)|問題が発生しました|エラーが発生しました|something\s+went\s+wrong|an\s+error\s+occurred|couldn['’]t\s+generate\s+a\s+response/i;
@@ -2292,7 +2299,7 @@ const YakuCopilotDom = (() => {
       noticeTexts.push(t);
     }
     for (const t of noticeTexts) {
-      if (isSecurityCheckText(t)) return { kind:'security_check', errorCode:'COPILOT_SECURITY_CHECK', source:'notice', preview:t.slice(0, 200) };
+      if (isSecurityNoticeText(t)) return { kind:'security_check', errorCode:'COPILOT_SECURITY_CHECK', source:'notice', preview:t.slice(0, 200) };
       if (rateLimitRx.test(t) && !autoFallbackRx.test(t)) return { kind:'rate_limit', errorCode:'COPILOT_RATE_LIMIT', source:'notice', preview:t.slice(0, 200) };
       if (busyRx.test(t)) return { kind:'busy', errorCode:'COPILOT_BUSY', source:'notice', preview:t.slice(0, 200) };
       if (replyErrorRx.test(t)) return { kind:'reply_error', errorCode:'COPILOT_REPLY_ERROR', source:'notice', preview:t.slice(0, 200) };
