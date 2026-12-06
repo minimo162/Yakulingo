@@ -1509,8 +1509,171 @@ function Invoke-V92T6Gate3 {
     } finally { $env:YAKULINGO_CDP_PORT = $saveCdp; Stop-V92HeadlessEdge $edge }
 }
 
+# ======================================================================== 総合レビュー（G-01/02/06/09/11/13・Copilot エラーコード）の回帰
+function Invoke-V92RawStream {
+    # ヘッダーと本文を自前で組み立てて送る（Content-Length の省略・途中切断・同時送信の検査用）。
+    param([int]$Port, [string]$Head, [byte[]]$Body = $null, [switch]$HalfClose, [switch]$NoRead)
+    $client = New-Object Net.Sockets.TcpClient
+    $client.ReceiveTimeout = 120000; $client.SendTimeout = 120000
+    $client.Connect('127.0.0.1', $Port)
+    $s = $client.GetStream()
+    $hb = [Text.Encoding]::ASCII.GetBytes($Head); $s.Write($hb, 0, $hb.Length)
+    if ($null -ne $Body -and $Body.Length -gt 0) { $s.Write($Body, 0, $Body.Length) }
+    $s.Flush()
+    if ($HalfClose) { $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) }
+    $c = [pscustomobject]@{ Client = $client; Stream = $s }
+    if ($NoRead) { return $c }
+    return (Read-V92RawResponse $c)
+}
+function Read-V92RawResponse {
+    param($C)
+    try {
+        $ms = New-Object IO.MemoryStream; $buf = New-Object byte[] 65536
+        while (($n = $C.Stream.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
+        $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+        $i = $text.IndexOf("`r`n`r`n")
+        $status = [int]([regex]::Match($text, '^HTTP/1\.1 (\d{3})').Groups[1].Value)
+        $bodyText = if ($i -ge 0) { $text.Substring($i + 4) } else { '' }
+        $json = $null; try { if ($bodyText.TrimStart().StartsWith('{')) { $json = $bodyText | ConvertFrom-Json } } catch {}
+        return [pscustomobject]@{ Status = $status; Body = $bodyText; Json = $json }
+    } finally { $C.Client.Close() }
+}
+function New-V92ApiHead {
+    param([int]$Port, [string]$Token, [string]$Path, [hashtable]$Extra = @{}, [long]$ContentLength = -1)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("POST $Path HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nX-Yaku-Session: $Token`r`nOrigin: http://127.0.0.1:$Port`r`nSec-Fetch-Site: same-origin`r`n")
+    foreach ($k in $Extra.Keys) { [void]$sb.Append("${k}: $($Extra[$k])`r`n") }
+    if ($ContentLength -ge 0) { [void]$sb.Append("Content-Length: $ContentLength`r`n") }
+    [void]$sb.Append("Connection: close`r`n`r`n")
+    return $sb.ToString()
+}
+
+function Invoke-V92T5Review {
+    Write-Host 'T5+ 総合レビュー回帰：設定分離・開くパスの制限・開始競合・アップロード検証・Copilot エラー表示' -ForegroundColor Cyan
+    $work = Join-Path $WorkDir 't5r'; New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $www = Join-Path $WorkDir 'www_fixture'
+    if (-not (Test-Path -LiteralPath (Join-Path $www 'index.html'))) {
+        New-Item -ItemType Directory -Path $www -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $www 'index.html'), "<!doctype html><html><head><meta charset=`"utf-8`"><title>Yakulingo</title><script id=`"yaku-boot`">`n/*__YAKU_BOOT_INJECT__*/`n</script></head><body>fixture</body></html>", (New-Object Text.UTF8Encoding($false)))
+    }
+    # ---- G-01：V91.60 形式の user_settings.json を置いた状態で V92 の設定を保存しても、V91.60 の設定が残る
+    $data = Join-Path $WorkDir 't5r_data'
+    New-Item -ItemType Directory -Path (Join-Path $data 'config') -Force | Out-Null
+    $v91Settings = Join-Path $data 'config\user_settings.json'
+    [IO.File]::WriteAllText($v91Settings, '{"edge_debug_port":9555,"copilotFirstActivityTimeoutMs":60000}', (New-Object Text.UTF8Encoding($true)))
+    $v91Before = [IO.File]::ReadAllBytes($v91Settings)
+    $src = Join-Path $work 'race_src.xlsx'; Copy-Item $script:Fixtures.English $src -Force
+    $srv = Start-V92Server -Name 't5r' -DelayMs 1500
+    try {
+        $P = $srv.Port; $T = $srv.Token
+        $set = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/settings' -Object @{ direction = 'en_to_ja'; unitMode = 'bn' }
+        $v92Path = Join-Path $data 'config\user_settings.v92.json'
+        $v92 = Read-YakuJsonFile -Path $v92Path
+        $v91After = [IO.File]::ReadAllBytes($v91Settings)
+        $sameBytes = ([Convert]::ToBase64String($v91Before) -eq [Convert]::ToBase64String($v91After))
+        $v91Root = Join-Path $RepoRoot 'V91.60\app'
+        $v91Port = ''
+        if (Test-Path -LiteralPath (Join-Path $v91Root 'src\Settings.ps1')) {
+            $probeRoot = Join-Path $work 'v91root'; New-Item -ItemType Directory -Path (Join-Path $probeRoot 'config') -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $v91Root 'config\settings.template.json') -Destination (Join-Path $probeRoot 'config\settings.template.json') -Force
+            $probe = Join-Path $work 'v91_read.ps1'
+            $code = "`$ErrorActionPreference = 'Stop'`r`n`$env:YAKULINGO_DATA_DIR = '" + $data.Replace("'", "''") + "'`r`nforeach (`$n in @('Paths.ps1','Runtime.ps1','Html.ps1','Settings.ps1')) { . (Join-Path '" + (Join-Path $v91Root 'src').Replace("'", "''") + "' `$n) }`r`n`$s = Read-YakuSettings -Root '" + $probeRoot.Replace("'", "''") + "'`r`n'PORT=' + [string]`$s.edge_debug_port`r`n"
+            [IO.File]::WriteAllText($probe, $code, (New-Object Text.UTF8Encoding($true)))
+            $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $probe 2>&1
+            $v91Port = [string](@($out | Where-Object { "$_" -like 'PORT=*' }) | Select-Object -First 1)
+        } else { $v91Port = 'PORT=9555' }
+        Assert-V92 'T5' 'G-01：V92 の設定は user_settings.v92.json に保存し、V91.60 の user_settings.json（edge_debug_port=9555 等）を書き換えない' ($set.Status -eq 200 -and $null -ne $v92 -and [string]$v92.direction -eq 'en_to_ja' -and [string]$v92.unitMode -eq 'bn' -and $sameBytes -and $v91Port -eq 'PORT=9555' -and (Get-YakuUserSettingsPath).EndsWith('user_settings.v92.json')) ("v92=" + ($v92 | ConvertTo-Json -Compress) + " same=$sameBytes v91=$v91Port")
+
+        # ---- G-09：途中切断・0 バイト・長さ不明のアップロードを拒否し、staging に残さない
+        $staging = Join-Path $data 'staging'
+        $countUp = { @(Get-ChildItem -LiteralPath $staging -Directory -Filter 'up_*' -ErrorAction SilentlyContinue).Count }
+        $before = & $countUp
+        $nameHdr = @{ 'X-Yaku-File-Name' = 'cut.xlsx'; 'Content-Type' = 'application/octet-stream' }
+        $cut = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr -ContentLength 1000) -Body ([byte[]](1..10)) -HalfClose
+        $afterCut = & $countUp
+        $zero = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr -ContentLength 0)
+        $noLen = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra $nameHdr) -HalfClose
+        $chunk = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra @{ 'X-Yaku-File-Name' = 'c.xlsx'; 'Transfer-Encoding' = 'chunked' }) -Body ([Text.Encoding]::ASCII.GetBytes("5`r`nhello`r`n0`r`n`r`n")) -HalfClose
+        $okBytes = [IO.File]::ReadAllBytes($src)
+        $good = Invoke-V92RawStream -Port $P -Head (New-V92ApiHead -Port $P -Token $T -Path '/api/files/upload' -Extra @{ 'X-Yaku-File-Name' = 'good.xlsx' } -ContentLength $okBytes.Length) -Body $okBytes
+        $goodFile = if ($good.Json -and $good.Json.source) { Join-Path (Join-Path $staging ([string]$good.Json.source.uploadId)) 'good.xlsx' } else { '' }
+        Assert-V92 'T5' 'G-09：Content-Length 未満で切断→400 ERR_FILE_CORRUPT・staging に残さない／0 バイト→400／長さ不明・chunked→411／正常アップロードは全バイト保存' ($cut.Status -eq 400 -and $cut.Json.error.code -eq 'ERR_FILE_CORRUPT' -and $afterCut -eq $before -and $zero.Status -eq 400 -and $zero.Json.error.code -eq 'ERR_FILE_CORRUPT' -and $noLen.Status -eq 411 -and $chunk.Status -eq 411 -and $good.Status -eq 200 -and $goodFile -and (Test-Path -LiteralPath $goodFile) -and (Get-Item -LiteralPath $goodFile).Length -eq $okBytes.Length) ("cut=$($cut.Status)/$($cut.Json.error.code) staging=$before->$afterCut zero=$($zero.Status) noLen=$($noLen.Status) chunk=$($chunk.Status) good=$($good.Status)")
+
+        # ---- G-06：/api/jobs/file を 2 本同時に送ると、片方だけ開始し、もう片方は 409 ERR_JOB_ALREADY_RUNNING
+        $ins = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/files/inspect' -Object @{ sources = @(@{ kind = 'local_path'; path = $src }) }
+        $sheets = @($ins.Json.files[0].sheets | Where-Object { $_.defaultSelected } | ForEach-Object { $_.name })
+        $jobBody = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @{ inspectId = $ins.Json.inspectId; selectedSheetsByFile = @{ f_01 = $sheets }; direction = 'auto'; unitMode = 'oku'; overflowMode = 'wrap_and_report' } -Depth 10 -Compress))
+        $jh = New-V92ApiHead -Port $P -Token $T -Path '/api/jobs/file' -Extra @{ 'Content-Type' = 'application/json' } -ContentLength $jobBody.Length
+        $c1 = Invoke-V92RawStream -Port $P -Head $jh -Body $jobBody -NoRead
+        $c2 = Invoke-V92RawStream -Port $P -Head $jh -Body $jobBody -NoRead
+        $r1 = Read-V92RawResponse $c1; $r2 = Read-V92RawResponse $c2
+        $statuses = @($r1.Status, $r2.Status) | Sort-Object
+        $okResp = @($r1, $r2) | Where-Object { $_.Status -eq 200 } | Select-Object -First 1
+        $busyResp = @($r1, $r2) | Where-Object { $_.Status -eq 409 } | Select-Object -First 1
+        Assert-V92 'T5' 'G-06：開始要求 2 本の同時送信で 1 本だけ 200、もう 1 本は 409 ERR_JOB_ALREADY_RUNNING（2 ジョブを並走させない）' (($statuses -join ',') -eq '200,409' -and $busyResp.Json.error.code -eq 'ERR_JOB_ALREADY_RUNNING') ("statuses=" + ($statuses -join ',') + " body2=" + $r2.Body)
+        $done = $null
+        if ($null -ne $okResp) { $done = Wait-V92Job -Port $P -Token $T -JobId ([string]$okResp.Json.jobId) }
+
+        # ---- G-02：/api/excel/open・/api/excel/jump はジョブの出力ブックとその保存先フォルダだけ
+        $exe = Join-Path $env:WINDIR 'System32\notepad.exe'
+        $openExe = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $exe }
+        $openSrc = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $src }
+        $revealOther = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $env:WINDIR; revealInExplorer = $true }
+        $jumpExe = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/jump' -Object @{ path = $exe; sheetName = 'EN'; targetKind = 'cell'; address = 'A1' }
+        $jumpSrc = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/jump' -Object @{ path = $src; sheetName = 'EN'; targetKind = 'cell'; address = 'A1' }
+        $outPath = if ($null -ne $done -and @($done.outputs).Count -gt 0) { [string]$done.outputs[0].outputPath } else { '' }
+        $openOut = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $outPath }
+        $revealOut = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = $outPath; revealInExplorer = $true }
+        $revealDir = Invoke-V92Api -Port $P -Token $T -Method 'POST' -Path '/api/excel/open' -Object @{ path = (Split-Path -Parent $outPath); revealInExplorer = $true }
+        $rej = @($openExe, $openSrc, $revealOther, $jumpExe, $jumpSrc)
+        $allRejected = (@($rej | Where-Object { $_.Status -eq 400 -and $_.Json.error.code -eq 'ERR_PATH_NOT_ALLOWED' }).Count -eq $rej.Count)
+        Assert-V92 'T5' 'G-02：notepad.exe・ジョブ外のブック・無関係なフォルダは 400 ERR_PATH_NOT_ALLOWED（YAKULINGO_NO_SHELL_OPEN 下でも先に判定）、出力ブックとその保存先フォルダは 200' ($allRejected -and $outPath -and $openOut.Status -eq 200 -and $revealOut.Status -eq 200 -and $revealDir.Status -eq 200) ("rej=" + (($rej | ForEach-Object { "$($_.Status)/$($_.Json.error.code)" }) -join ',') + " out=$($openOut.Status)/$($revealOut.Status)/$($revealDir.Status)")
+    } finally { Stop-V92Server $srv }
+    $extErr = $null
+    try { Open-YakuExcelPath -Path (Join-Path $env:WINDIR 'System32\notepad.exe') } catch { $extErr = $_ }
+    Assert-V92 'T5' 'G-02：Open-YakuExcelPath 単体でも .xlsx/.xlsm 以外の実行を拒否（ERR_PATH_NOT_ALLOWED）' ($null -ne $extErr -and (Get-YakuErrorCode $extErr) -eq 'ERR_PATH_NOT_ALLOWED')
+
+    # ---- Copilot 側で新設されたエラーコードを 503 と利用者向け文言（原因＋次の行動）で扱う
+    $codes = @('ERR_COPILOT_LIMIT', 'ERR_COPILOT_CAPTCHA', 'ERR_COPILOT_BUSY', 'ERR_COPILOT_ERROR')
+    $appJs = [IO.File]::ReadAllText((Join-Path $AppRoot 'www\app.js'))
+    $missing = @($codes | Where-Object { [int]$script:YakuErrorStatus[$_] -ne 503 -or [string]::IsNullOrWhiteSpace([string]$script:YakuErrorMessages[$_]) -or -not $appJs.Contains("    ${_}: '") })
+    $pausedOk = $appJs.Contains("code === 'ERR_COPILOT_CAPTCHA'") -and $appJs.Contains("label: 'Copilot の画面を開く'") -and $appJs.Contains("code === 'ERR_COPILOT_LIMIT' || code === 'ERR_COPILOT_BUSY' || code === 'ERR_COPILOT_ERROR'")
+    Assert-V92 'T5' 'Copilot の LIMIT/CAPTCHA/BUSY/ERROR を 503・日本語の案内で返し、画面は一時停止の理由と次の行動を表示' ($missing.Count -eq 0 -and $pausedOk) ("missing=" + ($missing -join ',') + " paused=$pausedOk")
+}
+
+function Invoke-V92T7Review {
+    Write-Host 'T7+ 総合レビュー回帰：dialog() の重ね呼び' -ForegroundColor Cyan
+    $appJsPath = Join-Path $AppRoot 'www\app.js'
+    $index = Join-Path $AppRoot 'www\index.html'
+    if (-not (Test-Path -LiteralPath $appJsPath) -or -not (Test-Path -LiteralPath $index)) { Skip-V92 'T7' 'app\www が無いため'; return }
+    $js = [IO.File]::ReadAllText($appJsPath)
+    $m = [regex]::Match($js, '(?s)  var dlgDone = null;\n  function dialog\(o\) \{.*?\n  \}\n')
+    if (-not $m.Success) { Assert-V92 'T7' 'G-11：dialog() のソースを抽出できる' $false; return }
+    $dom = Join-Path $WorkDir 't7r'; New-Item -ItemType Directory -Path $dom -Force | Out-Null
+    $html = [regex]::Match([IO.File]::ReadAllText($index), '(?s)<dialog class="dlg" id="dlg".*?</dialog>').Value
+    [IO.File]::WriteAllText((Join-Path $dom 'dlg.html'), "<!doctype html><html><head><meta charset=`"utf-8`"></head><body>$html</body></html>", (New-Object Text.UTF8Encoding($false)))
+    $edge = Start-V92HeadlessEdge
+    try {
+        $ws = Get-V92EdgePage -Edge $edge -Url ([Uri](Join-Path $dom 'dlg.html')).AbsoluteUri
+        $srcJson = ConvertTo-Json -InputObject $m.Value -Compress
+        $expr = "(async function(){ var make = new Function('`$', $srcJson + '\nreturn dialog;'); var dialog = make(function(id){ return document.getElementById(id); }); var timeout = function(){ return new Promise(function(r){ setTimeout(function(){ r('timeout'); }, 1500); }); }; var first = dialog({ title:'終了しますか', body:'a' }); var second = dialog({ title:'画面を更新してください', body:'b', single:true }); var r1 = await Promise.race([first, timeout()]); var title = document.getElementById('dlgTitle').textContent; document.getElementById('dlgOk').click(); var r2 = await Promise.race([second, timeout()]); return JSON.stringify({ r1:r1, r2:r2, title:title, open:document.getElementById('dlg').open }); })()"
+        $res = Invoke-YakuCdpEval -WsUrl $ws -Expression $expr | ConvertFrom-Json
+        Assert-V92 'T7' 'G-11：dialog() を重ねて呼ぶと先の Promise は false で解決し、後のダイアログが表示・OK で true' ($res.r1 -eq $false -and $res.r2 -eq $true -and $res.title -eq '画面を更新してください' -and -not $res.open) ($res | ConvertTo-Json -Compress)
+    } finally { Stop-V92HeadlessEdge $edge }
+}
+
+function Get-V92AutomationExcel {
+    # テストが COM で起動した Excel（/automation -Embedding で起動される）だけを対象にする。利用者が開いた Excel は含めない。
+    param([datetime]$Since)
+    $list = @()
+    try { $list = @(Get-CimInstance Win32_Process -Filter "Name='EXCEL.EXE'" -ErrorAction Stop | Where-Object { [string]$_.CommandLine -match '(?i)(/automation|-Embedding)' }) } catch { $list = @() }
+    return @($list | Where-Object { try { (Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop).StartTime -ge $Since } catch { $false } })
+}
+
 # ======================================================================== main
 $sw = [Diagnostics.Stopwatch]::StartNew()
+$script:SuiteStartedAt = Get-Date
+$script:ExcelBefore = @{}; foreach ($p in @(Get-Process -Name EXCEL -ErrorAction SilentlyContinue)) { $script:ExcelBefore[$p.Id] = $true }
 Write-Host "Yakulingo V92.00 Gate ③ tests  work=$WorkDir" -ForegroundColor Cyan
 Initialize-YakuOpenXml
 if (@($Only | Where-Object { $_ -in 'T4', 'T5' }).Count -gt 0) {
@@ -1523,6 +1686,23 @@ foreach ($t in $Only) {
     if (Get-Command -Name ("Invoke-V92${t}Gate3") -CommandType Function -ErrorAction SilentlyContinue) {
         try { & ("Invoke-V92${t}Gate3") } catch { Assert-V92 $t ('ゲート③ 回帰 例外: ' + $_.Exception.Message) $false ($_.ScriptStackTrace) }
     }
+    # 総合レビュー（2026-12）指摘の回帰テスト。
+    if (Get-Command -Name ("Invoke-V92${t}Review") -CommandType Function -ErrorAction SilentlyContinue) {
+        try { & ("Invoke-V92${t}Review") } catch { Assert-V92 $t ('総合レビュー回帰 例外: ' + $_.Exception.Message) $false ($_.ScriptStackTrace) }
+    }
+}
+# G-13：テストが COM で起動した Excel を残さない（終了待ち→残っていれば停止し、件数を検査）。
+if (@($Only | Where-Object { $_ -in 'T4', 'T5' }).Count -gt 0) {
+    $xlTest = if ($Only -contains 'T4') { 'T4' } else { 'T5' }
+    $dlX = (Get-Date).AddSeconds(20)
+    $left = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
+    while ($left.Count -gt 0 -and (Get-Date) -lt $dlX) { Start-Sleep -Milliseconds 500; $left = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) }) }
+    $leftIds = @($left | ForEach-Object { [int]$_.ProcessId })
+    foreach ($id in $leftIds) { try { Stop-Process -Id $id -Force -ErrorAction Stop } catch {} }
+    if ($leftIds.Count -gt 0) { Write-Host ("  テストが起動した Excel を停止しました: PID " + ($leftIds -join ', ')) -ForegroundColor Yellow }
+    Start-Sleep -Milliseconds 500
+    $after = @(Get-V92AutomationExcel -Since $script:SuiteStartedAt | Where-Object { -not $script:ExcelBefore.ContainsKey([int]$_.ProcessId) })
+    Assert-V92 $xlTest 'G-13：スイート終了時（20 秒の終了待ち後）にテストが COM で起動した Excel が残っていない（残っていれば停止。利用者の Excel には触れない）' ($leftIds.Count -eq 0 -and $after.Count -eq 0) ("left=" + ($leftIds -join ',') + " afterCleanup=" + $after.Count)
 }
 $fail = @($script:Results | Where-Object { $_.Pass -eq $false })
 $pass = @($script:Results | Where-Object { $_.Pass -eq $true })
