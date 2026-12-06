@@ -76,7 +76,50 @@
     });
   }
 
+  // サーバー再起動後の古いタブは、セッショントークンが変わるため全要求が 403 になる。
+  // 1 回だけ自動で再読み込みし（sessionStorage でループ防止）、それでも 403 なら案内を出してポーリングを止める。
+  var yakuAuthLost = false;
+  var YAKU_AUTH_RELOAD_KEY = 'yaku-auth-reloaded';
+
+  function yakuNoteResponseOk() {
+    try { sessionStorage.removeItem(YAKU_AUTH_RELOAD_KEY); } catch (ignore) {}
+  }
+
+  function yakuOnAuthLost() {
+    if (yakuAuthLost) return;
+    yakuAuthLost = true;
+    window.clearTimeout(yakuPollTimer);
+    window.clearTimeout(yakuJobTimer);
+    var reloaded = '';
+    try { reloaded = sessionStorage.getItem(YAKU_AUTH_RELOAD_KEY) || ''; } catch (ignore) {}
+    if (reloaded !== '1') {
+      try { sessionStorage.setItem(YAKU_AUTH_RELOAD_KEY, '1'); window.location.reload(); return; } catch (ignore) {}
+    }
+    yakuReady = false;
+    yakuSetStatus('再読み込みが必要', 'warn');
+    yakuSetButtonEnabled(false);
+    var gate = document.getElementById('startup-gate');
+    if (gate) {
+      gate.hidden = false;
+      gate.setAttribute('data-yaku-gate', 'auth-lost');
+      gate.innerHTML = '<span>YakuLingo が再起動されたため、この画面は使えなくなりました。画面を再読み込みしてください（翻訳済みの結果は出力フォルダーに残っています）。</span> <button type="button" class="secondary-button" data-yaku-reload>画面を再読み込み</button>';
+    }
+  }
+
+  function yakuCheckAuth(response) {
+    if (response.status === 403) {
+      yakuOnAuthLost();
+      var error = new Error('画面の有効期限が切れました。画面を再読み込みしてください。');
+      error.status = 403;
+      error.authLost = true;
+      error.kind = 'warning';
+      throw error;
+    }
+    if (response.ok) yakuNoteResponseOk();
+  }
+
   function yakuResponseJson(response) {
+    yakuCheckAuth(response);
     return response.json().catch(function () { return {}; }).then(function (data) {
       if (!response.ok) {
         var error = new Error(data.error || data.detail || ('HTTP ' + response.status));
@@ -102,6 +145,7 @@
   }
 
   function yakuResponseText(response) {
+    yakuCheckAuth(response);
     return response.text().then(function (text) {
       if (!response.ok) {
         var alert = yakuAlertFromHtml(text);
@@ -242,7 +286,8 @@
     yakuFetch('/api/ready-state').then(yakuResponseJson).then(function (data) {
       yakuApplyReadyState(data);
       yakuPollTimer = window.setTimeout(yakuPollReadyState, data.canTranslate ? 5000 : 1500);
-    }).catch(function () {
+    }).catch(function (error) {
+      if (error && error.authLost) return;
       yakuSetStatus('準備中', 'warn');
       yakuSetButtonEnabled(false);
       yakuPollTimer = window.setTimeout(yakuPollReadyState, 2500);
@@ -342,6 +387,8 @@
     if (!result) return;
     result.setAttribute('aria-busy', 'true');
     result.innerHTML = yakuJobLoadingHtml(jobId, progress, detail, phase);
+    var announcer = document.getElementById('job-result-announcer');
+    if (announcer) announcer.textContent = '';
   }
 
   function yakuScrollJobResultIntoView() {
@@ -384,6 +431,14 @@
       result.innerHTML = completedHtml;
       window.setTimeout(function () { yakuScrollCompletionIntoView(result); }, 0);
     }
+    // 結果欄は live region にしない（進捗の role=status と二重に読み上げないため）。完了だけを別の status で 1 回知らせる。
+    var announcer = document.getElementById('job-result-announcer');
+    if (announcer) {
+      var mode = data && data.mode;
+      announcer.textContent = mode === 'cancelled' ? '翻訳をキャンセルしました。'
+        : (['error', 'failed', 'interrupted'].indexOf(mode) >= 0 ? '翻訳を完了できませんでした。結果欄の案内を確認してください。'
+        : (mode === 'completed_with_warnings' ? '翻訳が完了しました（確認が必要な箇所があります）。' : '翻訳が完了しました。'));
+    }
     yakuSetButtonEnabled(yakuReady);
     yakuPollReadyState();
     if (window.htmx) window.htmx.trigger(document.body, 'yaku-history-refresh');
@@ -400,6 +455,7 @@
       }
       yakuJobTimer = window.setTimeout(yakuPollJobStatus, 1000);
     }).catch(function (error) {
+      if (error && error.authLost) return;
       if (error && error.status === 404) {
         try { sessionStorage.removeItem('yaku-job-id'); sessionStorage.removeItem('yaku-job-kind'); } catch (ignore) {}
         yakuActiveJobId = null;
@@ -750,14 +806,21 @@
       button.textContent = 'コピー済み';
       window.setTimeout(function () { button.textContent = original; }, 1400);
     };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done).catch(function () {});
+    var failed = function () {
+      button.textContent = 'コピーできませんでした';
+      button.setAttribute('title', '訳文を選択して Ctrl+C でコピーしてください。');
+      window.setTimeout(function () { button.textContent = original; button.removeAttribute('title'); }, 2400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done).catch(failed);
     else {
       var temp = document.createElement('textarea');
       temp.value = text;
       document.body.appendChild(temp);
       temp.select();
-      try { document.execCommand('copy'); done(); } catch (ignore) {}
+      var copied = false;
+      try { copied = document.execCommand('copy'); } catch (ignore) { copied = false; }
       temp.remove();
+      if (copied) done(); else failed();
     }
   }
 
@@ -881,6 +944,7 @@
         return;
       }
       if (element.matches('[data-yaku-reconnect]')) { yakuReconnectCopilot(element); return; }
+      if (element.matches('[data-yaku-reload]')) { window.location.reload(); return; }
       if (element.matches('[data-yaku-quit]')) { yakuQuit(element); return; }
       if (element.matches('.copy-button')) { yakuCopy(element); return; }
       if (element.matches('.cancel-button')) {
@@ -910,6 +974,15 @@
           var note = document.createElement('div');
           note.innerHTML = html;
           holder.appendChild(note);
+        }).catch(function (error) {
+          if (error && error.authLost) return;
+          // 出力ファイルの移動・削除やジョブ保持期間切れでも、原因と次の行動を画面に出す。
+          var failedHolder = element.closest('.file-result-card') || element.parentNode;
+          var failedNote = document.createElement('div');
+          var kind = ['error', 'warning', 'info'].indexOf(error && error.kind) >= 0 ? error.kind : 'error';
+          var message = (error && error.message && !/^HTTP \d+$/.test(error.message)) ? error.message : '出力フォルダーを開けませんでした。';
+          failedNote.innerHTML = '<div class="alert alert-' + kind + '" role="alert">' + yakuEscape(message) + ' 出力ファイルを移動・削除した場合は、エクスプローラーで保存先を確認してください。</div>';
+          if (failedHolder) failedHolder.appendChild(failedNote);
         }).finally(function () { element.disabled = false; });
         return;
       }
