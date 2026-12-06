@@ -67,6 +67,13 @@ $urlCases = @(
     @{ Url = 'https://m365.cloud.microsoft/home?ru=foo%2F%2Fbar'; Expected = $true; Label = 'R2-09: デコード後に単なる // を含むだけの値は許可' },
     @{ Url = 'https://m365.cloud.microsoft/home?q=foo%2F%2Fbar'; Expected = $true; Label = 'R2-09: 非リダイレクト系クエリの // は許可' },
     @{ Url = 'https://m365.cloud.microsoft/home?foo=https%3A%2F%2Fevil.example'; Expected = $true; Label = 'R2-09: 非リダイレクト系パラメータ名は誤拒否しない' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2F%5Cevil.example'; Expected = $false; Label = 'R3-05: ru=/＼host（スラッシュ＋バックスラッシュのプロトコル相対）外部ホスト拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=%5C%5Cevil.example%2Fphish'; Expected = $false; Label = 'R3-05: returnUrl=＼＼host 外部ホスト拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?next=https%3A%5C%5Cevil.example'; Expected = $false; Label = 'R3-05: next=https:＼＼host 外部絶対URL拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2F%2F%2Fevil.example'; Expected = $false; Label = 'R3-05: ru=///host 外部ホスト拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2F%09%2Fevil.example'; Expected = $false; Label = 'R3-05: ru=/<TAB>/host（タブ除去後 //host）外部ホスト拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2F%5Cm365.cloud.microsoft%2Fhome'; Expected = $true; Label = 'R3-05: ru=/＼信頼ホストは許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2Fhome%5Cfoo'; Expected = $true; Label = 'R3-05: ru=/path＼x（先頭が単一スラッシュの相対パス）は許可' },
     @{ Url = 'https://user@m365.cloud.microsoft/home'; Expected = $false; Label = 'UserInfo 付き拒否' },
     @{ Url = 'https://m365.cloud.microsoft:8443/home'; Expected = $false; Label = '非標準ポート拒否' }
 )
@@ -161,6 +168,19 @@ Assert-Yaku2612 ($refusalErr -match '^COPILOT_REFUSAL:') 'R2-08: 終端マーカ
 $loginPromptErr = ''
 try { $null = Parse-YakuNumberedBatchResponse -Raw 'セッションの有効期限が切れました。ログインしてください。' -ExpectedIds @(1) -RequestId '0123456789abcdef0123456789abcdef' } catch { $loginPromptErr = $_.Exception.Message }
 Assert-Yaku2612 ($loginPromptErr -match '^COPILOT_REFUSAL_OR_LOGIN:') 'R2-08: ログイン要求文は従来どおり COPILOT_REFUSAL_OR_LOGIN として検知される' $loginPromptErr
+# R3-04: [[ID:n]] n. の項目が取れている正常な訳文は「log in」「申し訳」「応答できません」を含んでも拒否／ログイン扱いにしない
+$r3Rid = '0123456789abcdef0123456789abcdef'
+$r3LoginOk = $null; $r3LoginErr = ''
+try { $r3LoginOk = Parse-YakuNumberedBatchResponse -Raw ("[[ID:1]] 1. Please log in to the portal.`n[[ID:2]] 2. Sign in with your account.`nYAKULINGO_END:" + $r3Rid) -ExpectedIds @(1, 2) -RequestId $r3Rid } catch { $r3LoginErr = $_.Exception.Message }
+Assert-Yaku2612 ($null -ne $r3LoginOk -and [int]$r3LoginOk.ReceivedCount -eq 2 -and ([string]$r3LoginOk.Items[1]).Contains('log in') -and [string]::IsNullOrEmpty($r3LoginErr)) 'R3-04: 項目が取れている訳文に log in / Sign in が含まれても COPILOT_REFUSAL_OR_LOGIN にしない' ("err=$r3LoginErr count=$(if ($r3LoginOk) { $r3LoginOk.ReceivedCount })")
+$r3SorryOk = $null; $r3SorryErr = ''
+try { $r3SorryOk = Parse-YakuNumberedBatchResponse -Raw ("[[ID:1]] 1. 申し訳ありませんが、サーバーが応答できません。`n[[ID:2]] 2. I cannot attend the meeting.`nYAKULINGO_END:" + $r3Rid) -ExpectedIds @(1, 2) -RequestId $r3Rid } catch { $r3SorryErr = $_.Exception.Message }
+Assert-Yaku2612 ($null -ne $r3SorryOk -and [int]$r3SorryOk.ReceivedCount -eq 2 -and ([string]$r3SorryOk.Items[1]).Contains('応答できません') -and [string]::IsNullOrEmpty($r3SorryErr)) 'R3-04: 項目が取れている訳文に「申し訳」「応答できません」「I cannot」が含まれても COPILOT_REFUSAL にしない' ("err=$r3SorryErr count=$(if ($r3SorryOk) { $r3SorryOk.ReceivedCount })")
+$r3EnRefErr = ''
+try { $null = Parse-YakuNumberedBatchResponse -Raw ("I cannot help with translating this content.`nYAKULINGO_END:" + $r3Rid) -ExpectedIds @(1) -RequestId $r3Rid } catch { $r3EnRefErr = $_.Exception.Message }
+$r3WrongIdErr = ''
+try { $null = Parse-YakuNumberedBatchResponse -Raw '[[ID:9]] 9. 申し訳ございませんが対応できません。' -ExpectedIds @(1) -RequestId $r3Rid } catch { $r3WrongIdErr = $_.Exception.Message }
+Assert-Yaku2612 ($r3EnRefErr -match '^COPILOT_REFUSAL:' -and $r3WrongIdErr -match '^COPILOT_REFUSAL:') 'R3-04: 期待する項目が 1 件も取れない拒否文（終端マーカー付き英文・期待外 ID のみ）は従来どおり COPILOT_REFUSAL' ("en=$r3EnRefErr wrongId=$r3WrongIdErr")
 
 $a5TmpDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ('YakuLingo-a5data-' + [guid]::NewGuid().ToString('N'))
 $a5PrevDataDir = $env:YAKULINGO_DATA_DIR
@@ -620,6 +640,37 @@ $clickRecorder
 </main>
 </body></html>
 "@
+    'notice_general_auth.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div role="status" class="fui-MessageBar">管理者の承認が必要な機能があります。認証の設定は管理センターで確認できます。Verify your settings to approve new apps.</div>
+  <div role="alert" data-testid="usage-banner">週次の使用量の上限に近づいています。You are approaching your usage limit. You've almost reached your daily limit. Rate limit: 50 messages per day.</div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'notice_security_banner.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div role="alert" class="fui-MessageBar">セキュリティ確認：続行するには人間であることを確認してください。</div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'notice_limit_reached_en.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div role="alert" class="fui-MessageBar">You've reached your daily limit. Please come back tomorrow.</div>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
     'unclassified_dialog.html' = @"
 <!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
 $clickRecorder
@@ -839,6 +890,16 @@ try {
     $unAfterPs = $null
     try { $unAfterPs = Close-YakuCopilotBlockingDialog -Page $page -State $unStatePs -Stage 'test-unclassified-dlg' } catch { $unPsThrew = $true }
     Assert-Yaku2612 ($unDlg.securityCheckLike -eq $false -and $unDlg.loginLike -eq $false -and $unDlg.surveyLike -eq $false -and $unDlg.announcementLike -eq $false -and $unClose.ok -eq $false -and $unClose.reason -eq 'unclassified-dialog-not-auto-closed' -and $unClicks -eq '[]' -and -not $unPsThrew -and $unAfterPs.blockingDialogCloseFailed -eq $true) 'DOM B9c (R2-04): 未分類ダイアログは自動クローズせずクリック0回・WARNで続行する' ("reason=$($unClose.reason) clicks=$unClicks threw=$unPsThrew")
+
+    # B9d (R3-02/R3-B): 通知・バナーは狭いセキュリティ語のみで判定し、「認証」「承認」「Verify」を含む一般のお知らせ・上限接近の警告では止めない
+    Open-FixturePage 'notice_general_auth.html'
+    $issueGen = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
+    Assert-Yaku2612 ($null -eq $issueGen) 'DOM B9d (R3-02/R3-B): 「認証」「承認」「Verify」を含む一般のお知らせ・「上限に近づいています」「approaching / almost reached」警告バナーでは停止しない' ("issue=$(if ($issueGen) { [string]$issueGen.errorCode + ' ' + [string]$issueGen.preview } else { 'null' })")
+    Open-FixturePage 'notice_security_banner.html'
+    $issueSecBanner = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
+    Open-FixturePage 'notice_limit_reached_en.html'
+    $issueLimEn = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.copilotIssueInfo();') -TimeoutSeconds 10
+    Assert-Yaku2612 ($null -ne $issueSecBanner -and $issueSecBanner.errorCode -eq 'COPILOT_SECURITY_CHECK' -and $issueSecBanner.source -eq 'notice' -and $null -ne $issueLimEn -and $issueLimEn.errorCode -eq 'COPILOT_RATE_LIMIT') 'DOM B9d (R3-02/R3-B): 明確なセキュリティ確認バナーは COPILOT_SECURITY_CHECK、「reached your daily limit」は COPILOT_RATE_LIMIT として検知' ("sec=$(if ($issueSecBanner) { $issueSecBanner.errorCode }) lim=$(if ($issueLimEn) { $issueLimEn.errorCode })")
 
     # B10: サインイン判定の分離（信頼オリジン上での実質検査＋ソフト判定 10 秒持続）(X91-06, X91-12)
     Open-FixturePage 'login_hydration.html'
