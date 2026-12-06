@@ -54,12 +54,19 @@ $urlCases = @(
     @{ Url = 'https://m365.cloud.microsoft/'; Expected = $false; Label = 'ルート / 単体は拒否' },
     @{ Url = 'http://m365.cloud.microsoft/home'; Expected = $false; Label = 'http は拒否' },
     @{ Url = 'https://m365.cloud.microsoft.evil.example/home'; Expected = $false; Label = '類似ドメインは拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?next=https://evil.example'; Expected = $false; Label = '多層防御: next= リダイレクト系クエリ拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=//evil.example'; Expected = $false; Label = '多層防御: returnUrl=// リダイレクト系クエリ拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?foo=https://evil.example'; Expected = $false; Label = '多層防御: クエリ内 https:// 拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?ru=https%3A%2F%2Fevil.example'; Expected = $false; Label = '多層防御: パーセントエンコード済み ru=https%3A%2F%2F 拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?foo=https%3A%2F%2Fevil.example'; Expected = $false; Label = '多層防御: パーセントエンコード済みクエリ内 https%3A%2F%2F 拒否' },
-    @{ Url = 'https://m365.cloud.microsoft/home?redirect_uri=bar'; Expected = $false; Label = '多層防御: redirect_uri= 拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?next=https://evil.example'; Expected = $false; Label = '多層防御: next= 外部絶対URL拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=//evil.example'; Expected = $false; Label = '多層防御: returnUrl=// 外部プロトコル相対URL拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=https%3A%2F%2Fevil.example'; Expected = $false; Label = '多層防御: エンコード済み ru=外部絶対URL拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?redirect_uri=%2F%2Fevil.example%2Fphish'; Expected = $false; Label = '多層防御: エンコード済み redirect_uri=//外部ホスト拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?goto=http://m365.cloud.microsoft/home'; Expected = $false; Label = '多層防御: リダイレクト系 http:// スキーム拒否' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=%2Fhome'; Expected = $true; Label = 'R2-09: ru= 相対パスは許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru='; Expected = $true; Label = 'R2-09: キー名 ru のみ（値空）は許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?redirect_uri=bar'; Expected = $true; Label = 'R2-09: redirect_uri= 非絶対URLは許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=https%3A%2F%2Fm365.cloud.microsoft%2Fhome'; Expected = $true; Label = 'R2-09: ru= 信頼ホストURLは許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?returnUrl=https%3A%2F%2Flogin.microsoftonline.com%2Fcommon'; Expected = $true; Label = 'R2-09: returnUrl= Microsoft認証ホストURLは許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?ru=foo%2F%2Fbar'; Expected = $true; Label = 'R2-09: デコード後に単なる // を含むだけの値は許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?q=foo%2F%2Fbar'; Expected = $true; Label = 'R2-09: 非リダイレクト系クエリの // は許可' },
+    @{ Url = 'https://m365.cloud.microsoft/home?foo=https%3A%2F%2Fevil.example'; Expected = $true; Label = 'R2-09: 非リダイレクト系パラメータ名は誤拒否しない' },
     @{ Url = 'https://user@m365.cloud.microsoft/home'; Expected = $false; Label = 'UserInfo 付き拒否' },
     @{ Url = 'https://m365.cloud.microsoft:8443/home'; Expected = $false; Label = '非標準ポート拒否' }
 )
@@ -127,16 +134,33 @@ try {
     [System.IO.File]::WriteAllText($uPath, '{"copilotFirstActivityTimeoutMs":12000}', (New-Object System.Text.UTF8Encoding($true)))
     $sUser = Read-YakuSettings -Root $tmpSetRoot
     Assert-Yaku2612 ([int]$sUser.copilotFirstActivityTimeoutMs -eq 12000) 'X91-03: 利用者が明示設定した copilotFirstActivityTimeoutMs=12000 を維持' ("actual=$($sUser.copilotFirstActivityTimeoutMs)")
+    # R2-05: 読み取り専用の設定ファイルで移行が走っても .invalid へ退避されず 45000 で動作する
+    [System.IO.File]::WriteAllText($uPath, '{"copilotFirstActivityTimeoutMs":10000,"copilot_model":"custom"}', (New-Object System.Text.UTF8Encoding($true)))
+    [System.IO.File]::SetAttributes($uPath, [System.IO.FileAttributes]::ReadOnly)
+    try {
+        $sReadOnly = Read-YakuSettings -Root $tmpSetRoot
+        $invalidBaks = @(Get-ChildItem -LiteralPath $uDir -Filter '*.invalid-*.bak' -ErrorAction SilentlyContinue)
+        $stillExists = Test-Path -LiteralPath $uPath -PathType Leaf
+        $rawAfterRo = if ($stillExists) { Get-Content -LiteralPath $uPath -Raw -Encoding UTF8 } else { '' }
+        Assert-Yaku2612 ([int]$sReadOnly.copilotFirstActivityTimeoutMs -eq 45000 -and [string]$sReadOnly.copilot_model -eq 'custom' -and $stillExists -and $invalidBaks.Count -eq 0 -and $rawAfterRo.Contains('10000')) 'R2-05: 読み取り専用設定ファイルは .invalid 退避されず合成済み 45000 で動作する' ("timeout=$($sReadOnly.copilotFirstActivityTimeoutMs) model=$($sReadOnly.copilot_model) exists=$stillExists baks=$($invalidBaks.Count)")
+    } finally {
+        if (Test-Path -LiteralPath $uPath -PathType Leaf) {
+            try { [System.IO.File]::SetAttributes($uPath, [System.IO.FileAttributes]::Normal) } catch {}
+        }
+    }
 } finally {
     if ([string]::IsNullOrEmpty($prevDataDir)) { Remove-Item Env:YAKULINGO_DATA_DIR -ErrorAction SilentlyContinue } else { $env:YAKULINGO_DATA_DIR = $prevDataDir }
     if (Test-Path -LiteralPath $tmpSetRoot) { Remove-Item -LiteralPath $tmpSetRoot -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $tmpDataDir) { Remove-Item -LiteralPath $tmpDataDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
-# A5: FileTranslation.ps1 の拒否先行検知 (C91-07) と RESPONSE_END_MARKER_MISSING 分割再試行条件 (C91-06 #5, X91-08, X91-12)
+# A5: FileTranslation.ps1 の拒否先行検知 (C91-07, R2-08) と RESPONSE_END_MARKER_MISSING 分割再試行条件 (C91-06 #5, X91-08, X91-12)
 $refusalErr = ''
 try { $null = Parse-YakuNumberedBatchResponse -Raw '申し訳ございませんが対応できません。' -ExpectedIds @(1) -RequestId '0123456789abcdef0123456789abcdef' } catch { $refusalErr = $_.Exception.Message }
-Assert-Yaku2612 ($refusalErr -match '^COPILOT_REFUSAL_OR_LOGIN:') '終端マーカーなしの拒否文が COPILOT_REFUSAL_OR_LOGIN として検知される' $refusalErr
+Assert-Yaku2612 ($refusalErr -match '^COPILOT_REFUSAL:') 'R2-08: 終端マーカーなしの純粋な拒否文が COPILOT_REFUSAL として検知される（ログイン切れ扱いしない）' $refusalErr
+$loginPromptErr = ''
+try { $null = Parse-YakuNumberedBatchResponse -Raw 'セッションの有効期限が切れました。ログインしてください。' -ExpectedIds @(1) -RequestId '0123456789abcdef0123456789abcdef' } catch { $loginPromptErr = $_.Exception.Message }
+Assert-Yaku2612 ($loginPromptErr -match '^COPILOT_REFUSAL_OR_LOGIN:') 'R2-08: ログイン要求文は従来どおり COPILOT_REFUSAL_OR_LOGIN として検知される' $loginPromptErr
 
 $a5TmpDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ('YakuLingo-a5data-' + [guid]::NewGuid().ToString('N'))
 $a5PrevDataDir = $env:YAKULINGO_DATA_DIR
@@ -572,6 +596,44 @@ $clickRecorder
 </form>
 </body></html>
 "@
+    'stop_with_esc.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+    <button type="button" aria-label="応答を停止 (Esc)" style="width:60px;height:32px;">停止</button>
+  </div>
+</main>
+</body></html>
+"@
+    'identity_verify_dialog.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<div role="dialog" aria-label="Verify your identity" style="width:320px;height:200px;">
+  <p>本人確認してください。Authenticator で承認してください。</p>
+  <button type="button" aria-label="閉じる" onclick="this.closest('[role=dialog]').remove()">閉じる</button>
+</div>
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
+    'unclassified_dialog.html' = @"
+<!doctype html><html><head><meta charset="utf-8"><title>Microsoft Copilot</title></head><body>
+$clickRecorder
+<div role="dialog" aria-label="確認" style="width:320px;height:200px;">
+  <p>この操作を続行してもよろしいですか？</p>
+  <button type="button" aria-label="閉じる" onclick="this.closest('[role=dialog]').remove()">閉じる</button>
+</div>
+<main>
+  <div class="fai-BebopLiteChatInput__inputWrapper">
+    <div id="m365-chat-editor-target-element" contenteditable="true" role="textbox" style="width:400px;height:40px;"></div>
+  </div>
+</main>
+</body></html>
+"@
 }
 
 foreach ($k in $fixtures.Keys) {
@@ -707,6 +769,11 @@ try {
     $genStopClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
     Assert-Yaku2612 ($genStop.found -eq '停止' -and $genStop.strictFound -eq $false -and $genStop.clickOk -eq $false -and $genStopClicks -eq '[]') 'DOM B6b (X91-01): コンポーザー内の汎用「停止」は生成中検知するが自動クリックは STOP_SELECTORS 厳密候補のみ' ("found=$($genStop.found) strict=$($genStop.strictFound) clicks=$genStopClicks")
 
+    # R2-07: 停止ラベル末尾の (Esc) 付記を許容
+    Open-FixturePage 'stop_with_esc.html'
+    $escStop = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'const s = YakuCopilotDom.findStopButton(); return s ? s.label : null;') -TimeoutSeconds 10
+    Assert-Yaku2612 ($escStop -eq '応答を停止 (Esc)') 'DOM B6b (R2-07): 停止ラベル末尾の (Esc) 付記を許容する' ("found=$escStop")
+
     # B6c (X91-07): 素の「分析」「推論」「Thinking」・ボタン内テキスト・遠方 aria-busy/progressbar で thinkingInfo が誤爆しない
     Open-FixturePage 'thinking_false_positive.html'
     $thinkFp = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.thinkingInfo();') -TimeoutSeconds 10
@@ -752,6 +819,26 @@ try {
     $noticeClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
     $noticeClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
     Assert-Yaku2612 ($noticeClose.ok -eq $true -and $noticeClose.reason -eq 'blocking-dialog-closed' -and $noticeClicks -eq '["閉じる"]') 'DOM B9b (X91-05): お知らせ系ダイアログは厳密完全一致（閉じる）で安全クローズし送信を押さない' ("reason=$($noticeClose.reason) clicks=$noticeClicks")
+
+    # B9c (R2-04): 本人確認/Verify/Authenticator 系はセキュリティ確認扱いで自動操作しない／未分類ダイアログは閉じずに WARN で続行
+    Open-FixturePage 'identity_verify_dialog.html'
+    $idDlg = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.blockingDialogInfo();') -TimeoutSeconds 10
+    $idClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
+    $idClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    $idStatePs = Invoke-PatchedUrlEval -Body 'return YakuCopilotDom.state();' -MockUrl 'https://m365.cloud.microsoft/home'
+    $idPsErr = ''
+    try { $null = Close-YakuCopilotBlockingDialog -Page $page -State $idStatePs -Stage 'test-id-dlg' } catch { $idPsErr = $_.Exception.Message }
+    Assert-Yaku2612 ($idDlg.securityCheckLike -eq $true -and $idClose.ok -eq $false -and $idClose.reason -eq 'security-check-dialog-not-auto-closed' -and $idClicks -eq '[]' -and $idPsErr -match '^COPILOT_SECURITY_CHECK:') 'DOM B9c (R2-04): 本人確認/Verify/Authenticator ダイアログはセキュリティ確認扱いで自動操作せず停止' ("reason=$($idClose.reason) clicks=$idClicks err=$idPsErr")
+
+    Open-FixturePage 'unclassified_dialog.html'
+    $unDlg = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return YakuCopilotDom.blockingDialogInfo();') -TimeoutSeconds 10
+    $unClose = Invoke-YakuCdpEval -Page $page -Expression (New-YakuCopilotDomExpression -Body 'return await YakuCopilotDom.closeBlockingDialog();') -TimeoutSeconds 10
+    $unClicks = Invoke-YakuCdpEval -Page $page -Expression 'JSON.stringify(window.__clicks)' -TimeoutSeconds 5
+    $unStatePs = Invoke-PatchedUrlEval -Body 'return YakuCopilotDom.state();' -MockUrl 'https://m365.cloud.microsoft/home'
+    $unPsThrew = $false
+    $unAfterPs = $null
+    try { $unAfterPs = Close-YakuCopilotBlockingDialog -Page $page -State $unStatePs -Stage 'test-unclassified-dlg' } catch { $unPsThrew = $true }
+    Assert-Yaku2612 ($unDlg.securityCheckLike -eq $false -and $unDlg.loginLike -eq $false -and $unDlg.surveyLike -eq $false -and $unDlg.announcementLike -eq $false -and $unClose.ok -eq $false -and $unClose.reason -eq 'unclassified-dialog-not-auto-closed' -and $unClicks -eq '[]' -and -not $unPsThrew -and $unAfterPs.blockingDialogCloseFailed -eq $true) 'DOM B9c (R2-04): 未分類ダイアログは自動クローズせずクリック0回・WARNで続行する' ("reason=$($unClose.reason) clicks=$unClicks threw=$unPsThrew")
 
     # B10: サインイン判定の分離（信頼オリジン上での実質検査＋ソフト判定 10 秒持続）(X91-06, X91-12)
     Open-FixturePage 'login_hydration.html'
