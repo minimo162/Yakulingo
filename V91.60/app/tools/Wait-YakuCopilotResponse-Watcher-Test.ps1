@@ -15,6 +15,9 @@ $fileTranslationSource = Get-Content -LiteralPath (Join-Path $root 'src\FileTran
 $buildId = (Get-Content -LiteralPath (Join-Path $root 'config\build.txt') -Raw -Encoding UTF8).Trim()
 $freshGateStart = $source.IndexOf('$freshTimeout =')
 $fillStart = $source.IndexOf('$fillResult = ConvertTo-YakuCdpResultObject -Value (Invoke-YakuCopilotFillPrompt')
+$silentConfirmStart = $source.IndexOf('function Invoke-YakuCopilotSilentStartConfirmation')
+$silentConfirmEnd = if ($silentConfirmStart -ge 0) { $source.IndexOf("`nfunction ", $silentConfirmStart + 10) } else { -1 }
+$silentConfirmSource = if ($silentConfirmStart -ge 0 -and $silentConfirmEnd -gt $silentConfirmStart) { $source.Substring($silentConfirmStart, $silentConfirmEnd - $silentConfirmStart) } else { '' }
 $preFillGateSource = if ($freshGateStart -ge 0 -and $fillStart -gt $freshGateStart) { $source.Substring($freshGateStart, $fillStart - $freshGateStart) } else { '' }
 
 function Assert-YakuWatcherSource {
@@ -44,20 +47,21 @@ Assert-YakuWatcherSource -Condition ($source.Contains('switcherWaitedMs += 500')
 Assert-YakuWatcherSource -Condition $source.Contains('const thinkingInfo = () =>') -Message 'thinking/status text must count as first Copilot activity'
 Assert-YakuWatcherSource -Condition ($source.Contains('[data-testid="loading-message"]') -and $source.Contains('情報を整理')) -Message 'current Copilot loading message must count as thinking activity'
 Assert-YakuWatcherSource -Condition ($source.Contains('|| busy)') -and $source.Contains("kind:'stop-button-visible'")) -Message 'a visible stop button must count as first Copilot activity'
-Assert-YakuWatcherSource -Condition $source.Contains('[int]$FirstActivityTimeoutMs = 10000') -Message 'silent-start detection must retain the ten-second default and remain configurable'
+Assert-YakuWatcherSource -Condition ($source.Contains('[int]$FirstActivityTimeoutMs = 45000') -and $source.Contains('[Math]::Max(5000, [Math]::Min(180000, $FirstActivityTimeoutMs))') -and $source.Contains('$firstActivityTimeoutMs = 45000') -and $source.Contains('[int]$Settings.copilotFirstActivityTimeoutMs')) -Message 'silent-start detection must use the 45-second default (2026-12 reasoning panel), clamp to 5-180 seconds, and remain configurable'
 Assert-YakuWatcherSource -Condition $source.Contains('$silentConfirmMs = 2000') -Message 'silent-start detection must use a two-second confirmation window'
 Assert-YakuWatcherSource -Condition $source.Contains('Invoke-YakuCopilotSilentStartConfirmation') -Message 'silent start must be confirmed before stop is attempted'
 Assert-YakuWatcherSource -Condition ($source.Contains("`$silentReason = if (`$misdetected) { 'silent-start-timeout-but-generating' } else { 'silent-start-timeout' }") -and $source.Contains('reason = $silentReason')) -Message 'confirmed silence must return the dedicated watcher reason'
-Assert-YakuWatcherSource -Condition ($source.Contains('silent-start-timeout-but-generating') -and $source.Contains('misdetected:true')) -Message 'a stop-button race must be logged as a misdetected silent start'
+Assert-YakuWatcherSource -Condition ($silentConfirmSource.Length -gt 0 -and $silentConfirmSource.Contains('const stopNow = YakuCopilotDom.findStopButton ? YakuCopilotDom.findStopButton() : null;') -and $silentConfirmSource.Contains("activity:{ active:true, kind:'stop-button-visible'") -and $silentConfirmSource.Contains('silent:true, misdetected:false') -and -not $silentConfirmSource.Contains('misdetected:true')) -Message 'a visible stop button during silent confirmation must be treated as generating (not silent), never as a misdetected silent start'
 Assert-YakuWatcherSource -Condition $source.Contains("errorCode = 'COPILOT_SILENT_START_TIMEOUT'") -Message 'confirmed silence must return a retryable error code'
-Assert-YakuWatcherSource -Condition $source.Contains('stopResult = await YakuCopilotDom.clickStopButton();') -Message 'confirmed silence must stop Copilot before retry'
+Assert-YakuWatcherSource -Condition ($silentConfirmSource.Length -gt 0 -and -not $silentConfirmSource.Contains('clickStopButton') -and $silentConfirmSource.Contains('stopResult:null')) -Message 'silent confirmation must never click the stop button (2026-12: stopping a slow reasoning turn loses the answer)'
+Assert-YakuWatcherSource -Condition $source.Contains('stopResult = await YakuCopilotDom.clickStopButton();') -Message 'a complete answer still being decorated may be stopped after it is captured'
 Assert-YakuWatcherSource -Condition $source.Contains('[int]$TimeoutMs = 6000') -Message 'send establishment must allow normal Copilot UI latency'
 Assert-YakuWatcherSource -Condition $source.Contains('sendButtonMissingSamples >= 3') -Message 'send-button transition must be stable across multiple polls'
 Assert-YakuWatcherSource -Condition $source.Contains("reason = 'full-prompt-still-present-and-send-button-ready'") -Message 'send retry must require the complete prompt and a verified send button'
 Assert-YakuWatcherSource -Condition ($source.Contains('synthetic-click-send-button') -and $source.Contains('native-mouse-click-send-button-stage2')) -Message 'synthetic and trusted native send stages must be diagnosable'
 Assert-YakuWatcherSource -Condition $source.Contains('retryAttempted = [bool]$retryAttempted') -Message 'send result must expose whether a retry occurred'
 Assert-YakuWatcherSource -Condition ($source.Contains('guarded-enter-send-stage3') -and $source.Contains('guarded-enter-inserted-newline-rolled-back')) -Message 'guarded Enter fallback must roll back an inserted newline'
-Assert-YakuWatcherSource -Condition ($buildId -eq 'V91.4' -and $runtimeSource.Contains('config\build.txt') -and -not $runtimeSource.Contains("return 'V91.2-20260717'")) -Message 'build ID must come from config/build.txt'
+Assert-YakuWatcherSource -Condition ($buildId -match '^V\d+(\.\d+)+$' -and $runtimeSource.Contains('config\build.txt') -and -not $runtimeSource.Contains("return 'V91.2-20260717'")) -Message 'build ID must come from config/build.txt'
 Assert-YakuWatcherSource -Condition ($source.Contains("Add-Member -NotePropertyName ok -NotePropertyValue `$true -Force") -and $source.Contains("`$normalized['ok'] = `$true") -and $source.Contains("-Name 'ok' -Default `$true")) -Message 'successful state results without an ok property must normalize and remain trusted'
 Assert-YakuWatcherSource -Condition ($source.Contains('\{translation for item') -and $source.Contains('Output format\s*:')) -Message 'current file-prompt placeholders must be rejected as prompt echoes'
 Assert-YakuWatcherSource -Condition (-not $source.Contains("completedBy:'stable-not-busy'") -and -not $source.Contains("completedBy:'stopped-with-output'")) -Message 'incomplete stable/stopped output must not be accepted'
