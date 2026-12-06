@@ -79,7 +79,12 @@ function Get-YakuDiagnosticsLevel {
 }
 
 function Get-YakuApprovedCopilotUrls {
-    return @('https://m365.cloud.microsoft/chat/')
+    return @(
+        'https://m365.cloud.microsoft/chat/',
+        'https://m365.cloud.microsoft/home',
+        'https://copilot.cloud.microsoft/chat/',
+        'https://copilot.cloud.microsoft/home'
+    )
 }
 
 function Get-YakuSettingsSchema {
@@ -104,7 +109,7 @@ function Get-YakuSettingsSchema {
         copilot_url                       = @{ Type='enum'; Default='https://m365.cloud.microsoft/chat/'; Values=(Get-YakuApprovedCopilotUrls) }
         copilot_model                     = @{ Type='string'; Default='GPT:latest,自動'; MaxLength=300 }
         copilot_cdp_socket_cache_enabled  = @{ Type='bool'; Default=$true }
-        copilotFirstActivityTimeoutMs     = @{ Type='int';  Default=10000; Min=5000; Max=120000 }
+        copilotFirstActivityTimeoutMs     = @{ Type='int';  Default=45000; Min=5000; Max=180000 }
         copilotAnswerRatioText            = @{ Type='double'; Default=4.0; Min=0.1; Max=20.0 }
         copilotAnswerBaseText             = @{ Type='double'; Default=150.0; Min=0.0; Max=10000.0 }
         copilotAnswerRatioFile            = @{ Type='double'; Default=1.7; Min=0.1; Max=10.0 }
@@ -386,6 +391,17 @@ function Convert-YakuSettingsFormToHtml {
     $diagMinimalSelected = if ($diagnosticsLevel -eq 'minimal') { 'selected' } else { '' }
     $diagStandardSelected = if ($diagnosticsLevel -eq 'standard') { 'selected' } else { '' }
     $diagFullSelected = if ($diagnosticsLevel -eq 'full') { 'selected' } else { '' }
+    $currentCopilotUrl = [string]$Settings.copilot_url
+    $copilotUrlOptions = @(
+        @{ Url = 'https://m365.cloud.microsoft/chat/'; Label = 'Microsoft 365 Copilot (m365.cloud.microsoft/chat)' },
+        @{ Url = 'https://m365.cloud.microsoft/home'; Label = 'Microsoft 365 Copilot (m365.cloud.microsoft/home)' },
+        @{ Url = 'https://copilot.cloud.microsoft/chat/'; Label = 'Microsoft 365 Copilot (copilot.cloud.microsoft/chat)' },
+        @{ Url = 'https://copilot.cloud.microsoft/home'; Label = 'Microsoft 365 Copilot (copilot.cloud.microsoft/home)' }
+    ) | ForEach-Object {
+        $sel = if ([string]::Equals($currentCopilotUrl, [string]$_.Url, [System.StringComparison]::OrdinalIgnoreCase)) { ' selected' } else { '' }
+        "<option value='$(ConvertTo-YakuHtml $_.Url)'$sel>$(ConvertTo-YakuHtml $_.Label)</option>"
+    }
+    $copilotUrlOptionsHtml = ($copilotUrlOptions -join '')
     return @"
 <form class='settings-grid' data-yaku-json-post='/api/settings' data-yaku-target='#settings-result' data-yaku-settings-form='true' data-yaku-dirty='false' data-yaku-saved-diagnostics='$diagnosticsValue'>
   <input type='hidden' name='browser_display_mode' value='foreground'>
@@ -411,7 +427,7 @@ function Convert-YakuSettingsFormToHtml {
   <details class='settings-advanced'>
   <summary>詳細設定（通常は変更不要。Edgeのポート・ウィンドウサイズは次回起動から反映）</summary>
   <div class='settings-grid'>
-  <label>Copilot接続先 <select name='copilot_url'><option value='https://m365.cloud.microsoft/chat/' selected>Microsoft 365 Copilot</option></select></label>
+  <label>Copilot接続先 <select name='copilot_url'>$copilotUrlOptionsHtml</select></label>
   <label>Copilotモデル優先度(カンマ区切り・上から順に試行、GPT:latest=最新GPTを自動選択、空欄=変更しない) <input name='copilot_model' value='$(ConvertTo-YakuHtml $Settings.copilot_model)' placeholder='GPT:latest,自動'></label>
   <label>Edgeウィンドウサイズ（幅,高さ／noneで無効） <input name='edge_window_size' value='$(ConvertTo-YakuHtml $Settings.edge_window_size)' placeholder='1280,900'></label>
   <label>Edge CDPポート <input type='number' min='1024' max='65535' name='edge_debug_port' value='$(ConvertTo-YakuHtml $Settings.edge_debug_port)'></label>

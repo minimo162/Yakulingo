@@ -52,14 +52,31 @@ function Get-YakuCdpPort {
 
 function Get-YakuCopilotUrl {
     param([AllowNull()]$Settings)
-    $approved = 'https://m365.cloud.microsoft/chat/'
-    $url = $approved
+    $defaultUrl = 'https://m365.cloud.microsoft/chat/'
+    $approved = if (Get-Command Get-YakuApprovedCopilotUrls -ErrorAction SilentlyContinue) {
+        @(Get-YakuApprovedCopilotUrls)
+    } else {
+        @(
+            'https://m365.cloud.microsoft/chat/',
+            'https://m365.cloud.microsoft/home',
+            'https://copilot.cloud.microsoft/chat/',
+            'https://copilot.cloud.microsoft/home'
+        )
+    }
+    $url = $defaultUrl
     try {
         if ($Settings -and ($Settings.PSObject.Properties.Name -contains 'copilot_url') -and -not [string]::IsNullOrWhiteSpace([string]$Settings.copilot_url)) {
             $url = [string]$Settings.copilot_url
         }
-    } catch { $url = $approved }
-    if (-not [string]::Equals($url, $approved, [System.StringComparison]::OrdinalIgnoreCase)) {
+    } catch { $url = $defaultUrl }
+    $matched = $false
+    foreach ($allowed in $approved) {
+        if ([string]::Equals($url, [string]$allowed, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $matched = $true
+            break
+        }
+    }
+    if (-not $matched) {
         throw 'Copilot接続先が承認済みURLではありません。'
     }
     return $url
@@ -107,7 +124,7 @@ function Get-YakuEdgeLaunchSpec {
     $quotedUrl = '"' + $Url.Replace('"','\"') + '"'
     $window = ConvertTo-YakuEdgeWindowSize -Value $WindowSize
     $windowArgument = if ($window.Enabled) { " --window-size=$($window.Width),$($window.Height)" } else { '' }
-    $arguments = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1 --user-data-dir=$quotedProfile --no-first-run --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,msEdgeTranslate$windowArgument $quotedUrl"
+    $arguments = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1 --user-data-dir=$quotedProfile --no-first-run --no-default-browser-check --hide-crash-restore-bubble --disable-session-crashed-bubble --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,msEdgeTranslate$windowArgument $quotedUrl"
     return [pscustomobject]@{ EdgePath=$edge; UserDataDir=$userData; Arguments=$arguments; Port=$Port; Url=$Url; WindowSize=$window }
 }
 
