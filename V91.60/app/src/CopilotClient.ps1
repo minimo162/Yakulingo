@@ -549,6 +549,7 @@ function Show-YakuEdgeWindow {
 
 function Invoke-YakuEdgeWindowNormalizationOnce {
     param([Parameter(Mandatory=$true)]$Page, [Parameter(Mandatory=$true)][int]$Port)
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'live') { return }
     $pending = $script:YakuEdgeNeedsWindowNormalization
     if (-not $pending -or [int]$pending.Port -ne $Port) { return }
     # Consume before issuing CDP commands: startup normalization is intentionally
@@ -709,7 +710,7 @@ function Start-YakuCopilotEdge {
     )
 
     $configuredPort = [int]$Port
-    $userData = Join-Path (Get-YakuDataDir) 'edge-profile'
+    $userData = Get-YakuEdgeProfileDir
     $errors = New-Object System.Collections.Generic.List[string]
     foreach ($candidatePort in @(Get-YakuCdpPortCandidates -ConfiguredPort $configuredPort -UserDataDir $userData)) {
         $launch = $null
@@ -1350,6 +1351,7 @@ function Invoke-YakuCdpEval {
 
 function Invoke-YakuCdpBringToFront {
     param([Parameter(Mandatory=$true)]$Page)
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'live') { return }
     try { $null = Invoke-YakuCdpMethod -WebSocketUrl (Get-YakuCdpWebSocketUrl -Page $Page) -Method 'Page.bringToFront' -Params @{} -TimeoutSeconds 5 } catch {}
 }
 
@@ -4525,8 +4527,9 @@ function Invoke-YakuMockCopilotPrompt {
     if ($contractMatch.Success -and $Prompt -match 'Reply in this exact plain-text contract' -and $Prompt -match 'FULL_TEXT:' -and $Prompt -match 'BRIEF_TEXT:') {
         return "FULL_TEXT:`nYAKULINGO_OK`nBRIEF_TEXT:`nYAKULINGO_OK`n$endMarker"
     }
-    if ($Prompt -match '===INPUT_TEXT===|SOURCE_ITEMS_BEGIN') {
-        $m = [regex]::Match($Prompt, '(?s)(?:===INPUT_TEXT===|SOURCE_ITEMS_BEGIN)\s*(.*?)\s*(?:===END_INPUT_TEXT===|SOURCE_ITEMS_END)')
+    if ($Prompt -match '===INPUT_TEXT(?::[a-fA-F0-9]{32})?===|SOURCE_ITEMS_BEGIN') {
+        $m = [regex]::Match($Prompt, '(?ms)^===INPUT_TEXT(?<scope>:[a-fA-F0-9]{32}|)===\r?\n(.*?)\r?\n===END_INPUT_TEXT\k<scope>===\s*$')
+        if (!$m.Success) { $m = [regex]::Match($Prompt, '(?s)SOURCE_ITEMS_BEGIN\s*(.*?)\s*SOURCE_ITEMS_END') }
         $section = if ($m.Success) { [string]$m.Groups[1].Value } else { [string]$Prompt }
         $items = New-Object System.Collections.Generic.List[object]
         $currentId = $null
@@ -4551,7 +4554,7 @@ function Invoke-YakuMockCopilotPrompt {
             $idValue = if ($null -ne $currentId) { [int]$currentId } else { [int]$currentNumber }
             $items.Add([pscustomobject]@{ Id=$idValue; HasId=($null -ne $currentId); Number=[int]$currentNumber; Text=(($buf.ToArray()) -join "`n").Trim() }) | Out-Null
         }
-        $toEn = ($Prompt -match 'Japanese to concise natural business English|Japanese to English')
+        $toEn = ($Prompt -match 'Japanese to concise natural business English|Japanese to English|from Japanese to English')
         $prefix = if ($toEn) { '[EN] ' } else { '[JP] ' }
         $out = New-Object System.Collections.Generic.List[string]
         foreach ($item in @($items.ToArray())) {
@@ -5360,6 +5363,25 @@ function Invoke-YakuCopilotPrompt {
 
     # Keep the prompt's random contract ID intact and pass it to the watcher so a
     # different request's response can never satisfy this request.
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'live') {
+        if ($Prompt -match '(?i)(https?://|[\w.%+-]+@[\w.-]+\.[a-z]{2,}|[a-z]:[\\/]|[\w.-]+\.(?:sharepoint|onmicrosoft)\.com)') {
+            throw 'VERIFY_LIVE_PAYLOAD_REJECTED'
+        }
+        # Reserve a send before the browser can interact with the composer.
+        # CreateNew also bounds retries across worker runspaces.
+        $reserved = $false
+        foreach ($slot in 1,2) {
+            try {
+                $budget = [IO.File]::Open((Join-Path $env:YAKULINGO_VERIFY_ROOT "live-send-$slot"),'CreateNew','Write','None')
+                $budget.Dispose()
+                $reserved = $true
+                break
+            } catch [IO.IOException] {
+                if (!(Test-Path -LiteralPath (Join-Path $env:YAKULINGO_VERIFY_ROOT "live-send-$slot"))) { throw }
+            }
+        }
+        if (!$reserved) { throw 'VERIFY_LIVE_SEND_BUDGET_EXHAUSTED' }
+    }
     $promptWithId = $Prompt
     $state = ConvertTo-YakuCdpResultObject -Value $state -Context 'Invoke-YakuCopilotPrompt:baseline-state'
     Write-YakuLog "Copilot baseline state: $(Get-YakuCopilotStateSummary -State $state)" 'DEBUG'

@@ -1469,22 +1469,33 @@ function Invoke-V92T8 {
     $zip = Join-Path $t8 'V92.00.zip'
     $pkg = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'V92.00\app\tools\New-YakuPackage.ps1') -SourceRoot (Join-Path $repo 'V92.00') -BuildId 'V92.00' -OutputPath $zip 2>&1
     Assert-V92 'T8' 'New-YakuPackage.ps1 → Test-YakuPackage.ps1（BOM・ASCII・SHA-256・未記載 0・機密ドメイン 0）が PASS' (($pkg -join "`n") -match 'PASS: build=V92\.00') (($pkg | Select-Object -Last 2) -join ' ')
-    $upload = Join-Path $t8 'upload'
-    $up = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'New-YakuUploadFolder.ps1') -SourceRoot $repo -Destination $upload -Versions 'V92.00' 2>&1
-    $manifest = Join-Path $upload 'V92.00\manifest.json'
-    Assert-V92 'T8' 'New-YakuUploadFolder.ps1（無改修）がアップロード用フォルダと manifest.json を生成' ((Test-Path $manifest) -and (Test-Path (Join-Path $upload 'current.txt'))) (($up | Select-Object -Last 3) -join ' ')
-    $local = Join-Path $t8 'local'
-    $bs = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $upload 'bootstrap.ps1') -SharedRoot $upload -LocalRoot $local -NoLaunch 2>&1
-    $installed = @(Get-ChildItem -LiteralPath (Join-Path $local 'versions') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'V92.00-*' })
-    $marker = if ($installed.Count -gt 0) { Read-YakuJsonFile -Path (Join-Path $installed[0].FullName '.installed') } else { $null }
-    Assert-V92 'T8' 'bootstrap.ps1 -NoLaunch（無改修）が manifest 全件 SHA-256 検証を通過してローカル導入' ($installed.Count -eq 1 -and $null -ne $marker -and [string]$marker.build_id -eq 'V92.00' -and (Test-Path (Join-Path $installed[0].FullName 'app\Start-YakuLingo.ps1'))) (($bs | Select-Object -Last 3) -join ' ')
-    $m = Read-YakuJsonFile -Path $manifest
-    $listed = @{}; foreach ($x in @($m.files)) { $listed[[string]$x.path] = $true }
-    $base = (Resolve-Path (Join-Path $upload 'V92.00')).Path
-    $unlisted = @(Get-ChildItem -LiteralPath $base -Recurse -File | ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\', '/') } | Where-Object { $_ -ne 'manifest.json' -and -not $listed.ContainsKey($_) })
-    Assert-V92 'T8' 'manifest.json 未記載ファイル 0 件・build_id=V92.00' ($unlisted.Count -eq 0 -and [string]$m.build_id -eq 'V92.00') ($unlisted -join ', ')
-    $leaks = @(Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.json', '.txt', '.cs', '.cmd', '.vbs', '.html', '.js', '.css', '.csv', '.tsv' -and $_.Name -notin @('Invoke-V92Tests.ps1', 'Test-YakuPackage.ps1') } | Where-Object { [IO.File]::ReadAllText($_.FullName) -match '(?i)[a-z0-9-]+\.sharepoint\.com|client_secret|AccountKey=|password\s*[:=]\s*[''"][^''"]{4,}|C:\\Users\\[A-Za-z0-9._-]+\\' })
-    Assert-V92 'T8' '実テナント URL（*.sharepoint.com 等）・認証情報・個人フォルダ（C:\Users\<名前>\）の直書き 0 件' ($leaks.Count -eq 0) (($leaks | ForEach-Object { $_.Name }) -join ', ')
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $uploadTemp = [IO.Path]::GetFullPath((Join-Path $tempRoot ('verify-run-' + [guid]::NewGuid().ToString('N'))))
+    if ([IO.Path]::GetDirectoryName($uploadTemp) -ne $tempRoot.TrimEnd('\','/')) {
+        throw 'T8 verification output must be under TEMP.'
+    }
+    try {
+        $upload = Join-Path $uploadTemp 'upload'
+        $up = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'New-YakuUploadFolder.ps1') -SourceRoot $repo -Destination $upload -Versions 'V92.00' -SkipEvidenceGate 2>&1
+        $manifest = Join-Path $upload 'V92.00\manifest.json'
+        Assert-V92 'T8' 'New-YakuUploadFolder.ps1がアップロード用フォルダと manifest.json を生成' ((Test-Path $manifest) -and (Test-Path (Join-Path $upload 'current.txt'))) (($up | Select-Object -Last 3) -join ' ')
+        $local = Join-Path $t8 'local'
+        $bs = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $upload 'bootstrap.ps1') -SharedRoot $upload -LocalRoot $local -NoLaunch 2>&1
+        $installed = @(Get-ChildItem -LiteralPath (Join-Path $local 'versions') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'V92.00-*' })
+        $marker = if ($installed.Count -gt 0) { Read-YakuJsonFile -Path (Join-Path $installed[0].FullName '.installed') } else { $null }
+        Assert-V92 'T8' 'bootstrap.ps1 -NoLaunch（無改修）が manifest 全件 SHA-256 検証を通過してローカル導入' ($installed.Count -eq 1 -and $null -ne $marker -and [string]$marker.build_id -eq 'V92.00' -and (Test-Path (Join-Path $installed[0].FullName 'app\Start-YakuLingo.ps1'))) (($bs | Select-Object -Last 3) -join ' ')
+        $m = Read-YakuJsonFile -Path $manifest
+        $listed = @{}; foreach ($x in @($m.files)) { $listed[[string]$x.path] = $true }
+        $base = (Resolve-Path (Join-Path $upload 'V92.00')).Path
+        $unlisted = @(Get-ChildItem -LiteralPath $base -Recurse -File | ForEach-Object { $_.FullName.Substring($base.Length + 1).Replace('\', '/') } | Where-Object { $_ -ne 'manifest.json' -and -not $listed.ContainsKey($_) })
+        Assert-V92 'T8' 'manifest.json 未記載ファイル 0 件・build_id=V92.00' ($unlisted.Count -eq 0 -and [string]$m.build_id -eq 'V92.00') ($unlisted -join ', ')
+        $leaks = @(Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.json', '.txt', '.cs', '.cmd', '.vbs', '.html', '.js', '.css', '.csv', '.tsv' -and $_.Name -notin @('Invoke-V92Tests.ps1', 'Test-YakuPackage.ps1') } | Where-Object { [IO.File]::ReadAllText($_.FullName) -match '(?i)[a-z0-9-]+\.sharepoint\.com|client_secret|AccountKey=|password\s*[:=]\s*[''"][^''"]{4,}|C:\\Users\\[A-Za-z0-9._-]+\\' })
+        Assert-V92 'T8' '実テナント URL（*.sharepoint.com 等）・認証情報・個人フォルダ（C:\Users\<名前>\）の直書き 0 件' ($leaks.Count -eq 0) (($leaks | ForEach-Object { $_.Name }) -join ', ')
+    } finally {
+        if (Test-Path -LiteralPath $uploadTemp) {
+            Remove-Item -LiteralPath $uploadTemp -Recurse -Force
+        }
+    }
 }
 
 # ======================================================================== ゲート③（Carbon high 監査）回帰テスト

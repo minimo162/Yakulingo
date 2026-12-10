@@ -4294,7 +4294,11 @@ function Get-YakuOpenXmlFileInfo {
             }
             $sample = ($texts.ToArray() -join "`n")
         }
-        $direction = if (Get-Command Get-YakuDirection -ErrorAction SilentlyContinue) { Get-YakuDirection -Text $sample } else { 'to_en' }
+        # Some valid workbooks store strings inline and omit sharedStrings.xml.
+        # Use the normal default when there is no text sample for detection.
+        $direction = if ($sample.Trim() -and (Get-Command Get-YakuDirection -ErrorAction SilentlyContinue)) {
+            Get-YakuDirection -Text $sample
+        } else { 'to_en' }
         $sheets = @($snapshot.SheetNames | ForEach-Object { [pscustomobject]@{ Name=[string]$_; UsedRange='-'; ShapeCount=0; ChartCount=0 } })
         return [pscustomobject]@{
             Kind='excel'; Name=[System.IO.Path]::GetFileName($Path); FileName=[System.IO.Path]::GetFileName($Path)
@@ -4332,6 +4336,53 @@ function Test-YakuOpenXmlCellLooksTranslatedConstant {
         if ($null -ne $archive) { try { $archive.Dispose() } catch {} }
     }
     return $false
+}
+
+function Remove-YakuWorkbookAbsolutePath {
+    param([Parameter(Mandatory=$true)][string]$Path)
+
+    # Edit only Excel's saved workbook-location metadata in the unpublished candidate.
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::Open($Path, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $entry = $archive.GetEntry('xl/workbook.xml')
+        if ($null -eq $entry) { throw 'OUTPUT_VALIDATION_WORKBOOK: xl/workbook.xml is missing.' }
+        $document = [System.Xml.XmlDocument]::new()
+        $document.PreserveWhitespace = $true
+        $document.XmlResolver = $null
+        $settings = [System.Xml.XmlReaderSettings]::new()
+        $stream = $entry.Open()
+        try {
+            $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+            try { $document.Load($reader) } finally { $reader.Dispose() }
+
+            $namespaces = [System.Xml.XmlNamespaceManager]::new($document.NameTable)
+            $namespaces.AddNamespace('ac', 'http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac')
+            $namespaces.AddNamespace('mc', 'http://schemas.openxmlformats.org/markup-compatibility/2006')
+            $nodes = @($document.SelectNodes('//ac:absPath | //@ac:absPath', $namespaces))
+            if ($nodes.Count -eq 0) { return }
+
+            foreach ($node in $nodes) {
+                if ($node -is [System.Xml.XmlAttribute]) {
+                    [void]$node.OwnerElement.RemoveAttributeNode($node)
+                    continue
+                }
+                $parent = $node.ParentNode
+                [void]$parent.RemoveChild($node)
+                # Excel normally wraps this metadata in an otherwise empty AlternateContent.
+                $wrapper = $parent.ParentNode
+                if ($parent.SelectSingleNode('self::mc:Choice', $namespaces) -and
+                    $wrapper.SelectSingleNode('self::mc:AlternateContent', $namespaces) -and
+                    !$wrapper.SelectSingleNode('*/* | */text()[normalize-space()]')) {
+                    [void]$wrapper.ParentNode.RemoveChild($wrapper)
+                }
+            }
+            $stream.Position = 0
+            $stream.SetLength(0)
+            $document.Save($stream)
+        } finally { $stream.Dispose() }
+    } finally { $archive.Dispose() }
 }
 
 function Test-YakuCandidateOutput {
@@ -4499,6 +4550,9 @@ function Write-YakuFileTranslations {
             }
         }
         Assert-YakuJobNotCancelled -ProgressState $ProgressState
+        if ($kind -eq 'excel' -and [IO.Path]::GetExtension($candidatePath) -eq '.xlsx') {
+            Remove-YakuWorkbookAbsolutePath -Path $candidatePath
+        }
         $skippedCount = 0; try { $skippedCount = [int]$writeResult.SkippedCount } catch {}
         $contentModified = if ($kind -eq 'csv') { $true } else { $hasWriteTargets }
         $validation = Test-YakuCandidateOutput -InputPath $InputPath -CandidatePath $candidatePath -BaselinePath $baselinePath -Kind $kind -Blocks $Blocks -WriteTargetCount ([int]$writeResult.WriteTargetCount) -WrittenCount ([int]$writeResult.WrittenCount) -SkippedCount $skippedCount -ContentModified:$contentModified -ProgressState $ProgressState

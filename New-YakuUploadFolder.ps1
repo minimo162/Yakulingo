@@ -27,7 +27,8 @@ param(
     [string]$DestinationParent = '',
     [string[]]$Versions = @(),
     [int]$KeepGenerations = 2,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$SkipEvidenceGate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -198,6 +199,30 @@ $destinationFull = [IO.Path]::GetFullPath($Destination)
 
 if ($destinationFull.StartsWith($source, [StringComparison]::OrdinalIgnoreCase)) {
     throw "DESTINATION_INSIDE_SOURCE: 出力先を作業ツリーの内側にはできません: $destinationFull"
+}
+# Block the upload build before creating or replacing its destination.
+if ($SkipEvidenceGate) {
+    $forbidden = 'SKIP_GATE_FORBIDDEN: -SkipEvidenceGate is restricted to verify-run temporary directories.'
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/') + '\'
+    if (!$destinationFull.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) { throw $forbidden }
+
+    $relative = $destinationFull.Substring($tempRoot.Length)
+    if (('\' + $relative) -notmatch '(?i)[\\/]verify-run-[a-z0-9_-]+([\\/]|$)' -or
+        $relative -match '[:]|[. ]([\\/]|$)') { throw $forbidden }
+
+    # A junction or symlink can redirect a lexically temporary path outside TEMP.
+    for ($itemPath = $destinationFull.TrimEnd('\','/'); $itemPath; $itemPath = [IO.Path]::GetDirectoryName($itemPath)) {
+        $item = Get-Item -LiteralPath $itemPath -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $forbidden }
+    }
+} else {
+    $skill = Join-Path $source '.agents\skills\verify-yakulingo'
+    $verify = Join-Path $skill 'scripts\Invoke-Verify.ps1'
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $verify -Tier Fast
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $gate = Join-Path $env:USERPROFILE '.agents\skills\assert-evidence\scripts\Test-VerifyEvidence.ps1'
+    & $gate -RepoRoot $source -RequiredTier fast -RequiredFeatureIds @('F-01','F-02') -ScanPaths (Join-Path $skill 'fixtures')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 if (Test-Path -LiteralPath $destinationFull) {
     $existing = @(Get-ChildItem -LiteralPath $destinationFull -Force -ErrorAction SilentlyContinue)

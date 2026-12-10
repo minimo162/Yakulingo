@@ -26,3 +26,6 @@ tmp/
 
 # 画面の床を測る診断具の依存（開発用）。配布物には入らない。
 node_modules/
+
+.verify-evidence/
+.claude/

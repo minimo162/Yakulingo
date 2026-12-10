@@ -1,0 +1,8 @@
+{
+  "app": "yakulingo",
+  "entrypoints": ["New-YakuUploadFolder.ps1", "YakuLingo起動.cmd"],
+  "requiredFeatures": {"fast": ["F-01", "F-02"], "live": ["F-02"]},
+  "stepTimeoutSec": {"fast": 280, "live": 820},
+  "stallTimeoutSec": {"fast": 50, "live": 180},
+  "processMatch": "verify-run-<guid>"
+}

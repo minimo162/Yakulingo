@@ -14,7 +14,7 @@ if not exist "%SCRIPT%" (
   echo New-YakuUploadFolder.ps1 was not found next to this file:
   echo   %HERE%
   echo.
-  pause
+  if not defined YAKULINGO_NONINTERACTIVE pause
   exit /b 1
 )
 
@@ -32,5 +32,5 @@ echo.
 if not "%CODE%"=="0" (
   echo Failed. Please check the message above.
 )
-pause
+if not defined YAKULINGO_NONINTERACTIVE pause
 exit /b %CODE%

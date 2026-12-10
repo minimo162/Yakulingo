@@ -111,6 +111,13 @@ function ConvertTo-YakuEdgeWindowSize {
     return [pscustomobject]@{ Enabled=$true; Width=$width; Height=$height; Canonical="$width,$height" }
 }
 
+function Get-YakuEdgeProfileDir {
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'live' -and $env:YAKULINGO_VERIFY_PROFILE) {
+        return $env:YAKULINGO_VERIFY_PROFILE
+    }
+    return (Join-Path (Get-YakuDataDir) 'edge-profile')
+}
+
 function Get-YakuEdgeLaunchSpec {
     param(
         [Parameter(Mandatory=$true)][int]$Port,
@@ -118,13 +125,16 @@ function Get-YakuEdgeLaunchSpec {
         [string]$WindowSize = '1280,900'
     )
     $edge = Get-YakuEdgePath
-    $userData = Join-Path (Get-YakuDataDir) 'edge-profile'
+    $userData = Get-YakuEdgeProfileDir
     if (!(Test-Path -LiteralPath $userData)) { New-Item -ItemType Directory -Path $userData -Force | Out-Null }
     $quotedProfile = '"' + $userData.Replace('"','\"') + '"'
     $quotedUrl = '"' + $Url.Replace('"','\"') + '"'
     $window = ConvertTo-YakuEdgeWindowSize -Value $WindowSize
     $windowArgument = if ($window.Enabled) { " --window-size=$($window.Width),$($window.Height)" } else { '' }
     $arguments = "--remote-debugging-port=$Port --remote-debugging-address=127.0.0.1 --user-data-dir=$quotedProfile --no-first-run --no-default-browser-check --hide-crash-restore-bubble --disable-session-crashed-bubble --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,msEdgeTranslate$windowArgument $quotedUrl"
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'live') {
+        $arguments = '--window-position=-32000,-32000 ' + $arguments
+    }
     return [pscustomobject]@{ EdgePath=$edge; UserDataDir=$userData; Arguments=$arguments; Port=$Port; Url=$Url; WindowSize=$window }
 }
 

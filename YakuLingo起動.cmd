@@ -9,10 +9,10 @@ set "BOOT=%TEMP%\YakuLingo-bootstrap.ps1"
 
 if not exist "%SHARED%bootstrap.ps1" (
   echo bootstrap.ps1 was not found next to this launcher:
-  echo   %SHARED%
+  echo   "%SHARED%"
   echo Please contact the administrator.
   echo.
-  pause
+  if not defined YAKULINGO_NONINTERACTIVE pause
   exit /b 1
 )
 
@@ -21,7 +21,7 @@ copy /y "%SHARED%bootstrap.ps1" "%BOOT%" >nul
 if errorlevel 1 (
   echo Failed to copy bootstrap.ps1 to "%BOOT%".
   echo.
-  pause
+  if not defined YAKULINGO_NONINTERACTIVE pause
   exit /b 1
 )
 
@@ -35,5 +35,5 @@ rem Close the console on a normal stop. Keep it open on errors so the message st
 if "%CODE%"=="0" exit /b 0
 echo.
 echo YakuLingo stopped with an error. Please check the message above.
-pause
+if not defined YAKULINGO_NONINTERACTIVE pause
 exit /b %CODE%
