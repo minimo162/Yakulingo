@@ -43,6 +43,7 @@ function Join-YakuPath {
 function Get-YakuLocalRoot {
     param([string]$Override)
     if (-not [string]::IsNullOrWhiteSpace($Override)) { return [IO.Path]::GetFullPath($Override) }
+    if ($env:YAKULINGO_VERIFY_ROOT) { return (Join-Path $env:YAKULINGO_VERIFY_ROOT 'install') }
     $base = [Environment]::GetFolderPath('LocalApplicationData')
     if ([string]::IsNullOrWhiteSpace($base)) { $base = [IO.Path]::GetTempPath() }
     return (Join-Path $base 'YakuLingo')
@@ -386,4 +387,6 @@ if ($NoLaunch) { return $runDir }
 # -Admin は V91.61 以降の起動スクリプトにしかない。V91.60 以前へ戻したときに
 # 「Admin というパラメーターが見つからない」で起動できなくなるため、指定時だけ渡す。
 if ($Admin) { & $startScript -NoBrowser:$NoBrowser -Admin }
-else { & $startScript -NoBrowser:$NoBrowser }
+elseif ($env:YAKULINGO_VERIFY_ROOT) {
+    & $startScript -NoBrowser -UseMockTranslator:($env:YAKULINGO_VERIFY_TIER -eq 'fast')
+} else { & $startScript -NoBrowser:$NoBrowser }

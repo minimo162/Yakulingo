@@ -9,7 +9,7 @@ try {
     $names = @($zip.Entries | ForEach-Object { $_.FullName })
     $escaped = @($names | Where-Object { $_ -match '#U[0-9A-Fa-f]{4}' })
     if ($escaped.Count -gt 0) { throw "PACKAGE_ESCAPED_NAME: $($escaped -join ', ')" }
-    $leaked = @($names | Where-Object { $_ -match '/user_settings[^/]*$' -or $_ -match '\.(bak|tmp)$' })
+    $leaked = @($names | Where-Object { $_ -match '(^|[\\/])\.takt([\\/]|$)' -or $_ -match '/user_settings[^/]*$' -or $_ -match '\.(bak|tmp)$' })
     if ($leaked.Count -gt 0) { throw "PACKAGE_FORBIDDEN_FILE: $($leaked -join ', ')" }
     $buildEntry = $zip.Entries | Where-Object { $_.FullName -match '/app/config/build\.txt$' } | Select-Object -First 1
     if (-not $buildEntry) { throw 'PACKAGE_BUILD_MISSING: config/build.txt がありません。' }
@@ -55,6 +55,13 @@ try {
         if (-not $entry.FullName.StartsWith($prefix, [System.StringComparison]::Ordinal)) { throw "PACKAGE_MANIFEST_SCOPE: manifest.json の階層外にファイルがあります: $($entry.FullName)" }
         $byPath[$entry.FullName.Substring($prefix.Length)] = $entry
     }
+    . (Join-Path $PSScriptRoot 'YakuBridgePackage.ps1')
+    $sourceEntry = $byPath['app/copilot-bridge/SOURCE.txt']
+    if (!$sourceEntry) { throw 'PACKAGE_BRIDGE_MISMATCH: SOURCE.txt' }
+    $reader = [IO.StreamReader]::new($sourceEntry.Open(), [Text.Encoding]::UTF8, $true)
+    try { $sourceText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    Assert-YakuBridgePackage -Files $manifest.files -SourceText $sourceText
+
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         foreach ($item in @($manifest.files)) {

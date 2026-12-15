@@ -99,6 +99,9 @@ function Get-YakuStartupCheckStampPath {
         $parts.Add('root|' + [System.IO.Path]::GetFullPath($Root).ToLowerInvariant()) | Out-Null
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try { $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($parts.ToArray() -join "`n")))).Replace('-', '').Substring(0, 32).ToLowerInvariant() } finally { $sha.Dispose() }
+        if ($env:YAKULINGO_VERIFY_ROOT) {
+            return (Join-Path $env:YAKULINGO_VERIFY_ROOT "startup-check\$hash.ok")
+        }
         $base = [Environment]::GetFolderPath('LocalApplicationData')
         if ([string]::IsNullOrWhiteSpace($base)) { return '' }
         return (Join-Path (Join-Path (Join-Path $base 'YakuLingo') 'startup-check') ($hash + '.ok'))

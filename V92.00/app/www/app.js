@@ -1,4 +1,4 @@
-/* Yakulingo V92.00 — 画面の状態管理・本体との通信・数値保護つき編集
+﻿/* Yakulingo V92.00 — 画面の状態管理・本体との通信・数値保護つき編集
    外部通信なし。本体（同一オリジン）とのみ通信する。 */
 (function () {
   'use strict';
@@ -285,9 +285,15 @@
   }
 
   function signin() {
+    return requestCopilot('/api/copilot/signin', 'Copilot の画面を開いています');
+  }
+  function reconnect() {
+    return requestCopilot('/api/copilot/reconnect', '接続を確認中…');
+  }
+  function requestCopilot(path, message) {
     if (!LIVE) { notify('プレビュー表示です', ERR_TEXT.ERR_PREVIEW); return Promise.resolve(); }
-    setCopilot({ state: 'launching', message: 'Copilot の画面を開いています' });
-    return api('POST', '/api/copilot/signin', {}).then(function (j) {
+    setCopilot({ state: 'launching', message: message });
+    return api('POST', path, {}).then(function (j) {
       setCopilot(j.copilot);
       pollHealth();
     }, function (err) {
@@ -819,7 +825,7 @@
   }
   function copilotBlockAction() {
     if (S.copilot.state === 'signin_required') { return { label: 'サインイン画面を開く', fn: signin }; }
-    if (S.copilot.state === 'error') { return { label: '再接続', fn: signin }; }
+    if (S.copilot.state === 'error') { return { label: '再接続', fn: reconnect }; }
     return null;
   }
   function onStart() {
@@ -935,9 +941,13 @@
     var now = $('s3Now');
     now.className = 'now' + (failed ? ' is-fail' : '');
     now.firstElementChild.textContent = failed ? '中止' : '処理中';
-    var pv = failed ? errText(job.error || { code: 'ERR_OPENXML_INTEGRITY_FAILED' }) : (safeText(job.currentPreview, '') || '準備しています…');
-    $('s3Preview').textContent = pv;
-    $('s3Preview').title = pv;
+    var preview = $('s3Preview');
+    preview.hidden = job.status === 'writing_openxml' || job.status === 'verifying_openxml';
+    var pv = '';
+    if (failed) { pv = errText(job.error || { code: 'ERR_OPENXML_INTEGRITY_FAILED' }); }
+    else if (!preview.hidden) { pv = safeText(job.currentPreview, '') || '準備しています…'; }
+    preview.textContent = pv;
+    preview.title = pv;
 
     var sig = list.map(function (r) { return r.fileKey + '::' + r.sheetName; }).join('|');
     var body = $('progressBody');
@@ -1757,7 +1767,7 @@
       });
     });
     $('btnSignin').addEventListener('click', signin);
-    $('btnReconnect').addEventListener('click', signin);
+    $('btnReconnect').addEventListener('click', reconnect);
     $('btnQuit').addEventListener('click', onQuit);
     D.addEventListener('change', onSettingChange);
 

@@ -30,9 +30,17 @@ Set-YakuAppRoot $AppRoot
 
 function Write-YakuStartInfo { param([string]$Message) Write-Host "[Yakulingo] $Message" }
 
+function Get-YakuStartupFiles {
+    param([string]$Root)
+    foreach ($entry in Get-ChildItem -LiteralPath $Root) {
+        if (!$entry.PSIsContainer) { $entry }
+        elseif ($entry.Name -ne '.takt') { Get-YakuStartupFiles $entry.FullName }
+    }
+}
+
 function Test-YakuStartupIntegrity {
     # 全 .ps1 / prompts の UTF-8 BOM と PowerShell 構文を検査し、合格した内容の指紋をスタンプとして保存する。
-    $files = @(Get-ChildItem -LiteralPath $AppRoot -Recurse -File | Where-Object { $_.Extension -eq '.ps1' -or ($_.Extension -eq '.txt' -and $_.DirectoryName -like '*\prompts') })
+    $files = @(Get-YakuStartupFiles $AppRoot | Where-Object { $_.Extension -eq '.ps1' -or ($_.Extension -eq '.txt' -and $_.DirectoryName -like '*\prompts') })
     $sb = New-Object System.Text.StringBuilder
     foreach ($f in ($files | Sort-Object FullName)) { [void]$sb.Append($f.FullName).Append('|').Append($f.Length).Append('|').Append($f.LastWriteTimeUtc.Ticks).Append(';') }
     $stampKey = Get-YakuBuildId
@@ -271,8 +279,9 @@ $onTick = {
 try {
     Start-YakuUiHost -Shared $shared -Port $Port -OnStarted $onStarted -OnTick $onTick
 } finally {
+    $shared.StopRequested = $true
     try { if (Test-Path -LiteralPath $serverPath) { $cur = Read-YakuJsonFile -Path $serverPath; if ($null -ne $cur -and [int]$cur.pid -eq $PID) { Remove-Item -LiteralPath $serverPath -Force } } } catch {}
-    if (-not $shared.UseMock) { try { Stop-YakuCopilotEdge } catch {} }
+    if (-not $shared.UseMock) { try { Stop-YakuCopilotEdge -Shared $shared } catch { Write-YakuLog $_.Exception.Message 'WARN' } }
     try { $mutex.ReleaseMutex() } catch {}
     $mutex.Dispose()
     Write-YakuStartInfo '終了しました。'

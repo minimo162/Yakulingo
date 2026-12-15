@@ -85,18 +85,6 @@ function Find-YakuWindowByTitle {
     return [IntPtr]::Zero
 }
 
-function Find-YakuWindowByProcessIds {
-    param([int[]]$ProcessIds)
-    Initialize-YakuNativeTypes
-    foreach ($h in @([YakuLingo92.Native.Win32]::FindTopWindows($null, 'Chrome_WidgetWin_1'))) {
-        if ($h -eq [IntPtr]::Zero) { continue }
-        [uint32]$procId = 0
-        [void][YakuLingo92.Native.Win32]::GetWindowThreadProcessId($h, [ref]$procId)
-        if ($ProcessIds -contains [int]$procId) { return $h }
-    }
-    return [IntPtr]::Zero
-}
-
 # ---------------------------------------------------------------- スリープ（時刻ジャンプ）補正
 
 function New-YakuDeadline {
