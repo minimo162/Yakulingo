@@ -75,7 +75,9 @@ function New-YakuSharedState {
     $shared.ActiveInspectId = $null
     $shared.ActiveJobId = $null
     $shared.StopRequested = $false
-    $shared.CopilotGate = New-Object System.Threading.SemaphoreSlim(1, 1)
+    $shared.BridgeSync = [object]::new()
+    $shared.CopilotPoolSize = 1
+    $shared.CopilotGate = [Threading.SemaphoreSlim]::new($shared.CopilotPoolSize, $shared.CopilotPoolSize)
     # /api/jobs/file の「実行中か確認 → ジョブ作成 → 開始」を直列化する（HTTP 要求は並列に処理されるため）。
     $shared.JobStartGate = New-Object System.Threading.SemaphoreSlim(1, 1)
     $shared.Loader = Get-YakuLoaderScript
@@ -275,11 +277,12 @@ function Get-YakuBootObject {
         elseif ([string]$activeJob.status -in @('completed', 'completed_incomplete')) { $stage = 's4' }
         elseif ($null -ne $activeInspect) { $stage = 's2' }
     } elseif ($null -ne $activeInspect) { $stage = 's2' }
+    $copilot = $Shared.Copilot
     $resumable = Get-YakuResumableJob -Shared $Shared
     if ($null -ne $resumable -and $null -ne $activeJob -and [string]$resumable.jobId -eq [string]$activeJob.jobId -and [string]$activeJob.status -ne 'paused') { $resumable = $null }
     return [ordered]@{
         token = $Shared.Token; version = $Shared.BuildId; initialTab = 'file'; initialStage = $stage; maxUploadBytes = [long]$Shared.MaxUploadBytes
-        copilot = [ordered]@{ state = [string]$Shared.Copilot.state; message = [string]$Shared.Copilot.message }
+        copilot = [ordered]@{ state = [string]$copilot.state; message = [string]$copilot.message }
         settings = [ordered]@{ direction = [string]$Shared.Settings.direction; unitMode = [string]$Shared.Settings.unitMode; overflowMode = [string]$Shared.Settings.overflowMode }
         activeInspect = $activeInspect; activeJob = $activeJob; resumableJob = $resumable; recentJobs = @(Get-YakuRecentJobs -Max ([int]$Shared.Config.maxRecentJobs))
     }
@@ -356,6 +359,76 @@ function Start-YakuBackgroundScript {
     $handle = $ps.BeginInvoke()
     if ($Key) { $Shared.Runners[$Key] = @{ PS = $ps; Handle = $handle; Runspace = $rs } }
     return $handle
+}
+
+function Complete-YakuRunner {
+    param($Shared, $Key)
+    $r = $Shared.Runners[$Key]
+    if (!$r -or !$r.Handle.IsCompleted) { return }
+    $Shared.Runners.Remove($Key)
+    try {
+        [void]$r.PS.EndInvoke($r.Handle)
+        foreach ($e in $r.PS.Streams.Error) { Write-YakuLog ("runner error: " + $e) 'WARN' }
+    } catch { Write-YakuLog ('runner failed: ' + $_.Exception.Message) 'WARN' }
+    finally { $r.PS.Dispose(); $r.Runspace.Dispose() }
+}
+
+function Start-YakuCopilotSignin {
+    param($Shared)
+    $key = 'copilot-signin'
+    $pending = @{ state = 'signin_required'; message = 'Edge ウィンドウでサインインしてください'; signing = $true }
+    [Threading.Monitor]::Enter($Shared.Runners.SyncRoot)
+    try {
+        Complete-YakuRunner $Shared $key
+        if ($Shared.StopRequested) { throw (ConvertTo-YakuCopilotBridgeError 'cancelled') }
+        if (!$Shared.Runners.ContainsKey($key)) {
+            $Shared.Copilot = $pending
+            try {
+                $null = Start-YakuBackgroundScript -Shared $Shared -Key $key -Script 'Invoke-YakuCopilotSignin -Shared $args[0]' -Arguments @($Shared)
+            } catch {
+                $Shared.Copilot = @{ state = 'error'; message = '接続エラー' }
+                throw
+            }
+        }
+        return $pending
+    } finally { [Threading.Monitor]::Exit($Shared.Runners.SyncRoot) }
+}
+
+function Start-YakuCopilotReconnect {
+    param($Shared)
+    $key = 'copilot-reconnect'
+    [Threading.Monitor]::Enter($Shared.Runners.SyncRoot)
+    try {
+        Complete-YakuRunner $Shared $key
+        if ($Shared.StopRequested) { throw (ConvertTo-YakuCopilotBridgeError 'cancelled') }
+        $current = $Shared.Copilot
+        if ($current.code -eq 'ERR_COPILOT_CAPTCHA') { return Start-YakuCopilotSignin -Shared $Shared }
+        if ($current.signing -or $Shared.Runners.ContainsKey($key)) { return $current }
+
+        $pending = @{ state = 'launching'; message = '接続を確認中…'; reconnecting = $true }
+        $Shared.Copilot = $pending
+        $script = {
+            $s, $pending = $args
+            while (!$s.CopilotGate.Wait(250)) {
+                if ($s.StopRequested) { return }
+            }
+            try {
+                if ($s.StopRequested -or ![object]::ReferenceEquals($s.Copilot, $pending)) { return }
+                $status = Get-YakuCopilotStatus -Shared $s
+                [Threading.Monitor]::Enter($s.SyncRoot)
+                try {
+                    if ([object]::ReferenceEquals($s.Copilot, $pending)) { $s.Copilot = $status }
+                } finally { [Threading.Monitor]::Exit($s.SyncRoot) }
+            } finally { [void]$s.CopilotGate.Release() }
+        }.ToString()
+        try {
+            $null = Start-YakuBackgroundScript -Shared $Shared -Key $key -Script $script -Arguments @($Shared, $pending)
+        } catch {
+            $Shared.Copilot = @{ state = 'error'; message = '接続エラー' }
+            throw
+        }
+        return $pending
+    } finally { [Threading.Monitor]::Exit($Shared.Runners.SyncRoot) }
 }
 
 function Start-YakuJobRunner {
@@ -495,7 +568,8 @@ function Invoke-YakuApi {
     $m = $Request.Method; $p = $Request.Path
     $ok = { param($o) Write-YakuJson -Stream $Stream -Status 200 -Object $o; return 200 }
     if ($m -eq 'GET' -and $p -eq '/api/health') {
-        return (& $ok ([ordered]@{ ok = $true; copilot = [ordered]@{ state = [string]$Shared.Copilot.state; message = [string]$Shared.Copilot.message }; activeJobId = $Shared.ActiveJobId }))
+        $copilot = $Shared.Copilot
+        return (& $ok ([ordered]@{ ok = $true; copilot = [ordered]@{ state = [string]$copilot.state; message = [string]$copilot.message }; activeJobId = $Shared.ActiveJobId }))
     }
     if ($m -eq 'GET' -and $p -match '^/api/jobs/(job_[0-9_]+_[0-9a-f]{8})$') {
         $job = Get-YakuJob -Shared $Shared -JobId $Matches[1]
@@ -507,9 +581,9 @@ function Invoke-YakuApi {
     if ($p -eq '/api/files/upload') { return (& $ok (Save-YakuUploadBody -Stream $Stream -Request $Request -Shared $Shared)) }
     $body = Read-YakuJsonBody -Stream $Stream -Request $Request
     switch -Regex ($p) {
-        '^/api/copilot/signin$' {
+        '^/api/copilot/(signin|reconnect)$' {
             if ($Shared.UseMock) { return (& $ok ([ordered]@{ ok = $true; copilot = [ordered]@{ state = 'mock'; message = 'テスト用の翻訳（モック）' } })) }
-            $st = Invoke-YakuCopilotSignin -Shared $Shared
+            $st = if ($Matches[1] -eq 'reconnect') { Start-YakuCopilotReconnect -Shared $Shared } else { Start-YakuCopilotSignin -Shared $Shared }
             return (& $ok ([ordered]@{ ok = $true; copilot = [ordered]@{ state = [string]$st.state; message = [string]$st.message } }))
         }
         '^/api/window/focus$' {
@@ -636,10 +710,10 @@ function Start-YakuUiHost {
                     $pending[$i].PS.Dispose(); $pending.RemoveAt($i)
                 }
             }
-            foreach ($k in @($Shared.Runners.Keys)) {
-                $r = $Shared.Runners[$k]
-                if ($r.Handle.IsCompleted) { try { [void]$r.PS.EndInvoke($r.Handle); foreach ($e in $r.PS.Streams.Error) { Write-YakuLog ("runner error: " + $e) 'WARN' } } catch { Write-YakuLog ('runner failed: ' + $_.Exception.Message) 'WARN' }; $r.PS.Dispose(); $r.Runspace.Dispose(); $Shared.Runners.Remove($k) }
-            }
+            [Threading.Monitor]::Enter($Shared.Runners.SyncRoot)
+            try {
+                foreach ($k in @($Shared.Runners.Keys)) { Complete-YakuRunner $Shared $k }
+            } finally { [Threading.Monitor]::Exit($Shared.Runners.SyncRoot) }
             if ($OnTick -and ([DateTime]::UtcNow - $lastTick).TotalSeconds -ge 2) { $lastTick = [DateTime]::UtcNow; try { & $OnTick $Shared } catch {} }
         }
         # 応答中の要求（shutdown の応答など）を送り切ってから閉じる。
@@ -650,13 +724,21 @@ function Start-YakuUiHost {
         }
     } finally {
         try { $listener.Stop() } catch {}
-        foreach ($k in @($Shared.Runners.Keys)) { try { $Shared.Runners[$k].PS.Stop() } catch {} }
+        $Shared.StopRequested = $true
+        # signin の HTTP 待機を解除してから Runspace を停止する。
+        if (!$Shared.UseMock) {
+            try { Stop-YakuCopilotEdge -Shared $Shared } catch { Write-YakuLog $_.Exception.Message 'WARN' }
+        }
+        foreach ($k in @($Shared.Runners.Keys)) {
+            try { $Shared.Runners[$k].PS.Stop() } catch { Write-YakuLog $_.Exception.Message 'WARN' }
+            Complete-YakuRunner $Shared $k
+        }
         try { $pool.Close(); $pool.Dispose() } catch {}
     }
 }
 
 function Start-YakuCopilotMonitor {
-    # Copilot 状態の定期確認（翻訳ターン実行中は DOM を触らない）。
+    # Copilot 状態の定期確認（翻訳ターン実行中は health を取得しない）。
     param($Shared)
     if ($Shared.UseMock) { return }
     $script = @'
@@ -665,7 +747,16 @@ $first = $true
 while (-not [bool]$s.StopRequested) {
     try {
         if ($s.CopilotGate.Wait(0)) {
-            try { $s.Copilot = Get-YakuCopilotStatus -NoLaunch:(-not $first) } finally { [void]$s.CopilotGate.Release() }
+            try {
+                $before = $s.Copilot
+                if (!$before.sticky -and !$before.signing -and !$before.reconnecting) {
+                    $status = Get-YakuCopilotStatus -Shared $s -NoLaunch:(-not $first)
+                    [Threading.Monitor]::Enter($s.SyncRoot)
+                    try {
+                        if ([object]::ReferenceEquals($before, $s.Copilot)) { $s.Copilot = $status }
+                    } finally { [Threading.Monitor]::Exit($s.SyncRoot) }
+                }
+            } finally { [void]$s.CopilotGate.Release() }
             $first = $false
         }
     } catch {}

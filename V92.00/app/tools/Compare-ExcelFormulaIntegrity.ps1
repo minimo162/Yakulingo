@@ -18,7 +18,8 @@ param(
     [AllowNull()][string]$AllowedChangesCsv = '',
     [AllowNull()][string]$ReportPath = '',
     [int]$MaxDifferences = 1000,
-    [switch]$PassThru
+    [switch]$PassThru,
+    [scriptblock]$OnExcelCreated
 )
 $ErrorActionPreference = 'Stop'
 
@@ -35,6 +36,7 @@ $compared = 0
 $excel = $null; $before = $null; $after = $null
 try {
     $excel = New-Object -ComObject Excel.Application
+    if ($OnExcelCreated) { & $OnExcelCreated $excel }
     $excel.Visible = $false; $excel.DisplayAlerts = $false
     try { $excel.ScreenUpdating = $false; $excel.EnableEvents = $false; $excel.AutomationSecurity = 3 } catch {}
     $before = $excel.Workbooks.Open((Resolve-Path -LiteralPath $BeforePath).Path, 0, $true)

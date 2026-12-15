@@ -9,6 +9,16 @@ $ErrorActionPreference='Stop'
 if (-not $ManifestOnly -and [string]::IsNullOrWhiteSpace($OutputPath)) {
     throw 'PACKAGE_OUTPUT_PATH_REQUIRED: -OutputPath を指定してください（-ManifestOnly の場合は不要）。'
 }
+function Get-YakuPackageFiles {
+    param([string]$Root)
+    foreach ($entry in Get-ChildItem -LiteralPath $Root -Force) {
+        if (!$entry.PSIsContainer) { $entry }
+        elseif ($entry.Name -ne '.takt' -and !($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Get-YakuPackageFiles $entry.FullName
+        }
+    }
+}
+
 $source=(Resolve-Path -LiteralPath $SourceRoot).Path
 $build=$BuildId.Trim()
 if ([string]::IsNullOrWhiteSpace($build)) { throw 'PACKAGE_BUILD_ID_EMPTY: BuildId を指定してください。' }
@@ -19,7 +29,7 @@ $utf8Bom=New-Object Text.UTF8Encoding($true)
 # 配布物へ利用者データや作業ファイルを混入させない。V91.59以降 user_settings.json は
 # ユーザープロファイル配下だが、開発ツリーに旧版由来の残骸があると全利用者の初回起動で
 # 開発端末の設定が引き継がれてしまう。
-$forbidden = @(Get-ChildItem -LiteralPath $source -Recurse -File -Force | Where-Object {
+$forbidden = @(Get-YakuPackageFiles $source | Where-Object {
     $_.Name -like 'user_settings*' -or $_.Extension -in @('.bak','.tmp') -or $_.Name -like '~$*'
 })
 if ($forbidden.Count -gt 0) {
@@ -32,7 +42,7 @@ $manifestPath = Join-Path $source 'manifest.json'
 if (Test-Path -LiteralPath $manifestPath) { Remove-Item -LiteralPath $manifestPath -Force }
 
 $map = @{}
-foreach ($file in @(Get-ChildItem -LiteralPath $source -Recurse -File -Force)) {
+foreach ($file in @(Get-YakuPackageFiles $source)) {
     $relative = $file.FullName.Substring($source.Length).TrimStart([char[]]@('\','/')).Replace('\','/')
     $map[$relative] = $file.FullName
 }
@@ -51,6 +61,9 @@ foreach ($relative in $paths) {
     $entries.Add([ordered]@{ path = $relative; size = $length; sha256 = $hash }) | Out-Null
     $totalBytes += $length
 }
+
+. (Join-Path $PSScriptRoot 'YakuBridgePackage.ps1')
+Assert-YakuBridgePackage -Files $entries -SourceText ([IO.File]::ReadAllText((Join-Path $source 'app\copilot-bridge\SOURCE.txt')))
 
 $manifest = [ordered]@{
     schema       = 1

@@ -105,13 +105,25 @@ function Add-YakuSkip {
     $script:Skipped.Add([pscustomobject]@{ Path = $Relative; Reason = $Reason }) | Out-Null
 }
 
+function Get-YakuUploadEntries {
+    param([string]$Root)
+    foreach ($entry in Get-ChildItem -LiteralPath $Root -Force) {
+        if ($entry.Name -eq '.takt') { continue }
+        $entry
+        if ($entry.PSIsContainer -and !($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Get-YakuUploadEntries $entry.FullName
+        }
+    }
+}
+
 function Copy-YakuVersionFolder {
     param([string]$Source, [string]$Target, [string]$Label)
     $sourceFull = (Resolve-Path -LiteralPath $Source).Path
     New-Item -ItemType Directory -Path $Target -Force | Out-Null
 
+    $entries = @(Get-YakuUploadEntries $sourceFull | Sort-Object FullName)
     $skipDirs = New-Object System.Collections.Generic.List[string]
-    foreach ($dir in @(Get-ChildItem -LiteralPath $sourceFull -Recurse -Directory -Force | Sort-Object FullName)) {
+    foreach ($dir in @($entries | Where-Object { $_.PSIsContainer })) {
         $relative = $dir.FullName.Substring($sourceFull.Length).TrimStart([char[]]@('\','/'))
         $inSkipped = $false
         foreach ($known in $skipDirs) {
@@ -129,7 +141,7 @@ function Copy-YakuVersionFolder {
 
     $copied = 0
     $bytes = 0L
-    foreach ($file in @(Get-ChildItem -LiteralPath $sourceFull -Recurse -File -Force | Sort-Object FullName)) {
+    foreach ($file in @($entries | Where-Object { !$_.PSIsContainer })) {
         $relative = $file.FullName.Substring($sourceFull.Length).TrimStart([char[]]@('\','/'))
         $inSkipped = $false
         foreach ($known in $skipDirs) {
@@ -161,7 +173,7 @@ if ([string]::IsNullOrWhiteSpace($SourceRoot)) { $SourceRoot = $PSScriptRoot }
 if (!(Test-Path -LiteralPath $SourceRoot -PathType Container)) { throw "SOURCE_NOT_FOUND: 作業ツリーが見つかりません: $SourceRoot" }
 $source = (Resolve-Path -LiteralPath $SourceRoot).Path
 
-$allVersions = @(Get-ChildItem -LiteralPath $source -Directory | Where-Object { Test-YakuVersionFolder -Dir $_.FullName } | Sort-Object Name)
+$allVersions = @(Get-ChildItem -LiteralPath $source -Directory | Where-Object { $_.Name -ne '.takt' -and (Test-YakuVersionFolder -Dir $_.FullName) } | Sort-Object Name)
 if ($allVersions.Count -eq 0) { throw "SOURCE_NOT_YAKULINGO: バージョンフォルダが見つかりません: $source" }
 
 $currentName = Read-YakuCurrentVersionName -Root $source
@@ -245,6 +257,7 @@ $totalBytes = 0L
 
 # ---- 共有ルート直下（許可リスト） ----
 foreach ($entry in @(Get-ChildItem -LiteralPath $source -Force | Sort-Object Name)) {
+    if ($entry.Name -eq '.takt') { continue }
     if ($entry.PSIsContainer) {
         if ($selectedNames -contains $entry.Name) { continue }
         if ($rootAllowDirs -contains $entry.Name) { continue }
@@ -304,7 +317,7 @@ foreach ($version in $selected) {
 }
 
 # ---- 仕上げの点検 ----
-$leaks = @(Get-ChildItem -LiteralPath $destinationFull -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object {
+$leaks = @(Get-YakuUploadEntries $destinationFull | Where-Object { !$_.PSIsContainer } | Where-Object {
     $_.Name -like 'user_settings*' -or $_.Extension -in @('.bak','.tmp','.log','.zip','.orig','.rej') -or $_.Name -like '~$*'
 })
 if ($leaks.Count -gt 0) {

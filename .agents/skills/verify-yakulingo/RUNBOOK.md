@@ -1,8 +1,10 @@
 ---
 name: verify-yakulingo
-description: Verify the distributed YakuLingo launcher, browser UI and translation outputs on Windows.
+description: 【旧情報・現役ゲートではない】Verify the distributed YakuLingo launcher, browser UI and translation outputs on Windows.
 ---
 # YakuLingo 配布検証
+
+※旧情報（2026-12-13 TAKT machine-checks 一本化により pstack 必須化・Test-VerifyEvidence.ps1 は廃止。自宅 M365 Tier Live 等の一部検証スクリプト参照用としてのみ一時保持）
 
 リポジトリ直下から Windows PowerShell 5.1 で実行します。Python 3.10 以上、既存の Microsoft Edge、Python の playwright と openpyxl、共通 assert-evidence スキルが必要です。Fast の Excel 経路は現行版の実行環境に従います。
 

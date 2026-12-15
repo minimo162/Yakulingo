@@ -599,7 +599,7 @@ function Invoke-YakuRenderOutputs {
     param($Shared, $Job, $Items, [switch]$Initial, [string[]]$OnlyFileKeys = @())
     $dir = Get-YakuJobDir $Job.jobId
     $dirn = [string]$Job.directionResolved
-    if ($Initial) { Set-YakuJobStatus $Job 'writing_openxml' }
+    if ($Initial) { $Job.currentPreview = ''; Set-YakuJobStatus $Job 'writing_openxml' }
     $outputs = New-Object System.Collections.Generic.List[object]
     $locked = New-Object System.Collections.Generic.List[string]
     # 検証件数はファイル別に保持し、合算して台帳に出す（S4 で 1 ファイルだけ再生成しても他ファイル分が消えない）。
@@ -632,7 +632,7 @@ function Invoke-YakuRenderOutputs {
         $wres = [Yaku92.Api]::Write([string]$f.snapshot, $tmp, $req) | ConvertFrom-Json
         $byLocal = @{}; foreach ($x in @($wres.results)) { $byLocal[[string]$x.itemId] = $x }
         foreach ($it in @($Items | Where-Object { [string]$_.fileKey -eq $fk })) { if ($byLocal.ContainsKey([string]$it.localId)) { $it.writeResult = $byLocal[[string]$it.localId] } }
-        if ($Initial) { Set-YakuJobStatus $Job 'verifying_openxml' }
+        if ($Initial) { $Job.currentPreview = ''; Set-YakuJobStatus $Job 'verifying_openxml' }
         $ver = [Yaku92.Api]::Verify([string]$f.snapshot, $tmp) | ConvertFrom-Json
         if (-not $ver.ok) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
