@@ -1,0 +1,42 @@
+﻿function Invoke-MockTurn([string]$Scenario,[string[]]$Models,[string]$Prompt) {
+    . "$app\src\CopilotClient.ps1"
+    $env:COPILOT_BRIDGE_MOCK_SCENARIO = $Scenario
+    $marker = 'YAKULINGO_END:TEST'
+    $env:COPILOT_BRIDGE_MOCK_REPLY = "OK$([Environment]::NewLine)$marker"
+    $client = New-YakuCopilotClient -Transport mock -StateDir "$sandbox\bridge"
+    try {
+        Register-TestProcess $client.Connection.pid
+        $request = @{
+            prompt="$Prompt$([Environment]::NewLine)$marker"
+            modelCandidates=$Models
+            fallbackOnLimit=$true
+            completion=@{endMarker=$marker}
+        }
+        Invoke-YakuCopilotTurn -Client $client -Request $request
+    } finally {
+        Close-YakuCopilotClient -Client $client
+    }
+}
+Invoke-Case Bridge 'AllModelsLimited' {
+    $result = Invoke-MockTurn model-limit @('Limited') 'テスト'
+    Assert-Phase ($result.status -ceq 'model_limit') 'limit classification'
+}
+Invoke-Case Bridge 'SecondModel' {
+    $result = Invoke-MockTurn model-limit @('Limited','Second') 'テスト'
+    Assert-Phase ($result.status -eq 'succeeded' -and $result.modelUsed -ceq 'Second') 'fallback model'
+}
+Invoke-Case Bridge 'LimitInReply' {
+    $message = '月間の上限に達しました'
+    $result = Invoke-MockTurn echo-input @('Auto') $message
+    Assert-Phase ($result.status -eq 'succeeded' -and $result.replyText -ceq $message) 'reply misclassified'
+}
+foreach ($flag in 'endMarkerMatched','truncated','refused','missing') {
+    Invoke-Case Bridge "Incomplete-$flag" {
+        . "$app\src\CopilotClient.ps1"
+        $info = @{endMarkerMatched=$true; truncated=$false; refused=$false; finishReason='stop'}
+        if($flag -eq 'missing'){$info.Remove('truncated')}else{$info[$flag] = !$info[$flag]}
+        $record = [pscustomobject]@{status='succeeded';replyText='partial';completionInfo=[pscustomobject]$info;modelUsed='Auto'}
+        $outcome = ConvertTo-YakuCopilotOutcome -Record $record
+        Assert-Phase ($outcome.status -eq 'failed') 'incomplete success accepted'
+    }
+}

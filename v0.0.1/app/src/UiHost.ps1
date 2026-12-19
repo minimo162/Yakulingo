@@ -1,0 +1,239 @@
+﻿function Send-YakuJson($Socket,$Value,[int]$Code=200){
+    [YakuV0.UiHttp]::Reply($Socket,$Code,'application/json',(ConvertTo-Json -InputObject $Value -Depth 8 -Compress))
+}
+function ConvertTo-YakuUpdateHttpStatus([string]$Code){
+    switch($Code){
+        'update_network' {return 503}
+        'update_downgrade' {return 409}
+        'update_invalid_manifest' {return 502}
+        'update_url_rejected' {return 502}
+        'update_busy' {return 409}
+        'update_package_mismatch' {return 502}
+        'update_version_changed' {return 409}
+        'update_collision' {return 409}
+        'update_failed' {return 500}
+    }
+}
+function Send-YakuUpdateFailure($Socket,[Exception]$Exception){
+    $code=ConvertTo-YakuUpdateFailure $Exception
+    Send-YakuJson $Socket @{code=$code} (ConvertTo-YakuUpdateHttpStatus $code)
+}
+function Start-YakuWorker($Body,$Context,$Kind,$Socket){
+    $state=[hashtable]::Synchronized(@{id=[guid]::NewGuid().ToString('N');client=$null;cancel=$false})
+    $ps=[powershell]::Create()
+    [void]$ps.AddCommand("$PSScriptRoot\TranslationWorker.ps1").AddArgument($state).AddArgument($Body).AddArgument($Context.Transport).AddArgument($Kind).AddArgument($Context.WorkerModules)
+    @{state=$state;task=$ps.BeginInvoke();shell=$ps;socket=$Socket}
+}
+function Stop-YakuWorker($Job){
+    $Job.state.cancel=$true
+    $client=$Job.state.client
+    if($client){$client.Cancel=$true}
+}
+function Complete-YakuWorker($Job){
+    try{
+        $answer=$Job.shell.EndInvoke($Job.task)
+        if($answer.Count -ne 1){throw 'invalid_output'}
+        $answer[0]
+    }catch{
+        $code=$_.Exception.GetBaseException().Message
+        if($code -notin 'model_limit','cancelled','signin_required','pass2_issues','translation_audit','invalid_item_ids','security_check','service_busy','truncated','invalid_ocr_output','timeout','stall_timeout'){$code='translation_failed'}
+        @{status=$code;code=$code}
+    }finally{$Job.shell.Dispose()}
+}
+function Get-YakuSettings($AppRoot,$Changes){
+    $settings=[IO.File]::ReadAllText("$AppRoot\config\settings.default.json")|ConvertFrom-Json
+    $file=Join-Path (Get-YakuDataDir) settings.json
+    $stored=[pscustomobject]@{}
+    if([IO.File]::Exists($file)){
+        $stored=[IO.File]::ReadAllText($file)|ConvertFrom-Json
+    }
+    if($null -ne $Changes){Merge-YakuSettings $stored $Changes}
+    Merge-YakuSettings $settings $stored
+    if($null -ne $Changes){Save-YakuData settings.json ($stored|ConvertTo-Json -Compress)}
+    $settings
+}
+function Merge-YakuSettings($Settings,$Changes){
+    $allowed=@{
+        unitMode=@('oku','bn')
+        theme=@('system','light','dark')
+        preset=@('space','washi','grove','ocean','ember','iris')
+        motion=@('on','off')
+        sidebar=@('wide','compact')
+        ocrConfirm=@('on','off')
+    }
+    if($Changes -isnot [pscustomobject]){throw 'invalid_settings'}
+    foreach($entry in $Changes.PSObject.Properties){
+        $key=$entry.Name
+        if($key -cnotin $allowed.Keys -or $entry.Value -isnot [string] -or $entry.Value -cnotin $allowed[$key]){
+            throw 'invalid_settings'
+        }
+        $Settings | Add-Member -MemberType NoteProperty -Name $key -Value $entry.Value -Force
+    }
+}
+function Invoke-YakuUiHost($Server,$Context,$Edge){
+    $job=$null
+    $completed=$null
+    $checked=$null
+    $checkJob=$null
+    $capture=$null
+    $run=$true
+    while($run -and (!$Edge -or !$Edge.HasExited)){
+        if($capture -and ($capture.process.HasExited -or [datetime]::UtcNow -ge $capture.deadline)){
+            try{
+                Send-YakuJson $capture.socket (Complete-YakuScreenCapture $capture)
+            }catch [IO.IOException]{
+                Write-Warning '画像の確認画面が閉じられました。'
+            }finally{
+                $capture.socket.Dispose()
+                $capture=$null
+            }
+        }
+        if($job -and $job.task.IsCompleted){
+            $result=Complete-YakuWorker $job
+            if($job.socket){
+                try{Send-YakuJson $job.socket $result}
+                catch [IO.IOException]{Write-Warning '応答先が閉じられました。'}
+                finally{$job.socket.Dispose()}
+            }else{$completed=@{id=$job.state.id;result=$result}}
+            $result=$null
+            $job=$null
+        }
+        if($checkJob -and $checkJob.task.IsCompleted){
+            try{
+                try{
+                    $reply=$checkJob.shell.EndInvoke($checkJob.task)
+                    if($reply.Count -ne 1){throw 'update_unavailable'}
+                    $checked=$reply[0]
+                }catch{
+                    $checked=$null
+                    Send-YakuUpdateFailure $checkJob.socket $_.Exception
+                    continue
+                }
+                Send-YakuJson $checkJob.socket $checked
+            }catch [IO.IOException]{
+                Write-Warning '更新の確認画面が閉じられました。'
+            }finally{
+                $checkJob.socket.Dispose()
+                $checkJob.shell.Dispose()
+                $checkJob=$null
+            }
+        }
+        $socket=$Server.Next()
+        if(!$socket){Start-Sleep -Milliseconds 25;continue}
+        try{
+            $request=$Server.Read($socket)
+            if(!$request){continue}
+            $path=$request.Path
+            $method=$request.Method
+            $body=if($request.Body){$request.Body|ConvertFrom-Json}
+            $assetType=[YakuV0.UiHttp]::AssetType($path)
+            if($method -eq 'GET' -and $assetType){
+                $root=[IO.Path]::GetFullPath("$PSScriptRoot\..\www\")
+                $file=[IO.Path]::GetFullPath($root+$path.Substring(1))
+                if(!$file.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw 'invalid_path'}
+                Assert-YakuPlainPath ([IO.Path]::GetDirectoryName($file))
+                if([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint){throw 'reparse_path'}
+                [YakuV0.UiHttp]::ReplyBytes($socket,200,$assetType,[IO.File]::ReadAllBytes($file))
+            }elseif($method -eq 'GET' -and $path -cin '/','/styles.css','/app.js'){
+                $asset=switch($path){'/'{'index.html'} default{$path.Substring(1)}}
+                $type=@{'index.html'='text/html';'app.js'='application/javascript';'styles.css'='text/css'}[$asset]
+                $content=[IO.File]::ReadAllText("$PSScriptRoot\..\www\$asset")
+                if($path -eq '/'){$content=$content.Replace('{{SESSION}}',$Server.Token)}
+                [YakuV0.UiHttp]::Reply($socket,200,$type,$content)
+            }elseif($method -eq 'GET' -and $path -eq '/api/ready'){
+                Confirm-YakuLaunch $Context.Root $Context.Version
+                Send-YakuJson $socket @{version=$Context.Version}
+            }elseif($method -eq 'POST' -and $path -eq '/api/shutdown'){
+                $run=$false
+                Send-YakuJson $socket @{ok=$true}
+            }elseif($path -eq '/api/glossary' -and $method -in 'GET','POST','PUT','DELETE'){
+                if($method -ne 'GET'){Set-YakuUserTerm $method $body.source $body.target}
+                Send-YakuJson $socket @{terms=@(Get-YakuUserTerms | Select-Object Source,Target)}
+            }elseif($path -eq '/api/settings' -and $method -in 'GET','POST'){
+                $changes=if($method -eq 'POST'){
+                    if(!$request.Body -or $request.Body.TrimStart()[0] -ne '{'){throw 'invalid_settings'}
+                    $body
+                }
+                $settings=Get-YakuSettings $Context.AppRoot $changes
+                Send-YakuJson $socket $settings
+            }elseif($method -eq 'POST' -and $path -eq '/api/ocr/capture'){
+                if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
+                if(!$request.Body -or $request.Body -notmatch '^\s*\{\s*\}\s*$'){throw 'invalid_input'}
+                try{$capture=Start-YakuScreenCapture}
+                catch{Send-YakuJson $socket @{code='capture_failed'} 500;continue}
+                $capture.socket=$socket
+            }elseif($method -eq 'POST' -and $path -eq '/api/signin'){
+                if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
+                $job=Start-YakuWorker $body $Context signin $socket
+            }elseif($method -eq 'POST' -and $path -in '/api/translate/text','/api/jobs/file','/api/jobs/pdf','/api/jobs/ocr'){
+                if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
+                if($path -ne '/api/jobs/ocr' -and ($body.direction -notin 'ja_to_en','en_to_ja' -or $body.unitMode -notin 'oku','bn')){throw 'invalid_options'}
+                if($path -eq '/api/translate/text'){
+                    if(!$body.text.Trim() -or $body.style -notin 'full','brief' -or $body.back_check -isnot [bool]){throw 'invalid_input'}
+                    $job=Start-YakuWorker $body $Context text $socket
+                }else{
+                    $kind=if($path -eq '/api/jobs/pdf'){
+                        Assert-YakuPdfJob $body
+                        'pdf'
+                    }elseif($path -eq '/api/jobs/ocr'){
+                        if($request.Body.TrimStart()[0] -ne '{'){throw 'invalid_input'}
+                        Assert-YakuOcrJob $body
+                        'ocr'
+                    }else{'file'}
+                    $job=Start-YakuWorker $body $Context $kind $null
+                    $completed=$null
+                    Send-YakuJson $socket @{id=$job.state.id}
+                }
+            }elseif($path -match '^/api/jobs/([a-f0-9]{32})(/cancel)?$'){
+                $id=$Matches[1]
+                if($job -and $id -eq $job.state.id){
+                    if($method -eq 'POST' -and $Matches[2]){Stop-YakuWorker $job}
+                    $progress=if($job.state.client){$job.state.client.Progress}
+                    $running=@{status='running';progress=$progress}
+                    if($job.state.ContainsKey('pdf')){$running.pdf=$job.state.pdf}
+                    Send-YakuJson $socket $running
+                }elseif($completed -and $completed.id -eq $id -and $method -eq 'GET'){
+                    Send-YakuJson $socket $completed.result
+                    $completed=$null
+                }else{Send-YakuJson $socket @{} 404}
+            }elseif($method -eq 'POST' -and $path -eq '/api/update/check'){
+                if($checkJob){throw 'update_busy'}
+                $checked=$null
+                $ps=[powershell]::Create()
+                $null=$ps.AddScript({
+                    param($Modules,$CurrentVersion)
+                    $ErrorActionPreference='Stop'
+                    foreach($module in $Modules){. $module}
+                    Invoke-YakuUpdateCheck -CurrentVersion $CurrentVersion
+                }).AddArgument($Context.UpdateModules).AddArgument($Context.Version)
+                $checkJob=@{shell=$ps;task=$ps.BeginInvoke();socket=$socket}
+            }elseif($method -eq 'POST' -and $path -eq '/api/update/apply'){
+                if($job){Send-YakuJson $socket @{code='UPDATE_BLOCKED_JOB'} 409;continue}
+                if(!$checked -or $checked.status -ne 'available' -or $body.confirm -isnot [bool] -or !$body.confirm -or $body.version -cne $checked.version){
+                    Send-YakuJson $socket @{code='confirmation_required'} 400
+                    continue
+                }
+                Send-YakuJson $socket (Invoke-YakuUpdateApply -Version $checked.version -CurrentVersion $Context.Version -Root $Context.Root)
+                $checked=$null
+            }else{Send-YakuJson $socket @{} 404}
+        }catch{
+            try{
+                if($request -and $request.Path -in '/api/update/check','/api/update/apply'){
+                    Send-YakuUpdateFailure $socket $_.Exception
+                }else{Send-YakuJson $socket @{code='request_failed'} 400}
+            }
+            catch{Write-Warning '接続が閉じられました。'}
+        }finally{
+            if((!$capture -or $capture.socket -ne $socket) -and (!$job -or $job.socket -ne $socket) -and (!$checkJob -or $checkJob.socket -ne $socket)){$socket.Dispose()}
+            $body=$null
+            $request=$null
+        }
+    }
+    if($capture){$capture.socket.Dispose();Stop-YakuScreenCapture $capture}
+    if($checkJob){$checkJob.socket.Dispose();$checkJob.shell.Dispose()}
+    if($job){
+        Stop-YakuWorker $job
+        if($job.task.AsyncWaitHandle.WaitOne(10000)){$null=Complete-YakuWorker $job}
+        if($job.socket){$job.socket.Dispose()}
+    }
+}

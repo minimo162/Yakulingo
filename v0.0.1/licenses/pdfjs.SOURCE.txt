@@ -1,0 +1,3 @@
+﻿pdf.js 5.6.205 — PdfKoseiAssist app/_app/pdfjs (183 files, unmodified).
+See pdfjs/LICENSE and pdfjs/LICENSE_* for the bundled licenses.
+pdf-text-reconstruct.mjs — PdfKoseiAssist app/_app/js/pdf-text-reconstruct.mjs (source header and UTF-8 BOM/CRLF).
