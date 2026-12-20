@@ -57,6 +57,72 @@ Invoke-Case Server 'SettingsRestart' {
         Write-Host "settings restart port changed: $($saved.theme) $($saved.preset) $($saved.motion) $($saved.sidebar) $($saved.unitMode)"
     }
 }
+function Start-TestTextJob($Query){
+    $reply=Send-TestHttp /api/jobs/text POST $Query $headers
+    Assert-Phase ($reply.status -eq 200) "text start HTTP $($reply.status)"
+    $id=($reply.body|ConvertFrom-Json).id
+    Assert-Phase ($id -cmatch '^[a-f0-9]{32}$') 'text job id'
+    "/api/jobs/$id"
+}
+function Wait-TestTranslationJob($Route,$Expected){
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $result=(Send-TestHttp $Route GET $null $headers).body|ConvertFrom-Json
+        if($timer.Elapsed.TotalSeconds -gt 20){throw 'translation timeout'}
+        if($result.status -eq 'running'){Start-Sleep -Milliseconds 50}
+    }while($result.status -eq 'running')
+    Assert-Phase ($result.status -eq $Expected) "translation terminal $($result.status)"
+    $result
+}
+Invoke-Case Server 'TextCancellation' {
+    $env:YAKU_TEXT_SCENARIO='delay'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $query=@{text='売上 CANCELCANARY';direction='ja_to_en';style='full';unitMode='oku';back_check=$false}
+        $route=Start-TestTextJob $query
+        Assert-Phase ((Send-TestHttp /api/jobs/text POST $query $headers).status -eq 409) 'concurrent text'
+        Assert-Phase ((Send-TestHttp "$route/cancel" POST @{} $headers).status -eq 200) 'cancel route'
+        $null=Wait-TestTranslationJob $route cancelled
+        $query.text='Sales'
+        $retry=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
+        Assert-Phase ($retry.displayText -ceq 'Sales') 'retry after cancel'
+    }
+}
+Invoke-Case Server 'TextValidation' {
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $query=@{text='売上';direction='ja_to_en';style='full';unitMode='oku';back_check=$false}
+        Assert-Phase ((Send-TestHttp /api/translate/text POST $query $headers).status -eq 404) 'retired text route'
+        foreach($entry in (@{text=' ';direction='bad';style='bad';unitMode='bad';back_check='false'}).GetEnumerator()){
+            $bad=$query.Clone()
+            $bad[$entry.Key]=$entry.Value
+            Assert-Phase ((Send-TestHttp /api/jobs/text POST $bad $headers).status -eq 400) "text validation $($entry.Key)"
+        }
+    }
+}
+Invoke-Case Server 'InitialTheme' {
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        foreach($choice in 'dark','system','light'){
+            $reply=Send-TestHttp /api/settings POST @{theme=$choice;preset='iris'} $headers
+            Assert-Phase ($reply.status -eq 200) 'save theme'
+            $html=(Send-TestHttp "/?token=$($info.token)" GET $null @{}).body
+            $tag=[regex]::Match($html,'<html\b[^>]*>').Value
+            Assert-Phase ($tag.Contains('data-theme="'+$choice+'"') -and $tag.Contains('data-preset="iris"')) "first paint $choice iris"
+        }
+    }
+}
+Invoke-Case Server 'GlossaryErrors' {
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $term=@{source='合成語';target='First'}
+        Assert-Phase ((Send-TestHttp /api/glossary POST $term $headers).status -eq 200) 'seed term'
+        foreach($code in 'term_conflict','invalid_term','invalid_glossary'){
+            if($code -eq 'invalid_term'){$term.source=' '}
+            if($code -eq 'invalid_glossary'){
+                [IO.File]::WriteAllText("$env:YAKULINGO_V0_DATA_ROOT\glossary.tsv",'broken',[Text.Encoding]::UTF8)
+                $reply=Send-TestHttp /api/glossary GET $null $headers
+            }else{$reply=Send-TestHttp /api/glossary POST $term $headers}
+            Assert-Phase ($reply.status -eq 400 -and ($reply.body|ConvertFrom-Json).code -ceq $code) "glossary $code HTTP $($reply.status)"
+        }
+    }
+}
 Invoke-Case Server 'GlossaryAndText' {
     $bundle="$app\data\glossary_merged.tsv"
     $before=(Get-FileHash $bundle).Hash
@@ -70,11 +136,11 @@ Invoke-Case Server 'GlossaryAndText' {
             Assert-Phase ($list.terms.Count -eq 1 -and $list.terms[0].Target -ceq $term.target -and [IO.File]::ReadAllText($user).Contains($term.target)) 'user glossary'
         }
         $query=@{text='合成語';direction='ja_to_en';style='full';unitMode='oku';back_check=$false}
-        $result=(Send-TestHttp /api/translate/text POST $query $headers).body|ConvertFrom-Json
+        $result=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
         Assert-Phase ($result.displayText -ceq 'Second') 'glossary not applied'
         $list=(Send-TestHttp /api/glossary DELETE $term $headers).body|ConvertFrom-Json
         Assert-Phase ($list.terms.Count -eq 0 -and (Get-FileHash $bundle).Hash -eq $before) 'glossary delete'
-        $deleted=(Send-TestHttp /api/translate/text POST $query $headers).body|ConvertFrom-Json
+        $deleted=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
         Assert-Phase ($deleted.displayText -ceq 'Result') 'removed term still used'
         $null=Send-TestHttp /api/settings POST @{unitMode='bn'} $headers
         Assert-Phase (((Send-TestHttp /api/settings GET $null $headers).body|ConvertFrom-Json).unitMode -eq 'bn') 'settings'
@@ -91,5 +157,13 @@ Invoke-Case Server 'GlossaryAndText' {
         Assert-Phase ($csv -ceq 'Operating Profit does not exceed 1.5bn,00123') "file output $csv"
         Assert-Phase (!(Get-ChildItem "$env:YAKULINGO_V0_DATA_ROOT\tmp" -File -Recurse)) 'temporary output'
         Write-Host "HTTP output $csv"
+        $request.style='invalid'
+        Assert-Phase ((Send-TestHttp /api/jobs/file POST $request $headers).status -eq 400) 'invalid file style'
+        $request.style='brief'
+        $start=(Send-TestHttp /api/jobs/file POST $request $headers).body|ConvertFrom-Json
+        $brief=Wait-TestTranslationJob "/api/jobs/$($start.id)" succeeded
+        $short=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($brief.data))
+        Assert-Phase ($short -ceq 'OP does not exceed 1.5bn,00123') "brief file $short"
+        Write-Host "HTTP brief $short"
     }
 }

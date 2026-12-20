@@ -5,14 +5,14 @@
 }
 
 function Invoke-YakuXlsxTranslation {
-    param($Source,$Destination,$Client,[ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',[string]$UnitMode='oku')
+    param($Source,$Destination,$Client,[ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',[string]$UnitMode='oku',[ValidateSet('full','brief')]$Style='full')
     Initialize-YakuOpenXml
     if([IO.Path]::GetFullPath($Source) -eq [IO.Path]::GetFullPath($Destination)){throw 'same_file'}
     $hash=(Get-FileHash -LiteralPath $Source).Hash
     $options=@{direction=$Direction}|ConvertTo-Json -Compress
     $book=[YakuV0.Api]::Extract($Source,$options)|ConvertFrom-Json
     $items=@(foreach($cell in $book.items){
-        $answer=Invoke-YakuTextTranslation -Client $Client -Text $cell.text -Direction $Direction -UnitMode $UnitMode -AuditFile -StyleIds $cell.styleIds
+        $answer=Invoke-YakuTextTranslation -Client $Client -Text $cell.text -Direction $Direction -UnitMode $UnitMode -AuditFile -Style $Style -StyleIds $cell.styleIds
         @{itemId=$cell.itemId;text=$answer.displayText}
     })
     $part=$Destination+'.'+[guid]::NewGuid().ToString('N')+'.tmp'

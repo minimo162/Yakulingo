@@ -37,7 +37,11 @@ function Complete-YakuWorker($Job){
     }catch{
         $code=$_.Exception.GetBaseException().Message
         if($code -notin 'model_limit','cancelled','signin_required','pass2_issues','translation_audit','invalid_item_ids','security_check','service_busy','truncated','invalid_ocr_output','timeout','stall_timeout'){$code='translation_failed'}
-        @{status=$code;code=$code}
+        $failure=@{status=$code;code=$code}
+        if($Job.state.ContainsKey('pdfPages') -and $Job.state.pdfPages.Count){
+            $failure.partial=$Job.state.pdfPages.ToArray()
+        }
+        $failure
     }finally{$Job.shell.Dispose()}
 }
 function Get-YakuSettings($AppRoot,$Changes){
@@ -138,7 +142,12 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 $asset=switch($path){'/'{'index.html'} default{$path.Substring(1)}}
                 $type=@{'index.html'='text/html';'app.js'='application/javascript';'styles.css'='text/css'}[$asset]
                 $content=[IO.File]::ReadAllText("$PSScriptRoot\..\www\$asset")
-                if($path -eq '/'){$content=$content.Replace('{{SESSION}}',$Server.Token)}
+                if($path -eq '/'){
+                    $settings=Get-YakuSettings $Context.AppRoot $null
+                    $content=$content.Replace('{{SESSION}}',$Server.Token)
+                    $content=$content.Replace('data-theme="system"','data-theme="'+$settings.theme+'"')
+                    $content=$content.Replace('data-preset="space"','data-preset="'+$settings.preset+'"')
+                }
                 [YakuV0.UiHttp]::Reply($socket,200,$type,$content)
             }elseif($method -eq 'GET' -and $path -eq '/api/ready'){
                 Confirm-YakuLaunch $Context.Root $Context.Version
@@ -147,8 +156,16 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 $run=$false
                 Send-YakuJson $socket @{ok=$true}
             }elseif($path -eq '/api/glossary' -and $method -in 'GET','POST','PUT','DELETE'){
-                if($method -ne 'GET'){Set-YakuUserTerm $method $body.source $body.target}
-                Send-YakuJson $socket @{terms=@(Get-YakuUserTerms | Select-Object Source,Target)}
+                try{
+                    if($method -ne 'GET'){Set-YakuUserTerm $method $body.source $body.target}
+                    $terms=@(Get-YakuUserTerms | Select-Object Source,Target)
+                }catch{
+                    $code=$_.Exception.GetBaseException().Message
+                    if($code -notin 'invalid_term','term_conflict','invalid_glossary'){throw}
+                    Send-YakuJson $socket @{code=$code} 400
+                    continue
+                }
+                Send-YakuJson $socket @{terms=$terms}
             }elseif($path -eq '/api/settings' -and $method -in 'GET','POST'){
                 $changes=if($method -eq 'POST'){
                     if(!$request.Body -or $request.Body.TrimStart()[0] -ne '{'){throw 'invalid_settings'}
@@ -165,25 +182,27 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             }elseif($method -eq 'POST' -and $path -eq '/api/signin'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
                 $job=Start-YakuWorker $body $Context signin $socket
-            }elseif($method -eq 'POST' -and $path -in '/api/translate/text','/api/jobs/file','/api/jobs/pdf','/api/jobs/ocr'){
+            }elseif($method -eq 'POST' -and $path -in '/api/jobs/text','/api/jobs/file','/api/jobs/pdf','/api/jobs/ocr'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
                 if($path -ne '/api/jobs/ocr' -and ($body.direction -notin 'ja_to_en','en_to_ja' -or $body.unitMode -notin 'oku','bn')){throw 'invalid_options'}
-                if($path -eq '/api/translate/text'){
-                    if(!$body.text.Trim() -or $body.style -notin 'full','brief' -or $body.back_check -isnot [bool]){throw 'invalid_input'}
-                    $job=Start-YakuWorker $body $Context text $socket
+                $kind=if($path -eq '/api/jobs/text'){
+                    if($body.text -isnot [string] -or !$body.text.Trim() -or $body.style -isnot [string] -or
+                        $body.style -notin 'full','brief' -or $body.back_check -isnot [bool]){throw 'invalid_input'}
+                    'text'
+                }elseif($path -eq '/api/jobs/pdf'){
+                    Assert-YakuPdfJob $body
+                    'pdf'
+                }elseif($path -eq '/api/jobs/ocr'){
+                    if($request.Body.TrimStart()[0] -ne '{'){throw 'invalid_input'}
+                    Assert-YakuOcrJob $body
+                    'ocr'
                 }else{
-                    $kind=if($path -eq '/api/jobs/pdf'){
-                        Assert-YakuPdfJob $body
-                        'pdf'
-                    }elseif($path -eq '/api/jobs/ocr'){
-                        if($request.Body.TrimStart()[0] -ne '{'){throw 'invalid_input'}
-                        Assert-YakuOcrJob $body
-                        'ocr'
-                    }else{'file'}
-                    $job=Start-YakuWorker $body $Context $kind $null
-                    $completed=$null
-                    Send-YakuJson $socket @{id=$job.state.id}
+                    if($body.PSObject.Properties['style'] -and ($body.style -isnot [string] -or $body.style -notin 'full','brief')){throw 'invalid_options'}
+                    'file'
                 }
+                $job=Start-YakuWorker $body $Context $kind $null
+                $completed=$null
+                Send-YakuJson $socket @{id=$job.state.id}
             }elseif($path -match '^/api/jobs/([a-f0-9]{32})(/cancel)?$'){
                 $id=$Matches[1]
                 if($job -and $id -eq $job.state.id){

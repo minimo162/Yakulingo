@@ -62,6 +62,8 @@ function Invoke-YakuPdfTranslation($State,$Client,$Body){
     $folder=[IO.Path]::GetFullPath((Join-Path (Get-YakuDataDir) "tmp\pdf\$($State.id)"))
     $missing=[Collections.Generic.List[int]]::new()
     $pages=[Collections.Generic.List[object]]::new()
+    # Only EndInvoke's failure path consumes this list, after the worker has stopped.
+    $State.pdfPages=$pages
     $inputCount=0
     $outputCount=0
     $ownsFolder=$false

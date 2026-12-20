@@ -1,6 +1,6 @@
 ﻿function Invoke-PdfEdge($Width,$Scenario,$Data,[string]$PrintFile){
     $params=@{scenario=$Scenario;files=$Data}|ConvertTo-Json -Depth 4 -Compress
-    $source=[IO.File]::ReadAllText("$app\www\app.js")+"`r`nconst pdfTest=$params;`r`n"+[IO.File]::ReadAllText("$dev\tests\PdfProbe.js")
+    $source=[IO.File]::ReadAllText("$app\www\app.js")+"`r`nconst pdfTest=$params;`r`n"+[IO.File]::ReadAllText("$dev\tests\UiActions.js")+[IO.File]::ReadAllText("$dev\tests\PdfProbe.js")
     [IO.File]::WriteAllText("$copy\www\app.js",$source,[Text.Encoding]::UTF8)
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=$browser
@@ -60,6 +60,9 @@ foreach($width in 1100,900,390){
     Invoke-Case PdfBrowser "EditAndExport-$width" {
         Invoke-PdfBrowserCase {Invoke-PdfEdge $width edit $data}
     }
+}
+Invoke-Case PdfBrowser 'ProtectDocument' {
+    Invoke-PdfBrowserCase {Invoke-PdfEdge 1100 protect $data}
 }
 Invoke-Case PdfBrowser 'AuditWarning' {
     $env:YAKU_PDF_SCENARIO='warnings'

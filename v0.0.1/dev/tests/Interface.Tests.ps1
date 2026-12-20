@@ -53,6 +53,19 @@ Invoke-Case UI 'Navigation' {
     }
     Assert-Phase ($js -match 'ctrlKey' -and $js -match 'Escape') 'keyboard handling'
 }
+Invoke-Case UI 'ConfirmationAndControls' {
+    foreach($file in Get-ApplicationWebFiles | Where-Object Extension -in '.js','.mjs','.html'){
+        Assert-Phase ([IO.File]::ReadAllText($file.FullName) -notmatch '\b(confirm|alert)\s*\(') "native prompt $($file.Name)"
+    }
+    $html=[IO.File]::ReadAllText("$app\www\index.html")
+    foreach($id in 'cancel','reset','pdfDiscard','pdfCancel','ocrCancel'){
+        Assert-Phase ($html -match ('<button\b[^>]*\bid="'+$id+'"[^>]*>\s*キャンセル\s*</button>')) "cancel label $id"
+    }
+}
+Invoke-Case UI 'InitialSystemTheme' {
+    $css=[IO.File]::ReadAllText("$app\www\styles.css")
+    Assert-Phase ($css -match '(?s)@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\).*?data-theme\s*=\s*[''"]?system\b') 'system dark CSS'
+}
 Invoke-Case UI 'StorageKeys' {
     foreach($scriptFile in Get-ApplicationWebFiles | Where-Object Extension -in '.js','.mjs'){
         $js = [IO.File]::ReadAllText($scriptFile.FullName)

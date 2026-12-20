@@ -1,5 +1,12 @@
 ﻿Invoke-Case Server 'AppWindow' {
-    $arguments='-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "{0}\tests\Start-TestHost.ps1" -AppRoot "{1}"' -f $dev,$app
+    # Keep the production --app URL and lifecycle while exercising it in headless Edge.
+    $copy="$sandbox\app"
+    Copy-Item -LiteralPath $app -Destination $copy -Recurse
+    $launcher="$copy\src\Launcher.ps1"
+    $source=[IO.File]::ReadAllText($launcher,[Text.Encoding]::UTF8)
+    Assert-Phase ([regex]::Matches($source,'--app=http://').Count -eq 1) 'expected one Edge app launch'
+    [IO.File]::WriteAllText($launcher,$source.Replace('--app=http://','--headless --disable-background-networking --app=http://'),[Text.Encoding]::UTF8)
+    $arguments='-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "{0}\tests\Start-TestHost.ps1" -AppRoot "{1}"' -f $dev,$copy
     $hostProcess=Start-Process "$PSHOME\powershell.exe" -ArgumentList $arguments -PassThru -WindowStyle Hidden
     try{
         $null=$hostProcess.Handle

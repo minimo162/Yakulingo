@@ -89,6 +89,13 @@ foreach ($extension in 'xlsx','xlsm') {
         $result = Invoke-YakuXlsxTranslation -Source $source -Destination $output -Client $client
         Assert-Phase ((Get-FileHash $source).Hash -ceq $hash) 'source changed'
         Write-Host "$extension source SHA256=$hash"
+        $short="$sandbox\brief.$extension"
+        $null=Invoke-YakuXlsxTranslation -Source $source -Destination $short -Client $client -Style brief -UnitMode bn
+        [IO.Compression.ZipFile]::ExtractToDirectory($short,"$sandbox\short")
+        $briefSheet=[xml][IO.File]::ReadAllText("$sandbox\short\xl\worksheets\sheet1.xml")
+        $briefText=$briefSheet.worksheet.sheetData.row[0].c.is.t
+        Assert-Phase ($briefText -ceq 'OP does not exceed 1.5bn') "brief workbook $briefText"
+        Write-Host "$extension brief $briefText"
         Assert-Phase ($result.pass2.checked -gt 0 -and $result.pass2.issues.Count -eq 0) 'pass 2 audit'
         [IO.Compression.ZipFile]::ExtractToDirectory($output,"$sandbox\after")
         $xl = "$sandbox\after\xl"
