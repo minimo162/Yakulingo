@@ -122,7 +122,7 @@ function ConvertTo-YakuUpdateFailure([Exception]$Exception){
     }
 }
 function Get-YakuUpdateBaseUri {
-    [uri]'https://github.com/minimo162/vpack/releases/download/yakulingo/'
+    [uri]'https://github.com/minimo162/Yakulingo/releases/latest/download/'
 }
 function New-YakuUpdateRequest([uri]$Address){
     [YakuV0.UpdateHttp]::Request($Address)
@@ -139,7 +139,7 @@ function Compare-YakuUpdate($Version,$Current){
     'available'
 }
 function Test-YakuUpdateEnabled {
-    $env:YAKULINGO_V0_PUBLIC_UPDATE -ceq '1'
+    $env:YAKULINGO_V0_PUBLIC_UPDATE -cne '0'
 }
 function Invoke-YakuUpdateCheck([Parameter(Mandatory)]$CurrentVersion){
     if(!(Test-YakuUpdateEnabled)){throw 'update_disabled'}

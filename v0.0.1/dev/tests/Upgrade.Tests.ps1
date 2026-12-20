@@ -2,11 +2,11 @@
 Add-Type -Path "$dev\tests\RedirectServer.cs"
 Add-Type -Path "$dev\tests\AssetServer.cs"
 Invoke-Case Update 'ProductionSource' {
-    Assert-Phase ((Get-YakuUpdateBaseUri).AbsoluteUri -ceq 'https://github.com/minimo162/vpack/releases/download/yakulingo/') 'wrong release source'
+    Assert-Phase ((Get-YakuUpdateBaseUri).AbsoluteUri -ceq 'https://github.com/minimo162/Yakulingo/releases/latest/download/') 'wrong release source'
 }
-foreach($mode in 'five','six','external'){
+foreach($mode in 'two','three','five','six','external'){
     Invoke-Case Update "Redirect-$mode" {
-        $hops=if($mode -eq 'five'){5}else{6}
+        $hops=@{two=2;three=3;five=5;six=6;external=6}[$mode]
         $http=[RedirectServer]::new($hops,($mode -eq 'external'))
         $dest="$sandbox\body"
         $reason=''
@@ -17,7 +17,7 @@ foreach($mode in 'five','six','external'){
             Invoke-YakuUpdateDownloadCore ($http.Origin+'/') $dest 1024 {param($address) New-YakuUpdateRequest $address}
         }catch{$reason=$_.Exception.GetBaseException().Message}
         finally{$env:YAKU_TEST_PORT=$savedPort;$http.Dispose()}
-        if($mode -eq 'five'){Assert-Phase (!$reason -and [IO.File]::ReadAllText($dest) -ceq 'OK') 'five hops'}
+        if($hops -le 5){Assert-Phase (!$reason -and [IO.File]::ReadAllText($dest) -ceq 'OK') "$hops hops"}
         else{
             $expected=if($mode -eq 'six'){'redirect_limit'}else{'update_url'}
             Assert-Phase ($reason -eq $expected -and !(Test-Path $dest)) "redirect $reason"

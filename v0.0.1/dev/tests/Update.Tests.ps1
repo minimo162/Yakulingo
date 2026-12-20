@@ -113,32 +113,32 @@ Invoke-Case Update 'ExistingSibling' {
     Assert-Phase (!(Test-Path $pointer)) 'pointer written'
     Assert-Phase (@(Get-ChildItem $existing -Force).Count -eq 1 -and [IO.File]::ReadAllText("$existing\keep.txt") -ceq 'keep') 'existing folder changed'
 }
-foreach ($url in 'https://github.com/','https://objects.githubusercontent.com/','http://github.com/','https://github.com:8443/','https://evil.example/','https://github.com.example/',('https://test' + '@github.com/'),'http://127.0.0.1/') {
+foreach ($url in 'https://github.com/','https://objects.githubusercontent.com/','https://release-assets.githubusercontent.com/','http://github.com/','https://github.com:8443/','https://evil.example/','https://github.com.example/',('https://test' + '@github.com/'),'http://127.0.0.1/') {
     Invoke-Case Update "Url-$url" {
         $allowed = Test-YakuUpdateUri -Uri ([uri]$url)
-        $expected = $url -in 'https://github.com/','https://objects.githubusercontent.com/'
+        $expected = $url -in 'https://github.com/','https://objects.githubusercontent.com/','https://release-assets.githubusercontent.com/'
         Assert-Phase ($allowed -is [bool] -and $allowed -eq $expected) 'URL policy'
     }
 }
-foreach($mode in $null,'true','0'){
-    Invoke-Case Update "Disabled-$mode" {
-        . "$app\src\Paths.ps1"
-        . "$app\src\InAppUpdate.ps1"
-        $env:YAKULINGO_V0_PUBLIC_UPDATE=$mode
-        $attempts=[Collections.Generic.List[string]]::new()
-        function Receive-YakuAsset($Directory,$Name,$Limit){$attempts.Add($Name);throw 'unexpected download'}
-        $errorsSeen=@(foreach($operation in 'check','apply'){
-            try{
-                if($operation -eq 'check'){Invoke-YakuUpdateCheck -CurrentVersion '0.0.1'}
-                else{Invoke-YakuUpdateApply '0.0.2' -CurrentVersion '0.0.1' -Root $sandbox}
-            }catch{$_.Exception.GetBaseException().Message}
-        })
-        Assert-Phase (!$attempts.Count -and ($errorsSeen -join ',') -ceq 'update_disabled,update_disabled') "downloads=$($attempts.Count) errors=$errorsSeen"
-    }
-}
-Invoke-Case Update 'ExplicitEnablement' {
+Invoke-Case Update 'Disabled-0' {
+    . "$app\src\Paths.ps1"
     . "$app\src\InAppUpdate.ps1"
-    Assert-Phase (!(Test-YakuUpdateEnabled)) 'inherited update permission'
-    $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
-    Assert-Phase (Test-YakuUpdateEnabled) 'explicit permission ignored'
+    $env:YAKULINGO_V0_PUBLIC_UPDATE='0'
+    $attempts=[Collections.Generic.List[string]]::new()
+    function Receive-YakuAsset($Directory,$Name,$Limit){$attempts.Add($Name);throw 'unexpected download'}
+    $errorsSeen=@(foreach($operation in 'check','apply'){
+        try{
+            if($operation -eq 'check'){Invoke-YakuUpdateCheck -CurrentVersion '0.0.1'}
+            else{Invoke-YakuUpdateApply '0.0.2' -CurrentVersion '0.0.1' -Root $sandbox}
+        }catch{$_.Exception.GetBaseException().Message}
+    })
+    Assert-Phase (!$attempts.Count -and ($errorsSeen -join ',') -ceq 'update_disabled,update_disabled') "downloads=$($attempts.Count) errors=$errorsSeen"
+}
+Invoke-Case Update 'DefaultEnabled' {
+    . "$app\src\InAppUpdate.ps1"
+    Assert-Phase (Test-YakuUpdateEnabled) 'default update disabled'
+    foreach($mode in '1','true','false','00'){
+        $env:YAKULINGO_V0_PUBLIC_UPDATE=$mode
+        Assert-Phase (Test-YakuUpdateEnabled) "unexpected opt-out: $mode"
+    }
 }

@@ -170,6 +170,7 @@ Invoke-Case Server 'GlossaryAndText' {
     }
 }
 Invoke-Case Server 'UpdatesDisabled' {
+    $env:YAKULINGO_V0_PUBLIC_UPDATE='0'
     Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
         $failed=@(foreach($action in 'check','apply'){
             $response=Send-TestHttp "/api/update/$action" POST @{confirm=$true;version='0.0.2'} $headers
@@ -181,8 +182,8 @@ Invoke-Case Server 'UpdatesDisabled' {
     }
 }
 Invoke-Case Server 'UpdateConfirmation' {
-    $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
     Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        Assert-Phase ($true -eq ((Send-TestHttp /api/ready GET $null $headers).body|ConvertFrom-Json).updateEnabled) 'default ready update flag'
         Assert-Phase ((Send-TestHttp /api/update/apply POST @{} $headers).status -eq 400) 'unconfirmed update'
     }
 }

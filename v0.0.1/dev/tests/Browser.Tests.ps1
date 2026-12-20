@@ -1,6 +1,6 @@
 ﻿foreach($publicUpdate in $false,$true){
 Invoke-Case UI "EdgeSmoke-$publicUpdate" {
-    if($publicUpdate){$env:YAKULINGO_V0_PUBLIC_UPDATE='1'}
+    if(!$publicUpdate){$env:YAKULINGO_V0_PUBLIC_UPDATE='0'}
     . "$app\src\Launcher.ps1"
     $env:YAKU_TEXT_SCENARIO='delay'
     $browser=Get-YakuEdge
@@ -18,6 +18,7 @@ window.fetch=(input,options)=>{
     const path=new URL(input.url||input,location.href).pathname;
     if(path.startsWith('/api/update/')){
         probeRequests.push(path);
+        if(probeEnabled && path==='/api/update/check')return Promise.resolve(Response.json({status:'current',version:'0.0.1'}));
         return Promise.resolve(Response.json({code:'update_disabled'},{status:403}));
     }
     return probeSend(input,options);

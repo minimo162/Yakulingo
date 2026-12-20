@@ -1,4 +1,4 @@
-# YakuLingo（ECM資料英訳ツール）
+﻿# YakuLingo（ECM資料英訳ツール）
 
 現行版は `v0.0.1` です。業務版 Microsoft 365 Copilot を使って、文章、Excel、CSV、PDF、画面の選択範囲を翻訳します。Windows PowerShell 5.1、.NET Framework 4.8、Microsoft Edge が必要です。
 
@@ -8,7 +8,9 @@
 2. 初回は「サインインを確認」を選び、設定画面から業務版 Copilot にサインインします。
 3. 翻訳結果は画面を閉じる前に保存してください。操作方法と送信内容は [利用ガイド](v0.0.1/README.md) を参照してください。
 
-標準の配布方法は共有フォルダの `bootstrap.ps1` です。`current.txt` が指す版をローカルに複製し、初回導入時に `manifest.json` のサイズと SHA-256 を照合します。共有先の更新は次回起動時に反映されます。公開 GitHub からの更新は既定で無効で、起動時に自動照会しません。
+標準の配布方法は共有フォルダの `bootstrap.ps1` です。`current.txt` が指す版をローカルに複製し、初回導入時に `manifest.json` のサイズと SHA-256 を照合します。共有先の更新は次回起動時に反映されます。
+
+[minimo162/Yakulingo の最新の正式リリース](https://github.com/minimo162/Yakulingo/releases/latest)（タグ例 `v0.0.1`）からの更新確認は既定で有効です。起動時に新版を自動で確認し、適用は設定画面で行います。起動前に環境変数 `YAKULINGO_V0_PUBLIC_UPDATE=0` を設定すると、更新の確認と適用を無効にできます。
 
 ## 開発と配布
 

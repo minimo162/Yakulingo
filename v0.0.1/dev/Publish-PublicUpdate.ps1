@@ -4,26 +4,19 @@ param([Parameter(Mandatory)][string]$OutputDir,[string]$GhPath='gh')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\app\src\InAppUpdate.ps1"
 $manifest=Confirm-YakuPackage $OutputDir
-$repo='minimo162/vpack'
-$tag='yakulingo'
+$repo='minimo162/Yakulingo'
+$tag="v$($manifest.version)"
+$title="YakuLingo $tag"
 $paths=@($manifest.asset,'manifest.json','SHA256SUMS.txt','update-files.txt' | ForEach-Object {Join-Path $OutputDir $_})
-function Get-LatestTag {
-    $latest=& $GhPath api "repos/$repo/releases/latest" --jq .tag_name
-    if($LASTEXITCODE -or $latest -cnotmatch '\Aallin-[\w.-]+-public\z'){throw 'unexpected_latest'}
-    $latest
-}
-$before=Get-LatestTag
-$null=& $GhPath release view $tag --repo $repo --json tagName
-$exists=$LASTEXITCODE -eq 0
-try{
-    if($PSCmdlet.ShouldProcess("$repo/$tag",'Publish prerelease --latest=false')){
-        if($exists){
-            & $GhPath release edit $tag --repo $repo --latest=false --prerelease
-            if($LASTEXITCODE){throw 'edit_failed'}
-            & $GhPath release upload $tag @paths --repo $repo --clobber
-        }else{
-            & $GhPath release create $tag @paths --repo $repo --latest=false --prerelease --notes "v$($manifest.version)"
-        }
+if($PSCmdlet.ShouldProcess("$repo/$tag",'Publish latest release')){
+    $null=& $GhPath release view $tag --repo $repo --json tagName
+    if($LASTEXITCODE -eq 0){
+        & $GhPath release upload $tag @paths --repo $repo --clobber
+        if($LASTEXITCODE){throw 'upload_failed'}
+        & $GhPath release edit $tag --repo $repo --title $title --draft=false --prerelease=false --latest
+        if($LASTEXITCODE){throw 'edit_failed'}
+    }else{
+        & $GhPath release create $tag @paths --repo $repo --title $title --notes $tag --latest
         if($LASTEXITCODE){throw 'publish_failed'}
     }
-}finally{if((Get-LatestTag) -cne $before){throw 'latest_changed'}}
+}

@@ -562,6 +562,7 @@ async function start(){
         syncTheme();
         check.disabled=apply.disabled=info.updateEnabled!==true;
         if(check.disabled)showUpdateFailure(new Error('update_disabled'));
+        else void checkVersion();
         onboardingPending=settings.onboarding==='pending';
         intro.hidden=!onboardingPending;
         if(info.settingsNotice==='settings_recovery_failed')report('設定を復旧できないため既定値で起動しました。設定ファイルの権限を確認してください。','warn');

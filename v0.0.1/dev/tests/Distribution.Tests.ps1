@@ -45,32 +45,37 @@
         Assert-Phase ($ready.version -ceq '0.0.1') 'release not bootable'
     }
 }
-foreach ($mode in 'stable','unexpected','changed') {
-    Invoke-Case Distribution "PublishWhatIf-$mode" {
+foreach ($mode in 'whatIf','create','existing','uploadFailure') {
+    Invoke-Case Distribution "Publish-$mode" {
         $dist = "$sandbox\dist"
         & "$dev\Build-Release.ps1" -OutputDir $dist
         $publish = Get-Command "$dev\Publish-PublicUpdate.ps1"
-        foreach ($parameter in 'WhatIf','GhPath','OutputDir') {
-            Assert-Phase ($publish.Parameters.ContainsKey($parameter)) "missing $parameter"
-        }
-        $beforeTag = if ($mode -eq 'unexpected') { 'other' } else { 'allin-one-public' }
-        $afterTag = if ($mode -eq 'changed') { 'allin-two-public' } else { $beforeTag }
-        $rejected = $false
+        $reason = ''
         $savedPath = $env:PATH
         try {
             $env:PATH = $PSHOME
-            & $publish -OutputDir $dist -GhPath "$dev\tests\MockGh.ps1" -WhatIf
-        } catch { $rejected = $true } finally { $env:PATH = $savedPath }
-        $calls = [IO.File]::ReadAllLines("$sandbox\gh.calls")
-        $reads = @($calls -match '^api repos/minimo162/vpack/releases/latest(?: |$)')
-        $views = @($calls -match '^release view yakulingo(?: |$)')
-        Assert-Phase ($calls.Count -eq ($reads.Count + $views.Count)) 'unexpected gh operation'
-        if ($mode -eq 'unexpected') {
-            Assert-Phase ($reads.Count -eq 1 -and !$views.Count) 'unexpected latest not blocked'
-        } else {
-            Assert-Phase ($reads.Count -eq 2 -and $views.Count -eq 1 -and $calls[1] -eq $views[0]) 'latest read order'
+            & $publish -OutputDir $dist -GhPath "$dev\tests\MockGh.ps1" -WhatIf:($mode -eq 'whatIf')
+        } catch { $reason = $_.Exception.Message } finally { $env:PATH = $savedPath }
+        $log = "$sandbox\gh.calls"
+        if ($mode -eq 'whatIf') {
+            Assert-Phase (!$reason -and !(Test-Path $log)) "WhatIf called gh or failed: $reason"
+            return
         }
-        Assert-Phase ($rejected -eq ($mode -ne 'stable')) 'latest protection'
+        $calls = [IO.File]::ReadAllLines($log)
+        $assets = "$dist\YakuLingo-v0.0.1.zip $dist\manifest.json $dist\SHA256SUMS.txt $dist\update-files.txt"
+        $target = '--repo minimo162/Yakulingo'
+        $expected = @("release view v0.0.1 $target --json tagName")
+        if ($mode -eq 'create') {
+            $expected += "release create v0.0.1 $assets $target --title YakuLingo v0.0.1 --notes v0.0.1 --latest"
+        } else {
+            $expected += "release upload v0.0.1 $assets $target --clobber"
+            if ($mode -eq 'existing') {
+                $expected += "release edit v0.0.1 $target --title YakuLingo v0.0.1 --draft=false --prerelease=false --latest"
+            }
+        }
+        $expectedReason = if ($mode -eq 'uploadFailure') { 'upload_failed' } else { '' }
+        Assert-Phase ($reason -ceq $expectedReason) "publish error: $reason"
+        Assert-Phase (($calls -join '|') -ceq ($expected -join '|')) "unexpected gh calls: $calls"
     }
 }
 Invoke-Case Distribution 'SharedFolder' {

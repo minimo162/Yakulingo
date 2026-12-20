@@ -261,7 +261,11 @@
         }
         check(byId('version').textContent==='v0.0.1','ready');
         check(document.activeElement===source,'startup focus');
-        check(!probeRequests.length,'startup update '+probeRequests.length);
+        check(probeRequests.join(',')===(probeEnabled?'/api/update/check':''),'startup requests '+probeRequests);
+        if(probeEnabled){
+            await wait(()=>!byId('check').disabled,'startup check');
+            check(!byId('apply').disabled && byId('update').textContent==='最新の版です。','startup result');
+        }
         if(!probeEnabled){
             const intro=byId('onboarding');
             if(innerWidth>=768){
