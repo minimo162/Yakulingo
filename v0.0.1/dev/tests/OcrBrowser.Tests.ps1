@@ -7,7 +7,7 @@
     $env:YAKU_OCR_CAPTURE=@{width=720;height=64;image=$image}|ConvertTo-Json -Compress
     $env:COPILOT_BRIDGE_MOCK_REPLY="[[SOURCE]]`n$ocrSource`n[[TRANSLATION]]`nSales 13% met the target OCROUTPUT"
     if($Scenario -eq 'cancel'){$env:YAKU_OCR_SCENARIO='delay'}
-    $probe=[IO.File]::ReadAllText("$dev\tests\OcrProbe.js")
+    $probe=[IO.File]::ReadAllText("$dev\tests\UiActions.js")+[IO.File]::ReadAllText("$dev\tests\OcrProbe.js")
     [IO.File]::AppendAllText("$copy\www\app.js","`r`nconst ocrScenario='$Scenario';`r`n"+$probe,[Text.Encoding]::UTF8)
     Invoke-TestHost $ocrHost -TestApp $copy -Check {
         $start=[Diagnostics.ProcessStartInfo]::new()

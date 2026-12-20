@@ -33,7 +33,7 @@ function Invoke-Case([string]$Group, [string]$Name, [scriptblock]$Body) {
         TEMP=$sandbox; TMP=$sandbox; LOCALAPPDATA="$sandbox\Local"
         YAKULINGO_V0_DATA_ROOT="$sandbox\Local\YakuLingo\v0"
         COPILOT_BRIDGE_ALLOW_MOCK='1'; COPILOT_BRIDGE_MOCK_SCENARIO=$null
-        COPILOT_BRIDGE_MOCK_REPLY=$null; COPILOT_BRIDGE_MOCK_NEWCHAT_MS=$null; COPILOT_BRIDGE_MOCK_LIMITED=$null; YAKU_PDF_SCENARIO=$null;
+        COPILOT_BRIDGE_MOCK_REPLY=$null; COPILOT_BRIDGE_MOCK_NEWCHAT_MS=$null; COPILOT_BRIDGE_MOCK_LIMITED=$null; YAKU_PDF_SCENARIO=$null; YAKU_TEXT_SCENARIO=$null;
         YAKU_OCR_SCENARIO=$null; YAKU_OCR_CAPTURE=$null; YAKULINGO_NUMERIC_MASKING=$null
     }
     try {

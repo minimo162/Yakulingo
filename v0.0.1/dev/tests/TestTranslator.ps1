@@ -55,6 +55,14 @@ function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachm
         }
         return "[[PAGE:$page]]`n[[P:1]] 売上は15億円`n[[P:2]] 注記 [[P:9]] を参照"
     }
+    if($env:YAKU_TEXT_SCENARIO -eq 'delay' -and $Prompt.Contains('CANCELCANARY')){
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        while(!$Client.Cancel){
+            if($timer.Elapsed.TotalSeconds -gt 15){throw 'timeout'}
+            Start-Sleep -Milliseconds 25
+        }
+        throw 'cancelled'
+    }
     $glossary=''
     if($Prompt -cmatch '(?ms)^CURRENT TRANSLATION\r?\n(.+?)\r?\n\r?\nOUTPUT FORMAT'){
         $kind='shorten'

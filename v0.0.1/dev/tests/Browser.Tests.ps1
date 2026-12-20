@@ -1,10 +1,11 @@
 ﻿Invoke-Case UI 'EdgeSmoke' {
     . "$app\src\Launcher.ps1"
+    $env:YAKU_TEXT_SCENARIO='delay'
     $browser=Get-YakuEdge
     $copy="$sandbox\app"
     Copy-Item -LiteralPath $app -Destination $copy -Recurse
     $domSource=[IO.File]::ReadAllText("$app\copilot-bridge\BridgeDom.js")
-    $probe='function readBridge(){'+[Environment]::NewLine+$domSource+[Environment]::NewLine+'return {latest,markStaleBanners};}'+[Environment]::NewLine+[IO.File]::ReadAllText("$dev\tests\Probe.js")
+    $probe='function readBridge(){'+[Environment]::NewLine+$domSource+[Environment]::NewLine+'return {latest,markStaleBanners};}'+[Environment]::NewLine+[IO.File]::ReadAllText("$dev\tests\UiActions.js")+[IO.File]::ReadAllText("$dev\tests\Probe.js")
     [IO.File]::AppendAllText("$copy\www\app.js",[Environment]::NewLine+$probe,[Text.Encoding]::UTF8)
     Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $copy -Check {
         foreach($width in 1100,390){
@@ -14,7 +15,7 @@
             $start.RedirectStandardOutput=$true
             $start.RedirectStandardError=$true
             $start.FileName=$browser
-            $arguments='--headless --no-first-run --disable-background-networking --disable-sync --disable-extensions --disable-gpu --user-data-dir="{0}\profile{1}" --window-size={1},500 --virtual-time-budget=12000 --dump-dom {2}/?token={3}' -f $sandbox,$width,$base,$info.token
+            $arguments='--headless --no-first-run --disable-background-networking --disable-sync --disable-extensions --disable-gpu --user-data-dir="{0}\profile{1}" --window-size={1},500 --virtual-time-budget=30000 --dump-dom {2}/?token={3}' -f $sandbox,$width,$base,$info.token
             $start.Arguments=$arguments
             $child=[Diagnostics.Process]::Start($start)
             $read=$child.StandardOutput.ReadToEndAsync()

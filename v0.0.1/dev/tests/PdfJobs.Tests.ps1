@@ -96,7 +96,9 @@ Invoke-Case PdfJobs 'CancelThirdPage' {
         $progress=(Send-TestHttp $route GET $null $headers).body|ConvertFrom-Json
         Assert-Phase ($progress.pdf.page -eq 3 -and $progress.pdf.pages -eq 6 -and $progress.pdf.done -gt 0) 'job progress'
         Assert-Phase ((Send-TestHttp "$route/cancel" POST @{} $headers).status -eq 200) 'cancel request'
-        Assert-Phase ((Wait-PdfJob $route).status -eq 'cancelled' -and ([IO.File]::ReadAllLines($file) -join ',') -eq '1,2,3') 'continued after cancellation'
+        $cancelled=Wait-PdfJob $route
+        Assert-Phase (($cancelled.partial.page -join ',') -eq '1,2' -and $cancelled.partial[1].paragraphs[0].translation) 'completed PDF pages'
+        Assert-Phase ($cancelled.status -eq 'cancelled' -and ([IO.File]::ReadAllLines($file) -join ',') -eq '1,2,3') 'continued after cancellation'
         Assert-NoPdfTemp
         Assert-Phase ((Wait-PdfJob (Start-PdfTestJob (New-PdfTextJob))).status -eq 'succeeded') 'busy after cancellation'
     }

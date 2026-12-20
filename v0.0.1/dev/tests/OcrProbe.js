@@ -98,9 +98,10 @@
             const x=light(a),y=light(b);
             return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);
         }
-        check(preset.options.length===6,'themes');
-        for(const option of preset.options)for(const mode of ['light','dark']){
-            preset.value=option.value;
+        const colors=sections[4].querySelectorAll('input[type=radio]');
+        check(colors.length===6,'themes');
+        for(const option of colors)for(const mode of ['light','dark']){
+            probePreset(option.value);
             theme.value=mode;
             syncTheme();
             const css=getComputedStyle(panel);
@@ -133,18 +134,29 @@
         check(!visible(byId('style')),'direction');
         change(direction,'ja_to_en');
         change(byId('style'),'brief');
-        change(byId('ocrUnits'),'bn');
-        check(byId('units').value==='bn' && byId('pdfUnits').value==='bn','units');
+        check(visible(byId('unitMode')),'missing unitMode');
+        change(byId('unitMode'),'bn');
+        check(byId('units').value==='bn' && visible(byId('unitMode')),'units');
+        check(button('画面範囲を選択'),'preview label');
         shortcut(',');
         const confirm=byId('ocrConfirm');
         check(visible(confirm) && confirm.checked,'default confirmation');
         if(motion.checked)motion.click();
         check(page.dataset.motion==='off','motion setting');
-        if(ocrScenario!=='result')confirm.click();
+        confirm.click();
+        await pendingSettings;
+        shortcut('4');
+        check(button('範囲を選択して送信') && /業務版\s*M365\s*Copilot/.test(panel.innerText) &&
+            /数値/.test(panel.innerText) && !captures,'immediate notice');
+        if(ocrScenario==='result'){
+            shortcut(',');
+            confirm.click();
+        }
         await pendingSettings;
         shortcut('4');
         check(visible(panel),'Ctrl+4');
         if(ocrScenario==='result'){
+            check(button('画面範囲を選択'),'preview restored');
             let url=await select();
             check(!jobs.length && /業務版\s*M365\s*Copilot/.test(panel.innerText) && /画像/.test(panel.innerText) && /送信/.test(panel.innerText),'consent');
             check(button('送信して翻訳') && button('範囲を選び直す'),'confirmation actions');
@@ -167,23 +179,69 @@
                 check(peek.getAttribute('aria-pressed')==='true' && button(name==='原文'?'訳文':'原文').getAttribute('aria-pressed')==='false','pressed');
                 check(panel.innerText.includes(shown) && !panel.innerText.includes(hidden),'peek');
             }
+            const warning=byId('ocrWarning').innerText;
+            check(warning && visible(byId('ocrWarning')),'visible warning');
+            const group=button('原文').closest('[role=group]');
+            check(group && group.contains(button('訳文')) && !group.contains(byId('ocrCopy')),'toggle group');
+            if(innerWidth>=1024){
+                const a=preview().getBoundingClientRect(),b=byId('ocrText').getBoundingClientRect();
+                check((a.right<=b.left || b.right<=a.left) && a.top<b.bottom && b.top<a.bottom,'side by side');
+            }
             let copied;
             Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
             click('訳文をコピー');
             await wait(()=>copied==='Sales 13% met the target OCROUTPUT','clipboard');
+            await wait(()=>button('コピーしました'),'copy feedback');
+            await wait(()=>button('訳文をコピー'),'copy restored');
+            shortcut('1');
+            source.value='other mode';
+            shortcut('4');
+            check(visible(byId('ocrWarning')) && byId('ocrWarning').innerText===warning,'warning after copy and return');
+            shortcut(',');
+            confirm.click();
+            await pendingSettings;
+            shortcut('4');
+            check(button('範囲を選択して送信') && visible(byId('ocrHint')) && /業務版 M365 Copilot/.test(byId('ocrHint').innerText) &&
+                /数値/.test(byId('ocrHint').innerText) && preview().src===url,'reselect destination');
+            shortcut(',');
+            confirm.click();
+            await pendingSettings;
+            shortcut('4');
             design();
             await narrow('result');
+            byId('new').click();
+            await answerDialog('cancel');
+            const oldText={};
+            for(const name of ['原文','訳文']){
+                click(name);
+                oldText[name]=byId('ocrText').innerText;
+                check(oldText[name].includes(name==='原文'?'OCRINPUT':'OCROUTPUT'),'old '+name);
+            }
+            for(failure of ['cancelled','capture_failed']){
+                const before=captures;
+                click('範囲を選び直す');
+                await wait(()=>captures===before+1 && !busy && ['warn','bad'].includes(status.dataset.kind),'reselect '+failure);
+                check(preview()?.src===url && !revoked.has(url) && byId('ocrWarning').innerText===warning &&
+                    visible(byId('ocrWarning')),'lost image or warning '+failure);
+                for(const name of ['原文','訳文']){
+                    click(name);
+                    check(byId('ocrText').innerText===oldText[name],'lost '+name);
+                }
+            }
+            failure=undefined;
             click('範囲を選び直す');
-            await wait(()=>captures===3 && preview()?.naturalWidth===720,'reselect');
+            await wait(()=>captures===5 && preview()?.src!==url && preview()?.naturalWidth===720,'reselect');
             released(url);
             url=preview().src;
             byId('new').click();
+            await answerDialog('accept');
             released(url);
+            check(visible(panel) && source.value==='other mode','OCR reset scope');
             shortcut('4');
             url=await select();
             window.dispatchEvent(new Event('pagehide'));
             released(url);
-            check(jobs.length===1,'unexpected resubmit');
+            check(jobs.length===1 && !source.value,'unexpected resubmit or retained source');
         }else if(ocrScenario==='cancel'){
             const url=await select();
             await wait(()=>jobs.length===1 && button('キャンセル') && !button('キャンセル').disabled,'immediate submit');

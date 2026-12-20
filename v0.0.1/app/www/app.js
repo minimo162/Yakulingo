@@ -8,13 +8,55 @@ const buttons = [...document.querySelectorAll('nav button')];
 const sections = [...document.querySelectorAll('section')];
 const system = matchMedia('(prefers-color-scheme: dark)');
 const mobile = matchMedia('(max-width: 767px)');
-let view = 0, busy = false, jobId, candidate;
+let view = 0, busy = false, candidate;
 const source = byId('source'), result = byId('result'), direction = byId('direction');
 const theme = byId('theme'), preset = byId('preset'), motion = byId('motion');
-function report(message, kind = 'info') {
-    const status = byId('status');
-    status.dataset.kind = kind;
-    status.textContent = message;
+const dialog=byId('ask');
+function ask(message,ok){
+    if(dialog.open)return Promise.resolve(false);
+    const previous=document.activeElement;
+    byId('askMessage').textContent=message;
+    byId('askOK').textContent=ok;
+    return new Promise(resolve=>{
+        const finish=accepted=>{
+            dialog.close();
+            dialog.onclick=dialog.oncancel=byId('askOK').onclick=byId('askCancel').onclick=null;
+            byId('askMessage').textContent='';
+            previous.focus();
+            resolve(accepted);
+        };
+        dialog.oncancel=event=>{event.preventDefault();finish(false);};
+        dialog.onclick=event=>{
+            if(event.target!==dialog)return;
+            const box=dialog.getBoundingClientRect();
+            if(event.clientX<box.left || event.clientX>box.right || event.clientY<box.top || event.clientY>box.bottom)finish(false);
+        };
+        byId('askCancel').onclick=()=>finish(false);
+        byId('askOK').onclick=()=>finish(true);
+        dialog.showModal();
+    });
+}
+function notifyAt(status,message,kind){
+    status.setAttribute('role',kind==='bad'?'alert':'status');
+    status.dataset.kind=kind;
+    status.textContent=message;
+}
+function report(message,kind='info'){
+    notifyAt(byId('status'),message,kind);
+}
+const copiedLabels=new Map();
+function copyFeedback(button){
+    let entry=copiedLabels.get(button);
+    if(entry)clearTimeout(entry.timer);
+    else{
+        entry={nodes:[...button.childNodes]};
+        copiedLabels.set(button,entry);
+        button.textContent='コピーしました';
+    }
+    entry.timer=setTimeout(()=>{
+        button.replaceChildren(...entry.nodes);
+        copiedLabels.delete(button);
+    },1600);
 }
 async function api(path, body, method = body ? 'POST' : 'GET') {
     const response = await fetch('/api/' + path, {
@@ -23,24 +65,33 @@ async function api(path, body, method = body ? 'POST' : 'GET') {
         body: JSON.stringify(body)
     });
     const data = await response.json();
-    if (!response.ok || data.code) throw new Error(data.code);
+    if(!response.ok || data.code){
+        const error=new Error(data.code);
+        if(data.partial)error.partial=data.partial;
+        throw error;
+    }
     return data;
 }
 function syncTheme() {
     root.dataset.theme = theme.value === 'system' ? (system.matches ? 'dark' : 'light') : theme.value;
-    root.dataset.preset = preset.value;
+    root.dataset.preset = preset.querySelector(':checked').value;
     root.dataset.motion = motion.checked ? 'on' : 'off';
 }
 let pendingSettings=Promise.resolve();
 function saveSettings(changes){
-    pendingSettings=pendingSettings.then(()=>api('settings',changes)).catch(()=>{
-        report('設定を保存できません。保存先の権限を確認してください。', 'bad');
+    const status=byId('unitMode' in changes || 'ocrConfirm' in changes?'translationStatus':'displayStatus');
+    pendingSettings=pendingSettings.then(()=>api('settings',changes)).then(()=>{
+        notifyAt(status,'','info');
+    }).catch(()=>{
+        const message='設定を保存できません。保存先の権限を確認してください。';
+        notifyAt(status,message,'bad');
+        if(view!==4)report(message,'bad');
     });
 }
 system.addEventListener('change', syncTheme);
 for (const input of [theme,preset,motion]) input.onchange = () => {
     syncTheme();
-    saveSettings({theme:theme.value,preset:preset.value,motion:root.dataset.motion});
+    saveSettings({theme:theme.value,preset:root.dataset.preset,motion:root.dataset.motion});
 };
 const toggle = byId('toggle');
 function drawer(open) {
@@ -63,22 +114,23 @@ byId('close').onclick = byId('shade').onclick = () => drawer(false);
 mobile.addEventListener('change',()=>drawer(false));
 drawer(false);
 function options() {
-    byId('style').hidden = (view !== 0 && view !== 2 && view !== 3) || direction.value === 'en_to_ja';
+    byId('style').hidden = direction.value === 'en_to_ja';
     byId('backLabel').hidden = view !== 0;
     byId('options').hidden = view > 3;
 }
-direction.onchange = options;
+direction.onchange=()=>{options();refreshNotices();};
 function syncReview(){
     byId('review').hidden=view!==0 || !byId('backText').textContent;
 }
 function navigate(index) {
-    if(busy) return;
-    view = index;
-    const status = byId('status');
-    if(index === 0) source.parentElement.append(status);
-    else if(index === 1) sections[1].append(status);
-    else if(index === 2) byId('pdfNotice').after(status);
-    else if(index === 3) byId('ocrTools').after(status);
+    if(busy || dialog.open)return;
+    view=index;
+    byId('new').hidden=index===4;
+    byId('textSend').hidden=byId('textNotice').hidden=index!==0;
+    const status=byId('status');
+    if(index===1)sections[1].append(status);
+    else if(index===2)byId('pdfNotice').after(status);
+    else if(index===3)byId('ocrTools').after(status);
     else byId('review').before(status);
     sections.forEach((section,i)=>{section.hidden=i!==index;});
     buttons.forEach((button,i)=>button.setAttribute('aria-current',i===index?'page':'false'));
@@ -90,35 +142,104 @@ function navigate(index) {
     if(index===4) loadTerms();
 }
 buttons.forEach((button,i)=>{button.onclick=()=>navigate(i);});
-function clearResult() {
+const unitMode=byId('unitMode'),units=byId('units'),styleChoice=byId('style');
+const ocrConfirm=byId('ocrConfirm');
+const fileInput=byId('file'),download=byId('download'),convert=byId('convert');
+const filePrompt=byId('fileName').textContent;
+let textRun,fileRun,fileSaved=false,leaving=false;
+const modes=[
+    {dirty:()=>Boolean(result.value),reset:()=>{source.value='';clearResult();source.focus();}},
+    {dirty:()=>Boolean(download.href)&&!fileSaved,reset:()=>{
+        clearFile();
+        fileInput.value='';
+        byId('fileName').textContent=filePrompt;
+    }}
+];
+function translationOptions(){
+    return {direction:direction.value,style:styleChoice.value,unitMode:unitMode.value};
+}
+function conditionNotice(run,current){
+    if(!run || (run.direction===current.direction && run.unitMode===current.unitMode &&
+        (run.direction!=='ja_to_en' || run.style===current.style)))return '';
+    const labels=[run.direction==='ja_to_en'?'日本語 → 英語':'英語 → 日本語'];
+    if(run.direction==='ja_to_en')labels.push(run.style==='full'?'全文訳':'簡潔訳');
+    labels.push(run.unitMode==='oku'?'億円（oku）':'十億円（bn）');
+    return '現在の条件と異なります。翻訳時の条件は '+labels.join('・')+' です。';
+}
+function refreshNotices(){
+    const current=translationOptions();
+    const messages=[conditionNotice(textRun,current)];
+    if(textRun){
+        if(textRun.warning)messages.push('戻し訳に違いがあります。数値や否定条件を原文と照合してください。');
+        if(source.value!==textRun.text)messages.push('原文が変更されました（未反映）。');
+    }
+    byId('textNotice').textContent=messages.filter(Boolean).join('\n');
+    byId('fileNotice').textContent=conditionNotice(fileRun,current);
+    byId('pdfPanel').dispatchEvent(new Event('conditions'));
+}
+function updateSource(){
+    byId('count').textContent=source.value.length+' 文字';
+    refreshNotices();
+}
+function clearResult(){
+    textRun=null;
     result.value='';
     byId('copy').disabled=true;
     byId('backText').textContent='';
+    byId('review').open=false;
     syncReview();
-    byId('count').textContent=source.value.length+' 文字';
+    updateSource();
     report('');
 }
-source.oninput=clearResult;
+source.oninput=updateSource;
 function clearFile(){
-    const link=byId('download');
-    if(link.href) URL.revokeObjectURL(link.href);
-    link.removeAttribute('href');
-    link.hidden=true;
+    if(download.href)URL.revokeObjectURL(download.href);
+    download.removeAttribute('href');
+    download.hidden=true;
+    convert.classList.add('primary');
+    fileRun=null;
+    fileSaved=false;
+    byId('fileNotice').textContent='';
 }
-byId('file').onchange=()=>{clearFile();report('');};
-function resetTranslation() {
-    if(busy) return;
-    byId('ocrPanel').dispatchEvent(new Event('reset'));
-    source.value='';
-    clearResult();
+download.onclick=()=>{fileSaved=true;};
+fileInput.onchange=()=>{
     clearFile();
-    byId('file').value='';
-    navigate(0);
-    source.focus();
+    byId('fileName').textContent=fileInput.files.length?fileInput.files[0].name:filePrompt;
+    report('');
+};
+function enableDrop(zone,onDrop){
+    zone.ondragover=event=>{
+        event.preventDefault();
+        if(!busy)zone.classList.add('over');
+    };
+    zone.ondragleave=()=>zone.classList.remove('over');
+    zone.ondrop=event=>{
+        event.preventDefault();
+        zone.classList.remove('over');
+        if(!busy && !dialog.open && event.dataTransfer.files.length)onDrop(event.dataTransfer.files);
+    };
+}
+enableDrop(byId('fileDrop'),files=>{
+    fileInput.files=files;
+    fileInput.dispatchEvent(new Event('change'));
+});
+async function resetTranslation(){
+    if(busy || view===4 || dialog.open)return;
+    const mode=modes[view];
+    if(mode.dirty() && !await ask(buttons[view].querySelector('span').textContent+'の内容を破棄しますか？','破棄する'))return;
+    report('');
+    mode.reset();
 }
 byId('new').onclick=resetTranslation;
-window.addEventListener('pagehide',()=>{source.value='';clearResult();clearFile();});
+window.addEventListener('pagehide',()=>{
+    leaving=true;
+    if(dialog.open)byId('askCancel').click();
+    source.value='';
+    clearResult();
+    modes[1].reset();
+});
 document.addEventListener('keydown',event=>{
+    if(dialog.open)return;
     const key=event.key.toLowerCase();
     if(document.body.classList.contains('open')){
         if(key==='escape'){event.preventDefault();drawer(false);}
@@ -127,6 +248,7 @@ document.addEventListener('keydown',event=>{
     if(!event.ctrlKey || event.altKey || event.shiftKey) return;
     const pages=['1','2','3','4',','];
     if(pages.includes(key)) navigate(pages.indexOf(key));
+    else if(key==='enter' && document.activeElement===source && !event.isComposing)byId('translate').click();
     else if(key==='b') toggle.click();
     else if(key==='n') resetTranslation();
     else return;
@@ -134,78 +256,119 @@ document.addEventListener('keydown',event=>{
 });
 function setBusy(value){
     busy=value;
-    for(const input of [...buttons,source,direction,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert')]) input.disabled=value;
+    for(const input of [...buttons,source,direction,unitMode,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert')]) input.disabled=value;
 }
 function showFailure(error){
     const errors=new Map([
         ['model_limit','モデルの上限に達しました。時間をおいて再試行してください。'],
-        ['signin_required','サインインが必要です。設定から業務版 Copilot にサインインしてください。'],
-        ['cancelled','翻訳を取り消しました。再開するにはもう一度翻訳してください。'],
-        ['pass2_issues','訳文の監査で不一致がありました。原文を確認して再試行してください。']
+        ['signin_required','サインインが必要です。業務版 M365 Copilot にサインインしてください。'],
+        ['cancelled','翻訳をキャンセルしました。再開するにはもう一度翻訳してください。'],
+        ['pass2_issues','訳文の内容確認で問題が見つかりました。原文を確認して再試行してください。']
     ]);
     report(errors.get(error.message) || '翻訳できませんでした。接続と入力内容を確認して再試行してください。',
         ['model_limit','signin_required','cancelled'].includes(error.message) ? 'warn' : 'bad');
+    if(error.message==='signin_required'){
+        const action=document.createElement('button');
+        action.textContent='サインイン';
+        action.onclick=()=>byId('signin').click();
+        byId('status').append(action);
+        notifyAt(byId('signStatus'),'サインインが必要です。','warn');
+    }
 }
-function translationOptions(){return {direction:direction.value,unitMode:byId('units').value};}
-byId('translate').onclick=async()=>{
-    if(busy) return;
-    if(!source.value.trim()){report('原文が空です。翻訳する文章を入力してください。', 'warn');source.focus();return;}
-    clearResult();
-    setBusy(true);
-    report('翻訳しています…');
+async function runJob(kind,body,cancel){
+    cancel.hidden=false;
+    cancel.disabled=true;
     try{
-        const data=await api('translate/text',{...translationOptions(),text:source.value,style:byId('style').value,back_check:byId('back').checked});
+        const {id}=await api('jobs/'+kind,body);
+        const route='jobs/'+id;
+        cancel.onclick=async()=>{
+            cancel.disabled=true;
+            try{await api(route+'/cancel',{});}
+            catch(error){
+                if(!cancel.hidden){cancel.disabled=false;showFailure(error);}
+            }
+        };
+        cancel.disabled=false;
+        for(;;){
+            const answer=await api(route);
+            if(answer.status==='succeeded')return answer;
+            if(answer.status!=='running')throw new Error(answer.status);
+            await new Promise(resolve=>setTimeout(resolve,300));
+        }
+    }finally{
+        cancel.onclick=null;
+        cancel.hidden=true;
+    }
+}
+function processing(button,active){
+    button.classList.toggle('processing',active);
+    const label=button.querySelector('span');
+    label.textContent=active?'翻訳中…':'翻訳する';
+    setBusy(active);
+}
+byId('translate').onclick=async()=>{
+    if(busy || dialog.open)return;
+    if(!source.value.trim()){report('原文が空です。翻訳する文章を入力してください。','warn');source.focus();return;}
+    const body={...translationOptions(),text:source.value,back_check:byId('back').checked};
+    processing(byId('translate'),true);
+    report('');
+    try{
+        const data=await runJob('text',body,byId('textCancel'));
+        if(leaving)return;
+        textRun={...body,warning:data.backCheck.issues.length>0};
         result.value=data.displayText;
         byId('copy').disabled=false;
         byId('backText').textContent=data.backCheck.text;
+        byId('review').open=textRun.warning;
         syncReview();
-        report(data.backCheck.issues.length ? '戻し訳に違いがあります。数値や否定条件を原文と照合してください。' : '', data.backCheck.issues.length ? 'warn' : 'info');
-    }catch(error){showFailure(error);}finally{setBusy(false);}
+        updateSource();
+    }catch(error){showFailure(error);}
+    finally{processing(byId('translate'),false);}
 };
 byId('copy').onclick=async()=>{
-    try{await navigator.clipboard.writeText(result.value);report('訳文をコピーしました。');}
-    catch{result.select();report('コピーが許可されていません。Ctrl+C でコピーしてください。', 'warn');}
+    try{await navigator.clipboard.writeText(result.value);copyFeedback(byId('copy'));}
+    catch{result.select();report('コピーが許可されていません。Ctrl+C でコピーしてください。','warn');}
 };
-byId('cancel').onclick=async()=>{
-    if(!jobId) return;
-    try{await api('jobs/'+jobId+'/cancel',{});}catch(error){showFailure(error);}
-};
-byId('convert').onclick=async()=>{
-    if(busy) return;
-    const file=byId('file').files[0];
-    if(!file){report('ファイルが未選択です。Excel または CSV を選んでください。', 'warn');return;}
-    if(file.size>47*1024*1024){report('ファイルが大きすぎます。47 MB 以下に分割してください。', 'warn');return;}
-    clearFile();
-    setBusy(true);
-    report('翻訳しています…');
+convert.onclick=async()=>{
+    if(busy || dialog.open)return;
+    const file=fileInput.files[0];
+    if(!file){report('ファイルが未選択です。Excel または CSV を選んでください。','warn');return;}
+    if(file.size>47*1024*1024){report('ファイルが大きすぎます。47 MB 以下に分割してください。','warn');return;}
+    const options=translationOptions();
+    processing(convert,true);
+    const start=performance.now();
+    const progress=()=>report('翻訳中…　'+Math.floor((performance.now()-start)/1000)+' 秒経過');
+    progress();
+    const timer=setInterval(progress,1000);
     try{
         const bytes=new Uint8Array(await file.arrayBuffer());
         let binary='';
-        for(let i=0;i<bytes.length;i+=32768) binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
-        jobId=(await api('jobs/file',{...translationOptions(),name:file.name,data:btoa(binary)})).id;
-        byId('cancel').hidden=false;
-        for(;;){
-            await new Promise(resolve=>setTimeout(resolve,400));
-            const state=await api('jobs/'+jobId);
-            if(state.status==='running') continue;
-            if(state.status!=='succeeded') throw new Error(state.status);
-            const link=byId('download');
-            link.href=URL.createObjectURL(new Blob([Uint8Array.from(atob(state.data),ch=>ch.charCodeAt(0))]));
-            link.download=file.name.replace(/(\.[^.]+)$/,'_翻訳$1');
-            link.hidden=false;
-            report('翻訳が完了しました。ファイルを保存してください。');
-            break;
-        }
-    }catch(error){showFailure(error);}finally{jobId=null;byId('cancel').hidden=true;setBusy(false);}
+        for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
+        const state=await runJob('file',{...options,name:file.name,data:btoa(binary)},byId('cancel'));
+        if(leaving)return;
+        const output=new Blob([Uint8Array.from(atob(state.data),ch=>ch.charCodeAt(0))]);
+        clearFile();
+        fileRun=options;
+        download.href=URL.createObjectURL(output);
+        download.download=file.name.replace(/(\.[^.]+)$/,'_翻訳$1');
+        download.hidden=false;
+        convert.classList.remove('primary');
+        refreshNotices();
+        report('翻訳が完了しました。ファイルを保存してください。');
+    }catch(error){showFailure(error);}
+    finally{clearInterval(timer);processing(convert,false);}
 };
-
 byId('signin').onclick=async()=>{
     if(busy) return;
     setBusy(true);
     byId('signin').disabled=true;
-    report('開いた画面でサインインしてください。');
-    try{await api('signin',{});report('サインインしました。');}
-    catch{report('サインインできません。接続を確認して再試行してください。', 'bad');}
+    const show=(message,kind)=>{
+        notifyAt(byId('signStatus'),message,kind);
+        if(view!==4)report(message,kind);
+    };
+    show('開いた画面でサインインしてください。','info');
+    try{await api('signin',{});show('サインインしました。','info');}
+    catch{show('サインインできません。接続を確認して再試行してください。','bad');}
     finally{setBusy(false);byId('signin').disabled=false;}
 };
 const term=byId('term'),target=byId('target');
@@ -222,6 +385,7 @@ async function loadTerms(body,method){
     try{
         const data=await api('glossary',body,method);
         byId('terms').replaceChildren();
+        if(!data.terms.length)byId('terms').textContent='まだ登録されていません。よく使う用語と訳語を追加できます。';
         for(const item of data.terms){
             const row=document.createElement('div');
             row.className='term';
@@ -232,36 +396,52 @@ async function loadTerms(body,method){
                 const button=document.createElement('button');
                 button.textContent=action;
                 button.setAttribute('aria-label',item.Source+'を'+action);
-                button.onclick=()=>{
+                button.onclick=async()=>{
                     if(action==='編集') editTerm(item);
-                    else if(confirm(item.Source+' を削除しますか？')) loadTerms(item,'DELETE');
+                    else if(await ask(item.Source+' を削除しますか？','削除する')) loadTerms(item,'DELETE');
                 };
                 row.append(button);
             }
             byId('terms').append(row);
         }
         if(body) editTerm(null);
-        report('');
-    }catch{report('用語集を更新できません。重複と入力内容を確認してください。', 'bad');}
+        notifyAt(byId('termStatus'),'','info');
+    }catch(error){
+        let message='用語集を更新できません。保存先の権限を確認してください。';
+        if(!body || error.message==='invalid_glossary'){
+            byId('terms').replaceChildren();
+            message='用語集を読み込めません。ファイルの形式と権限を確認してください。';
+        }else if(error.message==='invalid_term')message='入力に誤りがあります。空白や改行を除いて用語と訳語を入力してください。';
+        else if(error.message==='term_conflict')message=method==='POST'?'すでに登録されています。一覧から編集してください。':'用語が見つかりません。設定を開き直してください。';
+        notifyAt(byId('termStatus'),message,'bad');
+    }
 }
 byId('termForm').onsubmit=event=>{
     event.preventDefault();
     loadTerms({source:term.value,target:target.value},term.readOnly?'PUT':'POST');
 };
-const pdfUnits=byId('pdfUnits'),ocrUnits=byId('ocrUnits');
-const unitSelectors=[byId('units'),pdfUnits,ocrUnits];
-for(const select of [pdfUnits,ocrUnits]){
-    select.replaceChildren(...Array.from(byId('units').options,item=>item.cloneNode(true)));
+unitMode.replaceChildren(...Array.from(units.options,item=>item.cloneNode(true)));
+function syncCaptureLabel(){
+    byId('ocrSelect').querySelector('span').textContent=ocrConfirm.checked?'画面範囲を選択':'範囲を選択して送信';
+    byId('ocrHint').hidden=ocrConfirm.checked && !byId('ocrWorkspace').hidden;
+    byId('ocrHint').textContent=ocrConfirm.checked?
+        '翻訳したい部分をドラッグします。Esc キーまたは右クリックでキャンセルできます。':
+        '選択すると、画像内の数値も含めてすぐに業務版 M365 Copilot に送信します。';
+    byId('ocrReselect').textContent=ocrConfirm.checked?'範囲を選び直す':'範囲を選択して送信';
 }
-const ocrConfirm=byId('ocrConfirm');
-ocrConfirm.onchange=()=>saveSettings({ocrConfirm:ocrConfirm.checked?'on':'off'});
+ocrConfirm.onchange=()=>{
+    syncCaptureLabel();
+    saveSettings({ocrConfirm:ocrConfirm.checked?'on':'off'});
+};
 function setUnitMode(value){
-    for(const select of unitSelectors)select.value=value;
+    unitMode.value=units.value=value;
+    refreshNotices();
 }
-for(const select of unitSelectors)select.onchange=()=>{
+for(const select of [unitMode,units])select.onchange=()=>{
     setUnitMode(select.value);
     saveSettings({unitMode:select.value});
 };
+styleChoice.onchange=refreshNotices;
 const update=byId('update'),apply=byId('apply'),check=byId('check');
 const updateMessages=new Map([
     ['update_network','更新先に接続できません。ネットワーク接続を確認して再試行してください。'],
@@ -279,27 +459,33 @@ const updateMessages=new Map([
 function showUpdateFailure(error){
     update.textContent=updateMessages.get(error.message) || updateMessages.get('update_failed');
 }
+function setUpdateAvailable(available){
+    byId('updateBadge').hidden=apply.hidden=!available;
+    const name=available?'設定と更新（更新あり）':'設定と更新';
+    buttons[4].setAttribute('aria-label',name);
+    buttons[4].title=name+' (Ctrl+,)';
+}
 async function checkVersion(){
     if(check.disabled) return;
     check.disabled=true;
-    apply.hidden=true;
+    setUpdateAvailable(false);
     update.textContent='確認中…';
     try{
         const data=await api('update/check',{});
         candidate=data.version;
-        apply.hidden=data.status!=='available';
+        setUpdateAvailable(data.status==='available');
         update.textContent=apply.hidden?'最新の版です。':'バージョン '+candidate+' を利用できます。';
     }catch(error){showUpdateFailure(error);}
     finally{check.disabled=false;}
 }
 check.onclick=checkVersion;
 apply.onclick=async()=>{
-    if(busy || !confirm('バージョン '+candidate+' を次回の起動から使いますか？'))return;
+    if(busy || !await ask('バージョン '+candidate+' を次回の起動から使いますか？','適用する'))return;
     check.disabled=apply.disabled=true;
     try{
         const response=await api('update/apply',{version:candidate,confirm:true});
         if(response.status!=='pending') throw new Error();
-        apply.hidden=true;
+        setUpdateAvailable(false);
         update.textContent='準備できました。閉じてもう一度起動してください。';
     }catch(error){showUpdateFailure(error);}
     finally{check.disabled=apply.disabled=false;}
@@ -314,7 +500,8 @@ async function start(){
         setUnitMode(settings.unitMode);
         ocrConfirm.checked=settings.ocrConfirm!=='off';
         theme.value=settings.theme;
-        preset.value=settings.preset;
+        syncCaptureLabel();
+        preset.querySelector('[value="'+settings.preset+'"]').checked=true;
         motion.checked=false;
         syncTheme();
         document.body.classList.toggle('compact',settings.sidebar==='compact');
@@ -325,6 +512,6 @@ async function start(){
         syncTheme();
         checkVersion();
     }catch{report('アプリに接続できません。ウィンドウを閉じて再起動してください。', 'bad');}
-    finally{document.body.inert=false;}
+    finally{document.body.inert=false;if(view===0)source.focus();}
 }
 start();

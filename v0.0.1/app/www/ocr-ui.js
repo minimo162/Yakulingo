@@ -1,4 +1,4 @@
-﻿const panel=byId('ocrPanel'),select=byId('ocrSelect'),hint=byId('ocrHint');
+﻿const select=byId('ocrSelect'),hint=byId('ocrHint');
 const workspace=byId('ocrWorkspace'),image=byId('ocrImage'),consent=byId('ocrConsent');
 const send=byId('ocrSend'),reselect=byId('ocrReselect'),cancel=byId('ocrCancel');
 const output=byId('ocrResult'),text=byId('ocrText'),warning=byId('ocrWarning');
@@ -15,13 +15,13 @@ function release(){
     text.textContent=warning.textContent='';
     select.hidden=hint.hidden=false;
 }
-panel.addEventListener('reset',release);
+modes[3]={dirty:()=>Boolean(current),reset:()=>{release();select.focus();}};
 window.addEventListener('pagehide',release);
 
 function showOcrFailure(error){
     const messages=new Map([
         ['selection_too_small','選択範囲が小さすぎます。縦横とも8ピクセル以上の範囲を選んでください。'],
-        ['cancelled','処理を取り消しました。再開するには範囲を選んでください。'],
+        ['cancelled','処理をキャンセルしました。再開するには範囲を選んでください。'],
         ['capture_failed','画面を取得できませんでした。対象の画面を表示して範囲を選び直してください。'],
         ['capture_timeout','範囲選択の時間が切れました。もう一度範囲を選んでください。'],
         ['truncated','応答が途中で途切れました。範囲を小さくして再試行してください。'],
@@ -45,7 +45,7 @@ copy.onclick=async()=>{
     const item=current;
     try{
         await navigator.clipboard.writeText(item.answer.translation);
-        if(current===item && view===3)report('訳文をコピーしました。');
+        if(current===item && view===3)copyFeedback(copy);
     }catch{
         if(current!==item || view!==3)return;
         displayTranslation(false);
@@ -60,7 +60,7 @@ copy.onclick=async()=>{
 
 function lock(value){
     setBusy(value);
-    select.disabled=ocrUnits.disabled=value;
+    select.disabled=reselect.disabled=send.disabled=value;
 }
 
 async function translate(){
@@ -72,7 +72,8 @@ async function translate(){
     cancel.hidden=false;
     cancel.disabled=true;
     try{
-        const request=api('jobs/ocr',{...translationOptions(),style:byId('style').value,image:item.image});
+        const options=translationOptions();
+        const request=api('jobs/ocr',{...options,image:item.image});
         item.image=null;
         item.id=(await request).id;
         cancel.disabled=false;
@@ -113,30 +114,31 @@ async function translate(){
 
 async function capture(){
     if(busy || view!==3)return;
-    release();
-    const item={};
-    current=item;
     lock(true);
+    cancel.disabled=true;
     report('画面上で範囲を選択してください。');
     try{
         const data=await api('ocr/capture',{});
-        if(current!==item)return;
+        if(leaving)return;
         const bytes=Uint8Array.from(atob(data.image),ch=>ch.charCodeAt(0));
-        image.src=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
-        item.image=data.image;
+        const url=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+        release();
+        current={image:data.image};
+        image.src=url;
         workspace.hidden=false;
-        select.hidden=hint.hidden=true;
+        select.hidden=true;
+        hint.hidden=ocrConfirm.checked;
         send.hidden=consent.hidden=!ocrConfirm.checked;
         cancel.hidden=reselect.hidden=false;
-        cancel.disabled=false;
         report('');
     }catch(error){
-        if(current===item){
-            release();
-            showOcrFailure(error);
-        }
-    }finally{lock(false);}
-    if(!current){select.focus();return;}
+        showOcrFailure(error);
+        return;
+    }finally{
+        lock(false);
+        cancel.disabled=false;
+        if(!current && !leaving)select.focus();
+    }
     if(ocrConfirm.checked)send.focus();
     else await translate();
 }
@@ -153,7 +155,7 @@ cancel.onclick=async()=>{
     const item=current;
     if(!item.id || cancel.disabled)return;
     cancel.disabled=true;
-    report('翻訳を取り消しています…');
+    report('翻訳をキャンセルしています…');
     try{await api('jobs/'+item.id+'/cancel',{});}
     catch(error){
         if(current===item && !item.answer){

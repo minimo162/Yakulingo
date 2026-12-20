@@ -1,5 +1,6 @@
 ﻿window.addEventListener('load',async()=>{
     const {scenario,files}=pdfTest;
+    const textRequests=[];
     const panel=sections[2], violations=[], jobs=[], requests=[];
     const check=(v,label)=>{if(!v)throw Error(label)};
     const el=id=>{const node=byId(id);check(node,'missing '+id);return node};
@@ -56,6 +57,7 @@
     const pending=holdForWorker();
     window.fetch=async(url,opts)=>{
         const path=new URL(url,location.href).pathname;
+        if(path==='/api/jobs/text')textRequests.push(JSON.parse(opts.body));
         if(path==='/api/jobs/pdf')requests.push(JSON.parse(opts.body));
         const response=await originalFetch(url,opts);
         if(path.startsWith('/api/jobs/'))jobs.push({path,data:await response.clone().json()});
@@ -84,6 +86,12 @@
     const thumbs=()=>el('pdfThumbs').querySelectorAll('button');
     const preview=()=>el('pdfPreview');
     const paragraph=id=>preview().querySelector('[data-id="'+id+'"]');
+    function editButton(){
+        const part=paragraph('p1-1');
+        const button=part.querySelector('button');
+        check(!part.matches('button') && button?.innerText.trim()==='編集','edit affordance');
+        return button;
+    }
     const print=()=>el('pdfPrintView');
     const goto=async page=>{
         thumbs()[page-1].click();
@@ -108,7 +116,7 @@
         text=text.replace(/\s/g,'');
         check(text.includes('EDITCANARY確認済')&&text.includes('-37'),'printed text');
         check(text.includes('SOURCECANARY')===(scenario==='extract-compare'),'printed mode');
-        check(!/Excel・CSV翻訳|画面範囲OCR|再翻訳|キャンセル|Markdown保存|拡大|段落編集|訳文を編集|閉じる|サムネイル/i.test(text),'printed controls');
+        check(!/Excel・CSV翻訳|画面範囲OCR|再翻訳|キャンセル|Markdown保存|拡大|編集|閉じる|サムネイル/i.test(text),'printed controls');
         pass('print '+encodeURIComponent(text.slice(0,240)));
     }
     function contrast(){
@@ -130,7 +138,7 @@
         motion.checked=false;
         for(const name of ['space','washi','grove','ocean','ember','iris']){
             for(const mode of ['light','dark']){
-                preset.value=name;theme.value=mode;syncTheme();
+                probePreset(name);theme.value=mode;syncTheme();
                 const values=[];
                 for(const node of [paragraph('p1-1'),el('pdfDrawer'),el('pdfEdit')]){
                     const css=getComputedStyle(node),background=bg(node);
@@ -203,11 +211,28 @@
         }
         change(direction,'ja_to_en');
         check(direction.checkVisibility()&&el('style').checkVisibility(),'options');
-        const units=el('pdfUnits');
+        const units=el('unitMode');
         change(units,units.value==='bn'?'oku':'bn');
         await pendingSettings;
         check((await api('settings')).unitMode===units.value&&el('units').value===units.value,'units');
-        change(direction,'en_to_ja');
+        if(scenario==='protect'){
+            change(units,'oku');
+            change(el('style'),'full');
+            await pendingSettings;
+        }else change(direction,'en_to_ja');
+        if(scenario==='cancel'){
+            load('six');
+            click('pdfCancel');
+            await wait(()=>!busy,'load cancel');
+            check(!thumbs().length && el('pdfWorkspace').hidden,'cancelled document');
+            load('mixed');
+            await waitForDocument(4);
+            click('pdfTranslate');
+            check(/画像/.test(el('status').innerText),'image preparation');
+            click('pdfCancel');
+            await wait(()=>!busy,'image cancel');
+            check(!requests.length && thumbs().length===4,'sent cancelled images');
+        }
         const file=scenario==='layout'?'layout':scenario==='cancel'?'six':'mixed';
         load(file,scenario==='layout');
         await waitForDocument(({layout:2,six:6,mixed:4})[file]);
@@ -216,19 +241,56 @@
         if(scenario==='cancel'){
             click('pdfTranslate');
             await wait(()=>jobs.some(j=>j.data.pdf?.page===3)&&/3\s*\/\s*6/.test(panel.innerText),'progress');
+            check(!el('pdfWorkspace').inert && el('pdfTranslate').disabled,'PDF busy lock');
+            click('pdfNext');
+            check(+el('pdfPage').value===2,'browse while translating');
+            click('pdfActual');
+            const width=el('pdfCanvas').getBoundingClientRect().width;
+            click('pdfZoomIn');
+            check(el('pdfCanvas').getBoundingClientRect().width>width,'zoom while translating');
             click('pdfCancel');
             await wait(()=>jobs.some(j=>j.data.status==='cancelled')&&!el('pdfTranslate').disabled,'cancel');
             check(jobs.some(j=>j.path==='/api/jobs/'+jobs.find(j=>j.data.id).data.id+'/cancel'),'cancel route');
+            const partial=jobs.find(j=>j.data.status==='cancelled').data.partial;
+            check(partial?.length===2,'completed pages after cancellation');
+            for(const n of [1,2]){
+                await goto(n);
+                const item=partial[n-1].paragraphs[0];
+                check(item.translation && paragraph('p'+n+'-1').innerText.includes(item.translation) &&
+                    thumbs()[n-1].innerText.includes('翻訳済'),'partial '+n);
+            }
+            await goto(3);
+            check(!preview().querySelector('[data-id]') && thumbs()[2].innerText.includes('未翻訳'),'unfinished page');
             load('layout');
+            await answerDialog('accept');
             await waitForDocument(2);
             await translate();
-            return pass('cancel retry');
+            return pass('cancel partial=1,2 unfinished=3 retry=layout');
         }
         if(file==='mixed')check(/画像/.test(panel.innerText)&&/送信/.test(panel.innerText),'image notice');
         const answer=await translate(), pages=requests[0].pages;
         if(scenario==='warnings'){
-            const status=el('status');
+            const status=el('pdfWarning');
             check(status.checkVisibility()&&status.dataset.kind==='warn'&&status.innerText.includes('1、3 ページ'),'audit status');
+            const warning=status.innerText;
+            buttons[1].click();
+            buttons[2].click();
+            check(status.checkVisibility() && status.innerText===warning,'audit return');
+            for(const action of ['pdfMarkdown','pdfText','pdfPrint']){
+                for(const decision of ['cancel','accept']){
+                    printed=undefined;
+                    click(action);
+                    const prompt=el('ask').innerText;
+                    check(/2\s*(件|ページ|か所)/.test(prompt) && /1\s*、\s*3/.test(prompt),'page list '+action);
+                    check(!printed && !downloads.length,'premature output');
+                    await answerDialog(decision);
+                    if(decision==='cancel')check(!printed && !downloads.length,'declined '+action);
+                    else{
+                        const content=action==='pdfPrint'?printed:await downloads.pop().blob.text();
+                        check(content.includes('-37') && !content.includes('編集済'),'approved '+action);
+                    }
+                }
+            }
             const missing=answer.audit.missingPages;
             check(missing.length===1&&missing[0]===3&&answer.pages[2].mode==='image'&&!answer.pages[2].paragraphs.length,'missing image page');
             const [failed,normal]=answer.pages[0].paragraphs;
@@ -249,6 +311,24 @@
             check(preview().checkVisibility()&&preview().innerText.includes(message),'missing transcript warning');
             await goto(4);
             check(paragraph('p4-1').checkVisibility()&&!preview().innerText.includes(message),'normal transcript');
+            await goto(1);
+            editButton().click();
+            click('pdfConfirm');
+            check(thumbs()[0].innerText.includes('要確認') && paragraph(failed.id).innerText.includes('要確認'),'unchanged audit');
+            check(el('pdfEdit').checkVisibility() && !el('pdfEdit').value && el('pdfEditStatus').innerText.includes('空'),'empty translation blocked');
+            const review=[...el('pdfDrawer').querySelectorAll('button')].find(b=>b.innerText.trim()==='確認済みにする');
+            check(review?.checkVisibility(),'explicit review');
+            review.click();
+            check(!thumbs()[0].innerText.includes('要確認') && !paragraph(failed.id).innerText.includes('要確認') &&
+                thumbs()[2].innerText.includes('要確認'),'review only selected');
+            check(thumbs()[0].innerText.includes('訳文なし'),'missing translation remains visible');
+            click('pdfText');
+            check(el('ask').innerText.includes('1、3'),'missing translation still reported');
+            await answerDialog('cancel');
+            editButton().click();
+            el('pdfEdit').value='修正済み 12.5%';
+            click('pdfConfirm');
+            check(thumbs()[0].innerText.includes('翻訳済') && !status.innerText.includes('1、3'),'corrected page');
             return pass(failed.id+' '+failed.issues.join()+' missing='+missing.join()+' '+encodeURIComponent(labels.join()));
         }
         check(answer.pages.every(page=>page.paragraphs.length>0),'empty output page');
@@ -277,14 +357,57 @@
         }
         await goto(1);
         const open=()=>{
-            paragraph('p1-1').click();
+            editButton().click();
             check(document.activeElement===el('pdfEdit')&&document.querySelector('main').inert,'drawer focus');
         };
-        const close=id=>{
+        const dismiss=id=>{
             if(id==='Escape')document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:id,bubbles:true}));
             else click(id);
-            check(!el('pdfDrawer').checkVisibility()&&document.activeElement===paragraph('p1-1'),'focus '+id);
         };
+        const closed=id=>check(!el('pdfDrawer').checkVisibility()&&document.activeElement===editButton(),'focus '+id);
+        const close=id=>{
+            dismiss(id);
+            closed(id);
+        };
+        const unloadBlocked=()=>!window.dispatchEvent(new Event('beforeunload',{cancelable:true}));
+        if(scenario==='protect'){
+            check(unloadBlocked(),'translated unload');
+            const field=el('pdfEdit');
+            for(const method of ['Escape','pdfShade','pdfClose','pdfDiscard']){
+                open();
+                field.value='draft';
+                field.dispatchEvent(new Event('input',{bubbles:true}));
+                dismiss(method);
+                await answerDialog('cancel');
+                check(field.checkVisibility() && field.value==='draft','lost draft '+method);
+                dismiss(method);
+                await answerDialog('accept');
+                closed(method);
+            }
+            const run=requests[0];
+            check(run.direction==='ja_to_en' && run.style==='full' && run.unitMode==='oku','original conditions');
+            const warning=el('pdfWarning');
+            const mismatch=()=>warning.checkVisibility() && /条件/.test(warning.innerText);
+            for(const [control,value] of [[el('style'),'brief'],[direction,'en_to_ja'],[units,'bn']]){
+                const original=control.value;
+                change(control,value);
+                check(mismatch() && /全文/.test(warning.innerText) && /億円|oku/.test(warning.innerText),'mismatch '+control.id);
+                change(control,original);
+                check(!mismatch(),'restored '+control.id);
+            }
+            change(el('style'),'brief');
+            change(direction,'en_to_ja');
+            change(units,'bn');
+            await pendingSettings;
+            open();
+            click('pdfRetranslate');
+            await wait(()=>textRequests.length && !busy,'paragraph job');
+            const sent=textRequests[0];
+            check(sent.text===items[0].source && sent.direction===run.direction && sent.style===run.style &&
+                sent.unitMode===run.unitMode && !el('pdfEditStatus').textContent,'inherited options');
+            field.value=items[0].translation;
+            close('pdfDiscard');
+        }
         let samples='';
         if(scenario==='edit'){
             click('pdfNext');check(+el('pdfPage').value===2,'next');
@@ -319,10 +442,13 @@
                 check(box.width<wide,'drawer did not shrink '+box.width+'/'+wide);
             }
             el('pdfEdit').value='old draft';
-            const count=requests.length;
             click('pdfRetranslate');
+            await answerDialog('cancel');
+            check(!textRequests.length && el('pdfEdit').value==='old draft','overwrite refused');
+            click('pdfRetranslate');
+            await answerDialog('accept');
             await wait(()=>el('pdfEdit').value===items[0].translation,'retranslation');
-            if(requests.length>count)check(requests.at(-1).pages.flatMap(p=>p.paragraphs).length===1,'single paragraph');
+            check(requests.length===1 && textRequests.length===1 && textRequests[0].text===items[0].source,'single paragraph');
             close('pdfDiscard');
             await outputs(false,items[0].translation);
             await outputs(true,items[0].translation);
@@ -331,6 +457,49 @@
         open();
         el('pdfEdit').value=marker;
         el('pdfEdit').dispatchEvent(new Event('input',{bubbles:true}));
+        if(scenario==='protect'){
+            el('pdfEdit').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
+            closed('Ctrl+Enter');
+            const kept=()=>thumbs().length===4 && preview().innerText.includes(marker) && paragraph('p1-1').innerText.includes('編集済');
+            check(kept() && unloadBlocked(),'edited unload');
+            const range=new Range();
+            const translation=[...paragraph('p1-1').querySelectorAll('span')].find(s=>s.textContent===marker);
+            check(translation && getComputedStyle(translation).userSelect!=='none','selectable text');
+            range.selectNodeContents(translation);
+            window.getSelection().removeAllRanges();
+            window.getSelection().addRange(range);
+            check(window.getSelection().toString()===marker,'selection');
+            window.getSelection().removeAllRanges();
+            for(const action of [()=>load('layout'),()=>load('layout',true),()=>click('pdfTranslate')]){
+                action();
+                await wait(()=>el('ask').open,'replace confirmation');
+                await answerDialog('cancel');
+                check(kept() && requests.length===1 && !busy,'declined replacement');
+            }
+            for(const [name,drop] of [['broken',false],['large',true],['encrypted',true],['zero',false]]){
+                load(name,drop);
+                const failed=()=>!busy && el('status').dataset.kind==='bad' && el('status').checkVisibility();
+                await wait(()=>el('ask').open || failed(),'replacement '+name);
+                if(el('ask').open)await answerDialog('accept');
+                await wait(failed,'rejected '+name);
+                check(kept(),'lost edit '+name);
+                click('pdfMarkdown');
+                const file=downloads.pop();
+                check(file.name==='sample_翻訳.md' && (await file.blob.text()).includes(marker),'lost export '+name);
+            }
+            buttons[0].click();
+            source.value='keep text';
+            buttons[2].click();
+            click('new');
+            await answerDialog('cancel');
+            check(kept(),'reset declined');
+            click('new');
+            await answerDialog('accept');
+            await wait(()=>!thumbs().length,'reset accepted');
+            check(!panel.hidden && el('pdfWorkspace').hidden && !preview().textContent && !print().textContent &&
+                !unloadBlocked() && source.value==='keep text','PDF reset scope');
+            return pass('EDITCANARY md broken/large/encrypted/zero 4 pages '+textRequests[0].direction+'/'+textRequests[0].style+'/'+textRequests[0].unitMode+' reset=PDF');
+        }
         close('pdfConfirm');
         if(scenario==='markup'){
             click('pdfResult');

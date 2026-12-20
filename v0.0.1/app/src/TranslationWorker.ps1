@@ -17,8 +17,12 @@ try{
     $direction=$Body.direction
     $units=$Body.unitMode
     if($Kind -eq 'text'){
-        return Invoke-YakuTextTranslation -Client $client -Text $Body.text -Direction $direction -Style $Body.style -UnitMode $units -BackCheck $Body.back_check
+        $result=Invoke-YakuTextTranslation -Client $client -Text $Body.text -Direction $direction -Style $Body.style -UnitMode $units -BackCheck $Body.back_check
+        if($client.Cancel){throw 'cancelled'}
+        $result.status='succeeded'
+        return $result
     }
+    $style=if($Body.PSObject.Properties['style']){$Body.style}else{'full'}
     $ext=[IO.Path]::GetExtension($Body.name).ToLowerInvariant()
     if($ext -notin '.csv','.xlsx','.xlsm'){throw 'file_type'}
     $temp=Join-Path (Get-YakuDataDir) 'tmp'
@@ -29,10 +33,10 @@ try{
         if($ext -eq '.csv'){
             Invoke-YakuCsvTranslation $source $destination -Direction $direction -Translator {
                 param($cellText)
-                (Invoke-YakuTextTranslation -Client $client -Text $cellText -Direction $direction -UnitMode $units).displayText
+                (Invoke-YakuTextTranslation -Client $client -Text $cellText -Direction $direction -UnitMode $units -Style $style).displayText
             }
         }else{
-            $null=Invoke-YakuXlsxTranslation $source $destination -Client $client -Direction $direction -UnitMode $units
+            $null=Invoke-YakuXlsxTranslation $source $destination -Client $client -Direction $direction -UnitMode $units -Style $style
         }
         if($client.Cancel){throw 'cancelled'}
         @{status='succeeded';data=[Convert]::ToBase64String([IO.File]::ReadAllBytes($destination))}
