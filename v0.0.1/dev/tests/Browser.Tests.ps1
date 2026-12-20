@@ -1,4 +1,6 @@
-﻿Invoke-Case UI 'EdgeSmoke' {
+﻿foreach($publicUpdate in $false,$true){
+Invoke-Case UI "EdgeSmoke-$publicUpdate" {
+    if($publicUpdate){$env:YAKULINGO_V0_PUBLIC_UPDATE='1'}
     . "$app\src\Launcher.ps1"
     $env:YAKU_TEXT_SCENARIO='delay'
     $browser=Get-YakuEdge
@@ -6,7 +8,22 @@
     Copy-Item -LiteralPath $app -Destination $copy -Recurse
     $domSource=[IO.File]::ReadAllText("$app\copilot-bridge\BridgeDom.js")
     $probe='function readBridge(){'+[Environment]::NewLine+$domSource+[Environment]::NewLine+'return {latest,markStaleBanners};}'+[Environment]::NewLine+[IO.File]::ReadAllText("$dev\tests\UiActions.js")+[IO.File]::ReadAllText("$dev\tests\Probe.js")
-    [IO.File]::AppendAllText("$copy\www\app.js",[Environment]::NewLine+$probe,[Text.Encoding]::UTF8)
+    $scriptPath="$copy\www\app.js"
+    $watch=@"
+'use strict';
+const probeEnabled=$($publicUpdate|ConvertTo-Json);
+const probeRequests=[];
+const probeSend=window.fetch.bind(window);
+window.fetch=(input,options)=>{
+    const path=new URL(input.url||input,location.href).pathname;
+    if(path.startsWith('/api/update/')){
+        probeRequests.push(path);
+        return Promise.resolve(Response.json({code:'update_disabled'},{status:403}));
+    }
+    return probeSend(input,options);
+};
+"@
+    [IO.File]::WriteAllText($scriptPath,($watch,[IO.File]::ReadAllText($scriptPath),$probe -join [Environment]::NewLine),[Text.Encoding]::UTF8)
     Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $copy -Check {
         foreach($width in 1100,390){
             $start=[Diagnostics.ProcessStartInfo]::new()
@@ -37,4 +54,5 @@
             }
         }
     }
+}
 }

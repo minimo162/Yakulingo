@@ -24,6 +24,10 @@
 <header><button id="toggle" aria-controls="side" aria-expanded="true" title="メニュー (Ctrl+B)" aria-label="メニュー"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3ZM9 4v16"/></svg></button><h1>テキスト翻訳</h1>
 <button id="new" title="新規翻訳 (Ctrl+N)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新規翻訳</button></header>
 <div id="work">
+<section id="onboarding" aria-label="初めて使うとき" hidden>
+<span>入力した文章を業務版 M365 Copilot に送信します。</span>
+<button id="firstSignin">サインインを確認</button><button id="dismissIntro">閉じる</button>
+</section>
 <div class="tools" id="options">
 <select id="direction" aria-label="翻訳方向"><option value="ja_to_en">日本語 → 英語</option><option value="en_to_ja">英語 → 日本語</option></select>
 <select id="style" aria-label="訳し方"><option value="full">全文訳</option><option value="brief">簡潔訳</option></select>
@@ -105,7 +109,7 @@
 <input id="term" aria-label="日本語" placeholder="日本語" required><input id="target" aria-label="英語" placeholder="英語" required><button class="primary" id="save">追加</button><button type="button" id="reset" hidden>キャンセル</button></form><p id="termStatus" role="status"></p><div id="terms"></div>
 <h2>更新 <small id="version"></small></h2>
 <details><summary>更新ファイルの検証について</summary><p>同じ経路で届く SHA256SUMS.txt は独立した署名ではなく、改ざんへの保護は TLS と許可ホストに依存します。</p></details>
-<div class="tools"><button id="check">更新を確認</button><button class="primary" id="apply" hidden>適用</button><span id="update" role="status"></span></div>
+<div class="tools"><button id="check" disabled>更新を確認</button><button class="primary" id="apply" disabled hidden>適用</button><span id="update" role="status"></span></div>
 </section>
 <p id="textNotice" class="notice" role="status"></p>
 <p id="status" role="status"></p>

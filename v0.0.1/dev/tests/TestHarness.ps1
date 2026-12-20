@@ -30,6 +30,7 @@ function Invoke-Case([string]$Group, [string]$Name, [scriptblock]$Body) {
     $casePaths.Add($sandbox)
     $saved = @{}
     $vars = @{
+        YAKULINGO_V0_PUBLIC_UPDATE=$null
         TEMP=$sandbox; TMP=$sandbox; LOCALAPPDATA="$sandbox\Local"
         YAKULINGO_V0_DATA_ROOT="$sandbox\Local\YakuLingo\v0"
         COPILOT_BRIDGE_ALLOW_MOCK='1'; COPILOT_BRIDGE_MOCK_SCENARIO=$null
@@ -87,18 +88,21 @@ function Send-TestHttp($Route,$Method,$Payload,$Headers){
         finally{$reader.Dispose()}
     }finally{$res.Dispose()}
 }
-function Start-TestHost($Entry,$TestApp,[int]$UpdatePort){
+function Start-TestHost($Entry,$TestApp,[int]$UpdatePort,[string]$Stdout,[switch]$EnableUpdate){
     $arguments='-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "{0}" -NoBrowser' -f $Entry
     if($TestApp){$arguments+=' -AppRoot "{0}" -UpdatePort {1}' -f $TestApp,$UpdatePort}
     else{$arguments+=' -Transport mock'}
-    $child=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardError "$sandbox\$([guid]::NewGuid()).err"
+    if($EnableUpdate){$arguments+=' -EnableUpdate'}
+    $redirect=@{}
+    if($Stdout){$redirect.RedirectStandardOutput=$Stdout}
+    $child=Start-Process @redirect -FilePath "$PSHOME\powershell.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardError "$sandbox\$([guid]::NewGuid()).err"
     $null=$child.Handle
     Register-TestProcess $child.Id
     $child
 }
-function Invoke-TestHost($Entry,[scriptblock]$Check,$TestApp,[int]$UpdatePort,[switch]$ForceExit,[switch]$Handoff){
+function Invoke-TestHost($Entry,[scriptblock]$Check,$TestApp,[int]$UpdatePort,[switch]$ForceExit,[switch]$Handoff,[switch]$EnableUpdate){
     $infoFile="$env:YAKULINGO_V0_DATA_ROOT\runtime\server.json"
-    $proc=Start-TestHost $Entry $TestApp $UpdatePort
+    $proc=Start-TestHost $Entry $TestApp $UpdatePort -EnableUpdate:$EnableUpdate
     try{
         $timer=[Diagnostics.Stopwatch]::StartNew()
         while($true){

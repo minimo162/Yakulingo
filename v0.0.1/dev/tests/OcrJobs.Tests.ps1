@@ -183,6 +183,7 @@ Invoke-Case OcrJobs 'BodyLimits' {
     }
 }
 Invoke-Case OcrJobs 'AttachmentLifetime' {
+    $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
     $request=New-OcrRequest
     Set-OcrReply $ocrSource $ocrTarget
     $env:YAKU_OCR_SCENARIO='delay'

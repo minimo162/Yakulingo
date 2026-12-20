@@ -31,10 +31,7 @@ try{
     try{
         [IO.File]::WriteAllBytes($source,[Convert]::FromBase64String($Body.data))
         if($ext -eq '.csv'){
-            Invoke-YakuCsvTranslation $source $destination -Direction $direction -Translator {
-                param($cellText)
-                (Invoke-YakuTextTranslation -Client $client -Text $cellText -Direction $direction -UnitMode $units -Style $style).displayText
-            }
+            Invoke-YakuCsvTranslation $source $destination -Direction $direction -Client $client -UnitMode $units -Style $style
         }else{
             $null=Invoke-YakuXlsxTranslation $source $destination -Client $client -Direction $direction -UnitMode $units -Style $style
         }

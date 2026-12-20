@@ -34,7 +34,7 @@ function New-YakuTranslatePrompt {
         if($exact){[void]$gl.AppendLine(('- {0} => {1}' -f $Items[0].Masked,$exact))}
     }
     if ($gl.Length -eq 0) { [void]$gl.AppendLine('- (none)') }
-    return $tpl.Replace('{{UNIT_RULE}}', (Get-YakuUnitRuleText $UnitMode)).Replace('{{GLOSSARY}}', $gl.ToString().TrimEnd()).Replace('{{ITEMS}}', $itemsBlock).Replace('{{REQUEST_ID}}', $RequestId)
+    return $tpl.Replace('{{UNIT_RULE}}', (Get-YakuUnitRuleText $UnitMode)).Replace('{{REQUEST_ID}}', $RequestId).Replace('{{GLOSSARY}}', [regex]::Replace($gl.ToString().TrimEnd(),$script:YakuReservedPattern,'_')).Replace('{{ITEMS}}', $itemsBlock)
 }
 
 # Pass 2 の 1 ペア＝ 1 行契約のための可逆改行トークン（' / ' は原文中のスラッシュと区別できず復元できない）。
@@ -55,7 +55,7 @@ function New-YakuAuditPrompt {
     }
     $block = $sb.ToString().TrimEnd()
     Assert-YakuNumericMaskClean -Text $block -Location 'pass2'
-    return $tpl.Replace('{{PAIRS}}', $block).Replace('{{REQUEST_ID}}', $RequestId)
+    return $tpl.Replace('{{REQUEST_ID}}', $RequestId).Replace('{{PAIRS}}', $block)
 }
 
 function New-YakuShortenPrompt {
@@ -64,5 +64,5 @@ function New-YakuShortenPrompt {
     Assert-YakuNumericMaskClean -Text ($MaskedSource + "`n" + $MaskedCurrent) -Location 'shorten'
     $tplName = if ($Direction -eq 'en_to_ja') { 'shorten_formal_ja' } else { 'shorten_formal' }
     $tpl = Get-YakuPromptTemplate $tplName
-    return $tpl.Replace('{{ROLE}}', $Role).Replace('{{SOURCE}}', $MaskedSource).Replace('{{CURRENT}}', $MaskedCurrent).Replace('{{REQUEST_ID}}', $RequestId)
+    return $tpl.Replace('{{ROLE}}', $Role).Replace('{{REQUEST_ID}}', $RequestId).Replace('{{SOURCE}}', $MaskedSource).Replace('{{CURRENT}}', $MaskedCurrent)
 }

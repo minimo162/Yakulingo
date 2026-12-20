@@ -64,6 +64,7 @@ $excludeRelativePrefixes = @(
     @{ Prefix = 'app/tools/eval/responses/'; Reason = '評価ハーネスの生成物' }
 )
 $excludeDirNames = @(
+    @{ Name = 'dev';          Reason = 'テスト・開発用スクリプト' }
     @{ Name = '.git';         Reason = 'Git管理データ' },
     @{ Name = '.github';      Reason = 'Git管理データ' },
     @{ Name = '.vs';          Reason = 'Visual Studioの作業' },
@@ -165,6 +166,37 @@ function Copy-YakuVersionFolder {
         $bytes += [long]$file.Length
     }
     return [pscustomobject]@{ Files = $copied; Bytes = $bytes }
+}
+
+function Write-YakuUploadManifest {
+    param([string]$Root,[string]$BuildId)
+    $paths = [string[]]@(foreach ($file in Get-ChildItem -LiteralPath $Root -File -Force -Recurse) {
+        $file.FullName.Substring($Root.Length+1).Replace('\','/')
+    })
+    [array]::Sort($paths,[StringComparer]::Ordinal)
+    $total = 0L
+    $entries = @(foreach ($relative in $paths) {
+        $full = Join-Path $Root $relative
+        $size = (Get-Item -LiteralPath $full).Length
+        $total += $size
+        [ordered]@{
+            path = $relative
+            size = $size
+            sha256 = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    })
+    $manifest = [ordered]@{
+        schema = 1
+        version = $BuildId
+        build_id = $BuildId
+        generated_at = [datetime]::UtcNow.ToString('o')
+        file_count = $entries.Count
+        total_bytes = $total
+        files = $entries
+    }
+    $path = Join-Path $Root 'manifest.json'
+    [IO.File]::WriteAllText($path,($manifest | ConvertTo-Json -Depth 5),[Text.Encoding]::UTF8)
+    (Get-Item -LiteralPath $path).Length
 }
 
 # ---------------------------------------------------------------- main
@@ -299,21 +331,9 @@ foreach ($version in $selected) {
     $totalBytes += $result.Bytes
     Write-Host ("複製: {0}  {1} ファイル / {2}" -f $version.Name, $result.Files, (Format-YakuSize -Bytes $result.Bytes))
 
-    # 複製後の実体に合わせて manifest.json を作り直す。
-    # V91.58以前の New-YakuPackage.ps1 は -ManifestOnly を持たない。その版は
-    # manifest なしのまま置き、bootstrap 側の旧方式（共有フォルダ上で直接起動）に委ねる。
-    $packager = Join-Path $target 'app\tools\New-YakuPackage.ps1'
-    $supportsManifest = $false
-    if (Test-Path -LiteralPath $packager -PathType Leaf) {
-        try { $supportsManifest = (Get-Command $packager -ErrorAction Stop).Parameters.ContainsKey('ManifestOnly') } catch { $supportsManifest = $false }
-    }
-    if ($supportsManifest) {
-        & $packager -SourceRoot $target -BuildId $version.Name -ManifestOnly | Out-Null
-        Write-Host '  manifest.json を作成しました。' -ForegroundColor DarkGray
-        $totalFiles++
-    } else {
-        Write-Host ("  {0} は manifest 非対応の版です。共有フォルダ上で直接起動する旧方式で動作します。" -f $version.Name) -ForegroundColor Yellow
-    }
+    $totalBytes += Write-YakuUploadManifest -Root $target -BuildId $version.Name
+    $totalFiles++
+    Write-Host '  manifest.json を作成しました。' -ForegroundColor DarkGray
 }
 
 # ---- 仕上げの点検 ----

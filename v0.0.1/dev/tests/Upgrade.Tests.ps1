@@ -91,7 +91,7 @@ foreach($mode in 'install','crash','corrupt','errors'){
         if($mode -eq 'errors'){
             $http=[AssetServer]::new($dist)
             try{
-                Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp "$old\app" -UpdatePort $http.Port -Check {
+                Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp "$old\app" -UpdatePort $http.Port -EnableUpdate -Check {
                     $json="$dist\manifest.json"
                     $good=[IO.File]::ReadAllText($json)
                     $checkRoute='/api/update/check'
@@ -137,7 +137,7 @@ foreach($mode in 'install','crash','corrupt','errors'){
         }else{
             $http=[AssetServer]::new($dist)
             try{
-                Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp "$old\app" -UpdatePort $http.Port -Check {
+                Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp "$old\app" -UpdatePort $http.Port -EnableUpdate -Check {
                     $check=Send-TestHttp /api/update/check POST @{} $headers
                     $candidate=$check.body|ConvertFrom-Json
                     Assert-Phase ($check.status -eq 200 -and $candidate.status -ceq 'available' -and $candidate.version -ceq '0.0.2') "check $($check.body)"

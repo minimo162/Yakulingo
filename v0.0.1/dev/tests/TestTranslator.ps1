@@ -63,6 +63,12 @@ function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachm
         }
         throw 'cancelled'
     }
+    if($env:YAKU_TEXT_SCENARIO -eq 'csv-batch'){
+        $rows=[regex]::Matches($Prompt,'(?m)^(\[\[ID:\d+\]\]) \[.+?\] (甲試験|乙試験)\r?$')
+        if($rows.Count -ne 2){throw 'invalid_item_ids'}
+        $terms=@{'甲試験'='First';'乙試験'='Second'}
+        return (@(foreach($row in $rows){$row.Groups[1].Value+' '+$terms[$row.Groups[2].Value]}) -join "`n")
+    }
     $glossary=''
     if($Prompt -cmatch '(?ms)^CURRENT TRANSLATION\r?\n(.+?)\r?\n\r?\nOUTPUT FORMAT'){
         $kind='shorten'

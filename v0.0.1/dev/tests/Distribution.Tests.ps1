@@ -73,3 +73,57 @@ foreach ($mode in 'stable','unexpected','changed') {
         Assert-Phase ($rejected -eq ($mode -ne 'stable')) 'latest protection'
     }
 }
+Invoke-Case Distribution 'SharedFolder' {
+    $dest="$sandbox\verify-run-upload"
+    Assert-Phase ([IO.File]::ReadAllText("$repo\current.txt").Trim() -ceq 'v0.0.1') 'shared version'
+    & "$PSHOME\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$repo\New-YakuUploadFolder.ps1" -Destination $dest -SkipEvidenceGate | Out-Null
+    Assert-Phase ($LASTEXITCODE -eq 0) 'shared folder build'
+    $root="$dest\v0.0.1"
+    Assert-Phase ([IO.File]::ReadAllText("$dest\current.txt").Trim() -ceq 'v0.0.1') 'distributed current'
+    foreach($excluded in "$root\dev","$dest\V91.60","$dest\V92.00"){
+        Assert-Phase (!(Test-Path -LiteralPath $excluded)) 'development or retired version included'
+    }
+    $manifest=[IO.File]::ReadAllText("$root\manifest.json")|ConvertFrom-Json
+    $files=@(Get-ChildItem $root -File -Force -Recurse|Where-Object FullName -ne "$root\manifest.json")
+    Assert-Phase ($manifest.build_id -ceq 'v0.0.1' -and $manifest.file_count -eq $files.Count -and $manifest.files.Count -eq $files.Count) 'manifest metadata'
+    $entries=@{}
+    foreach($item in $manifest.files){$entries.Add($item.path.Replace('/','\'),$item)}
+    foreach($file in $files){
+        $relative=$file.FullName.Substring($root.Length+1)
+        $item=$entries[$relative]
+        Assert-Phase ($item -and $item.size -eq $file.Length -and $item.sha256 -eq (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) "manifest mismatch $relative"
+    }
+    $ordered=[string[]]@($manifest.files.path)
+    [array]::Sort($ordered,[StringComparer]::Ordinal)
+    Assert-Phase (($ordered -join '|') -ceq ($manifest.files.path -join '|') -and $manifest.total_bytes -eq ($files | Measure-Object Length -Sum).Sum) 'manifest order or bytes'
+    Write-Host ($entries['app\VERSION']|ConvertTo-Json -Compress)
+    $local="$sandbox\install"
+    $installed=& "$dest\bootstrap.ps1" -SharedRoot $dest -LocalRoot $local -NoLaunch 6>$null
+    Assert-Phase ($installed.StartsWith("$local\",[StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath "$installed\app\Start-YakuLingo.ps1")) 'bootstrap local installation'
+    Write-Host "build=$($manifest.build_id) verified=$($files.Count) bootstrap=installed"
+}
+Invoke-Case Distribution 'MissingManifest' {
+    $dest="$sandbox\verify-run-missing"
+    & "$PSHOME\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$repo\New-YakuUploadFolder.ps1" -Destination $dest -SkipEvidenceGate | Out-Null
+    Assert-Phase ($LASTEXITCODE -eq 0) 'shared folder build'
+    $manifest="$dest\v0.0.1\manifest.json"
+    Assert-Phase (Test-Path -LiteralPath $manifest -PathType Leaf) 'generated manifest missing'
+    Remove-Item -LiteralPath $manifest
+
+    $local="$sandbox\install-missing"
+    $reason=''
+    $out=$null
+    try {
+        & "$dest\bootstrap.ps1" -SharedRoot $dest -LocalRoot $local -NoLaunch 6>$null | ForEach-Object { $out=$_ }
+    } catch { $reason=$_.Exception.Message }
+    Assert-Phase ($reason -cmatch 'MANIFEST_MISSING') "unexpected bootstrap error: $reason"
+    Assert-Phase ($null -eq $out) 'bootstrap returned a path without a manifest'
+    $versions=@(Get-ChildItem -LiteralPath "$local\versions" -Directory -Force)
+    Assert-Phase ($versions.Count -eq 0) 'version installed without a manifest'
+}
+Invoke-Case Distribution 'SkipGateRestricted' {
+    $reason=''
+    $dest="$sandbox\ordinary"
+    try{& "$repo\New-YakuUploadFolder.ps1" -Destination $dest -SkipEvidenceGate}catch{$reason=$_.Exception.Message}
+    Assert-Phase ($reason -match 'SKIP_GATE_FORBIDDEN' -and !(Test-Path $dest)) "restricted destination $reason"
+}

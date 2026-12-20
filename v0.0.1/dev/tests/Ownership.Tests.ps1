@@ -1,5 +1,6 @@
 ﻿foreach($force in $false,$true){
     Invoke-Case Server "JobCleanup-$force" {
+        $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
         $env:COPILOT_BRIDGE_MOCK_SCENARIO='echo-input'
         $children=[Collections.Generic.List[Diagnostics.Process]]::new()
         $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge"

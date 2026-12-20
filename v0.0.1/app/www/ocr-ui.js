@@ -24,11 +24,8 @@ function showOcrFailure(error){
         ['cancelled','処理をキャンセルしました。再開するには範囲を選んでください。'],
         ['capture_failed','画面を取得できませんでした。対象の画面を表示して範囲を選び直してください。'],
         ['capture_timeout','範囲選択の時間が切れました。もう一度範囲を選んでください。'],
-        ['truncated','応答が途中で途切れました。範囲を小さくして再試行してください。'],
-        ['invalid_ocr_output','原文と訳文を読み分けられませんでした。文字がはっきり見える範囲を選び直してください。'],
-        ['timeout','翻訳が時間内に終わりませんでした。時間をおいて再試行してください。']
     ]);
-    const code=error.message==='stall_timeout'?'timeout':error.message;
+    const code=error.message;
     if(!messages.has(code)){showFailure(error);return;}
     report(messages.get(code),['selection_too_small','cancelled'].includes(code)?'warn':'bad');
 }

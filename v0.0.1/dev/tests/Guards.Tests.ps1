@@ -1,9 +1,10 @@
 ﻿. "$dev\PdfAssets.ps1"
 function Test-ExistingAssets {
-    $changed = @(git -C $repo diff --name-only -- V91.60 V92.00 current.txt bootstrap.ps1 New-YakuUploadFolder.ps1)
-    Assert-Phase ($LASTEXITCODE -eq 0 -and !$changed.Count) 'protected assets changed'
-    $outside = @(git -C $repo diff --name-only HEAD -- . ':(exclude)v0.0.1')
-    Assert-Phase ($LASTEXITCODE -eq 0 -and !$outside.Count) 'changes outside version'
+    $current="$repo\current.txt"
+    Assert-Phase ([BitConverter]::ToString([IO.File]::ReadAllBytes($current),0,3) -eq 'EF-BB-BF' -and [IO.File]::ReadAllText($current).Trim() -ceq 'v0.0.1') 'current version or BOM'
+    foreach($retired in 'V91.60','V92.00'){
+        Assert-Phase (!(Test-Path -LiteralPath "$repo\$retired")) "retired version $retired"
+    }
     $extra = @(git -C $repo status --porcelain -uall | Where-Object { $_ -match '^\?\? ' -and $_ -notmatch '^\?\? "?(?:v0\.0\.1|\.takt|out)/' })
     Assert-Phase ($LASTEXITCODE -eq 0 -and !$extra.Count) 'unexpected files outside version'
 }

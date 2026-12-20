@@ -57,6 +57,54 @@ function Clear-YakuTemporaryFiles([Parameter(Mandatory)]$Root){
     }
 }
 
+function Open-YakuAppWindow($Info,$DataDir){
+    $argsEdge='--app=http://127.0.0.1:{0}/?token={1} --user-data-dir="{2}\tmp\ui" --no-first-run --no-default-browser-check --disable-background-mode --inprivate' -f $Info.port,$Info.token,$DataDir
+    Start-Process -FilePath (Get-YakuEdge) -ArgumentList $argsEdge -PassThru
+}
+function Get-YakuInstanceAction([bool]$NoBrowser,[IntPtr]$Handle){
+    if($NoBrowser){return 'none'}
+    if($Handle -ne [IntPtr]::Zero){return 'focus'}
+    'open'
+}
+function Invoke-YakuExistingInstance($Discovery,$DataDir,[switch]$NoBrowser){
+    $owner=$null
+    $window=$null
+    try{
+        $info=[IO.File]::ReadAllText($Discovery)|ConvertFrom-Json -ErrorAction Stop
+        if($info.port -isnot [int] -or $info.port -lt 1 -or $info.port -gt 65535 -or
+           $info.token -isnot [string] -or $info.token -cnotmatch '\A[0-9a-f]{64}\z' -or $info.pid -isnot [int]){throw 'invalid_instance'}
+        $owner=Get-Process -Id $info.pid -ErrorAction Stop
+        if($owner.ProcessName -ne 'powershell' -or $owner.StartTime.Ticks -ne $info.startTicks){throw 'stale_instance'}
+        $listener=Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort=$($info.port) AND OwningProcess=$($info.pid) AND State=2" -ErrorAction Stop
+        if(!$listener -or $listener.LocalAddress -ne '127.0.0.1' -or $owner.HasExited){throw 'missing_listener'}
+        $handle=[IntPtr]::Zero
+        if(!$NoBrowser -and $info.edgePid){
+            $window=Get-Process -Id $info.edgePid -ErrorAction SilentlyContinue
+            if($window -and $window.ProcessName -eq 'msedge' -and $window.StartTime.Ticks -eq $info.edgeStartTicks){
+                $handle=$window.MainWindowHandle
+            }
+        }
+        $action=Get-YakuInstanceAction $NoBrowser $handle
+        if($action -eq 'none'){Write-Host '既に起動しています。';return}
+        if($action -eq 'focus'){
+            if(!('YakuV0.InstanceWindow' -as [type])){
+                Add-Type -Namespace YakuV0 -Name InstanceWindow -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window,int command);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+"@
+            }
+            [void][YakuV0.InstanceWindow]::ShowWindow($handle,9)
+            if([YakuV0.InstanceWindow]::SetForegroundWindow($handle)){return}
+        }
+        $opened=Open-YakuAppWindow $info $DataDir
+        $opened.Dispose()
+    }catch{
+        Write-Warning '既存の画面を開けません。起動中のアプリを確認してください。'
+    }finally{
+        if($owner){$owner.Dispose()}
+        if($window){$window.Dispose()}
+    }
+}
 function Start-YakuApp {
     param($Context,[switch]$NoBrowser,[switch]$Selected)
     foreach($module in $Context.UpdateModules){. $module}
@@ -74,7 +122,7 @@ function Start-YakuApp {
     $discovery="$data\runtime\server.json"
     try{
         try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$true}
-        if(!$held){return}
+        if(!$held){Invoke-YakuExistingInstance $discovery $data -NoBrowser:$NoBrowser;return}
         if(!$Selected){
             $next=Resolve-YakuLaunch $Context.Root $Context.Version
             if($next){
@@ -91,24 +139,23 @@ function Start-YakuApp {
         Add-Type -Path "$($Context.AppRoot)\src\UiHttp.cs"
         $server=[YakuV0.UiHttp]::new()
         $edge=$null
-        if($NoBrowser){
-            [void][IO.Directory]::CreateDirectory("$data\runtime")
-            Save-YakuData 'runtime\server.json' (@{port=$server.Port;token=$server.Token;version=$Context.Version;pid=$PID}|ConvertTo-Json -Compress)
-        }else{
-            try{$edgePath=Get-YakuEdge}
+        [void][IO.Directory]::CreateDirectory("$data\runtime")
+        $info=@{port=$server.Port;token=$server.Token;version=$Context.Version;pid=$PID;startTicks=(Get-Process -Id $PID).StartTime.Ticks;edgePid=0}
+        if(!$NoBrowser){
+            try{$edge=Open-YakuAppWindow $info $data}
             catch{
-                [Console]::Error.WriteLine($_.Exception.Message)
+                [Console]::Error.WriteLine('Edge を起動できません。インストールと利用権限を確認してください。')
                 exit 1
             }
-            $argsEdge='--app=http://127.0.0.1:{0}/?token={1} --user-data-dir="{2}\tmp\ui" --no-first-run --no-default-browser-check --disable-background-mode --inprivate' -f $server.Port,$server.Token,$data
-            $edge=Start-Process -FilePath $edgePath -ArgumentList $argsEdge -PassThru
+            $info.edgePid=$edge.Id
+            $info.edgeStartTicks=$edge.StartTime.Ticks
         }
+        Save-YakuData 'runtime\server.json' ($info|ConvertTo-Json -Compress)
         Invoke-YakuUiHost $server $Context $edge
     }finally{
         if($server){$server.Dispose()}
         if($held){
-            if($NoBrowser){[IO.File]::Delete($discovery)}
-            $mutex.ReleaseMutex()
+            try{if($server){[IO.File]::Delete($discovery)}}finally{$mutex.ReleaseMutex()}
         }
         $mutex.Dispose()
     }

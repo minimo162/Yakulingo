@@ -13,7 +13,13 @@ function Read-YakuCsvFields([string]$Text){
     }
 }
 function Invoke-YakuCsvTranslation {
-    param($Source,$Destination,[scriptblock]$Translator,[ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en')
+    [CmdletBinding(DefaultParameterSetName='Translator')]
+    param([Parameter(Position=0,Mandatory)]$Source,[Parameter(Position=1,Mandatory)]$Destination,
+        [Parameter(Position=2,Mandatory,ParameterSetName='Translator')][scriptblock]$Translator,
+        [Parameter(Position=3)][ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',
+        [Parameter(Mandatory,ParameterSetName='Client')]$Client,
+        [Parameter(ParameterSetName='Client')][ValidateSet('oku','bn')]$UnitMode='oku',
+        [Parameter(ParameterSetName='Client')][ValidateSet('full','brief')]$Style='full')
     if([IO.Path]::GetFullPath($Source) -eq [IO.Path]::GetFullPath($Destination)){throw 'same_file'}
     $bytes=[IO.File]::ReadAllBytes($Source)
     $bom=$bytes.Length -ge 3 -and [BitConverter]::ToString($bytes,0,3) -eq 'EF-BB-BF'
@@ -28,19 +34,28 @@ function Invoke-YakuCsvTranslation {
     $fields=@(Read-YakuCsvFields $text)
     $output=[Text.StringBuilder]::new()
     $pattern=if($Direction -eq 'ja_to_en'){'[ぁ-ヿ一-龯]'}else{'[a-zA-Z]{2,}'}
-    foreach($field in $fields){
-        $raw=$field.Raw
-        if($field.Value -match $pattern){
-            $value=[string](& $Translator $field.Value)
-            if(!$value.Trim()){throw 'empty_translation'}
-            if($value -cne $field.Value){
-                if($value -match '^\s*[=+@-]'){$value="'"+$value}
-                $field.Value=$value
-                $raw=if($field.Quoted -or $value -match '[",\r\n]'){'"'+$value.Replace('"','""')+'"'}else{$value}
-            }
-        }
-        [void]$output.Append($raw).Append($field.Sep)
+    $batch=$PSCmdlet.ParameterSetName -eq 'Client'
+    $targets=@(foreach($field in $fields){
+        if($batch -and $Client.Cancel){throw 'cancelled'}
+        if($field.Value -match $pattern -and (!$batch -or !(Test-YakuPassthroughCell $field.Value $Direction))){$field}
+    })
+    if($batch){
+        $cells=@(foreach($field in $targets){
+            @{text=$field.Value;role=(Get-YakuTextRole $field.Value);sheet='';address='';ctx='';styleIds=@();layer=0;textLinkSource=$false}
+        })
+        $answers=@(Invoke-YakuBatchTranslation $Client $cells $Direction $UnitMode $Style $null)
     }
+    for($i=0;$i -lt $targets.Count;$i++){
+        $field=$targets[$i]
+        $value=if($batch){$answers[$i]}else{[string](& $Translator $field.Value)}
+        if(!$value.Trim()){throw 'empty_translation'}
+        if($value -cne $field.Value){
+            if($value -match '^\s*[=+@-]'){$value="'"+$value}
+            $field.Value=$value
+            $field.Raw=if($field.Quoted -or $value -match '[",\r\n]'){'"'+$value.Replace('"','""')+'"'}else{$value}
+        }
+    }
+    foreach($field in $fields){[void]$output.Append($field.Raw).Append($field.Sep)}
     $part=$Destination+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
     try{
         [IO.File]::WriteAllText($part,$output.ToString(),$encoding)
@@ -49,6 +64,7 @@ function Invoke-YakuCsvTranslation {
         for($i=0;$i -lt $fields.Count;$i++){
             if($fields[$i].Value -cne $again[$i].Value -or $fields[$i].Sep -cne $again[$i].Sep){throw 'csv_roundtrip'}
         }
+        if($batch -and $Client.Cancel){throw 'cancelled'}
         Publish-YakuFile $part $Destination
     }finally{[IO.File]::Delete($part)}
 }

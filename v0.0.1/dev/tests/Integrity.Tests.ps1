@@ -54,6 +54,7 @@ Invoke-Case Update 'Junction' {
     }finally{[IO.Directory]::Delete($junction.FullName)}
 }
 Invoke-Case Update 'UpdateMutex' {
+    $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
     $lock=[Threading.Mutex]::new($false,'Local\YakuLingo_v0_Update')
     $ps=[powershell]::Create()
     $held=$false

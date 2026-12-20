@@ -140,6 +140,8 @@
             check(action?.innerText.trim()==='サインイン','inline signin');
             action.click();
             await wait(()=>signedIn && !busy,'signin request');
+            await pendingSettings;
+            check(!byId('onboarding')?.checkVisibility() && (await api('settings')).onboarding==='done','signin onboarding');
             edit('売上 CANCELCANARY');
             byId('translate').click();
             const cancel=()=>[...document.querySelectorAll('main button:enabled')].find(b=>b.checkVisibility() && b.innerText.trim()==='キャンセル');
@@ -259,6 +261,30 @@
         }
         check(byId('version').textContent==='v0.0.1','ready');
         check(document.activeElement===source,'startup focus');
+        check(!probeRequests.length,'startup update '+probeRequests.length);
+        if(!probeEnabled){
+            const intro=byId('onboarding');
+            if(innerWidth>=768){
+                check(intro?.checkVisibility() && /365 Copilot/.test(intro.innerText),'first-run destination');
+                const action=name=>[...intro.querySelectorAll('button')].find(b=>b.innerText.trim()===name);
+                action('サインインを確認').click();
+                await wait(()=>document.activeElement===byId('signin'),'onboarding signin focus');
+                navigate(0);
+                action('閉じる').click();
+                await pendingSettings;
+                check((await api('settings')).onboarding==='done','dismiss persisted');
+            }
+            check(!intro?.checkVisibility(),'dismissed onboarding');
+            navigate(4);
+            check(/共有フォルダ/.test(sections[4].innerText),'shared distribution');
+            for(const id of ['check','apply']){
+                const control=byId(id);
+                check(!control?.checkVisibility() || control.disabled,'update available '+id);
+            }
+            check(!probeRequests.length,'settings update request');
+            page.dataset.observed='PASS '+innerWidth+' update=0 onboarding=done';
+            return;
+        }
         const full={direction:'ja_to_en',unitMode:'oku',style:'full'};
         const reverse={...full,direction:'en_to_ja'};
         check(!conditionNotice(null,full) && !conditionNotice(full,full),'unchanged conditions');
@@ -339,6 +365,19 @@
         check(status.dataset.kind==='warn','limit');
         showFailure(new Error('failed'));
         check(status.dataset.kind==='bad' && status.getAttribute('role')==='alert','failure');
+        const guides=new Set([status.innerText]);
+        for(const code of ['security_check','service_busy','limit_reached','model_limit','timeout','stall_timeout',
+            'cdp_disconnected','model_unavailable','upload_failed','truncated','translation_audit','invalid_item_ids',
+            'pass2_issues','signin_required','cancelled','invalid_ocr_output','update_disabled','refused','incomplete',
+            'cdp_error','chat_not_ready','profile_in_use','edge_missing','input_failed','send_failed','shorten_logic',
+            'shorten_audit','numeric_mask_leak']){
+            showFailure(new Error(code));
+            const message=status.innerText.trim();
+            check(status.checkVisibility() && /。.+。/.test(message) && !guides.has(message),'guidance '+code);
+            if(['signin_required','security_check'].includes(code))check(status.querySelector('button')?.checkVisibility(),'action '+code);
+            if(code==='update_disabled')check(message.includes('共有フォルダ'),'update guidance');
+            guides.add(message);
+        }
         showFailure(new Error('pass2_issues'));
         check(!/監査|pass2/.test(status.innerText) && /訳文/.test(status.innerText),'audit wording');
         report('');
@@ -478,7 +517,7 @@
             check(/。.+。$/.test(update.textContent) && !messages.has(update.textContent),'update message '+code);
             messages.add(update.textContent);
         }
-        page.dataset.observed='PASS '+innerWidth+' viewport='+layout+' height='+height+' fonts=woff2/ttf lines='+lines.join(' ')+' bottom='+bottom+' drawer='+observations.join(',')+' review=on/off+return cancel=cancelled warning=12/13 CSV=1.5bn,00123 errors='+messages.size+' ratios='+samples.join(' ');
+        page.dataset.observed='PASS '+innerWidth+' startupUpdates='+probeRequests.length+' guides='+(guides.size-1)+' viewport='+layout+' height='+height+' fonts=woff2/ttf lines='+lines.join(' ')+' bottom='+bottom+' drawer='+observations.join(',')+' review=on/off+return cancel=cancelled warning=12/13 CSV=1.5bn,00123 errors='+messages.size+' ratios='+samples.join(' ');
     }catch(error){page.dataset.observed='FAIL '+error.message;}
     finally{active=false;await pending;}
 });

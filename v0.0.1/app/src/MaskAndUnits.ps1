@@ -130,7 +130,7 @@ function Convert-YakuUnits {
 function Get-YakuMaskTokenPattern { return '⟦#[A-Z]{3}⟧' }
 
 function Get-YakuMaskTokenPool {
-    if ($null -ne $script:YakuMaskTokenPool) { return $script:YakuMaskTokenPool }
+    if ($null -ne $script:YakuMaskTokenPool) { return ,$script:YakuMaskTokenPool }
     $letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
     $pool = New-Object System.Collections.Generic.List[string]
     foreach ($a in $letters.ToCharArray()) { foreach ($b in $letters.ToCharArray()) { foreach ($c in $letters.ToCharArray()) {
@@ -148,7 +148,7 @@ function Get-YakuMaskTokenPool {
         $tmp = $arr[$i]; $arr[$i] = $arr[$j]; $arr[$j] = $tmp
     }
     $script:YakuMaskTokenPool = $arr
-    return $arr
+    return ,$arr
 }
 
 function Get-YakuMaskToken {
@@ -231,6 +231,28 @@ function Test-YakuMaskSpanCovered {
     param($Spans, [int]$Start, [int]$End)
     foreach ($sp in $Spans) { if ($Start -lt [int]$sp.End -and $End -gt [int]$sp.Start) { return $true } }
     return $false
+}
+
+$script:YakuReservedPattern='\[\[[^\[\]\r\n]*\]\]|\[\[(?:ID|FIX):|YAKULINGO_END:[A-Za-z0-9_-]*|(?<![A-Za-z0-9_])(?:ctx|sheet|addr|role)=|\{\{[A-Z_]+\}\}'
+function Protect-YakuReservedDelimiters([string]$Text,[int]$StartIndex){
+    $map=@{}
+    $builder=[Text.StringBuilder]::new()
+    $offset=0
+    foreach($match in [regex]::Matches($Text,$script:YakuReservedPattern)){
+        do{$token=Get-YakuMaskToken $StartIndex;$StartIndex++}while($Text.Contains($token))
+        $map[$token]=$match.Value
+        [void]$builder.Append($Text,$offset,$match.Index-$offset).Append($token)
+        $offset=$match.Index+$match.Length
+    }
+    [void]$builder.Append($Text,$offset,$Text.Length-$offset)
+    @{Text=$builder.ToString();Map=$map;NextIndex=$StartIndex}
+}
+function ConvertTo-YakuSafeContext([string]$Text){
+    if([string]::IsNullOrWhiteSpace($Text)){return ''}
+    $clean=[regex]::Replace($Text,$script:YakuReservedPattern,'_')
+    $mask=New-YakuNumericMaskMap $clean
+    $safe=[regex]::Replace($mask.Text,(Get-YakuMaskTokenPattern),'⟦#XXX⟧')
+    return ($safe -replace '[\r\n|=]',' ').Replace('"',"'").Replace('[','(').Replace(']',')')
 }
 
 function New-YakuNumericMaskMap {

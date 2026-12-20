@@ -1,4 +1,4 @@
-﻿function New-WorkbookFixture($source,$macro) {
+﻿function New-WorkbookFixture($source,$macro,[switch]$Batch) {
     $main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
     $rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     $rels = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -53,6 +53,10 @@ $macroRel</Relationships>
         'xl/worksheets/sheet2.xml' = @"
 <worksheet xmlns="$main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>
 "@
+    }
+    if($Batch){
+        $rows='<row r="3"><c r="A3" t="inlineStr"><is><t>合成語</t></is></c><c r="B3" t="inlineStr"><is><t>売上 35</t></is></c><c r="C3" t="inlineStr"><is><t>売上 35</t></is></c></row>'
+        $parts['xl/worksheets/sheet1.xml']=$parts['xl/worksheets/sheet1.xml'].Replace('</sheetData>',"$rows</sheetData>")
     }
     $archive = [IO.Compression.ZipFile]::Open($source,'Create')
     try {
@@ -113,4 +117,125 @@ foreach ($extension in 'xlsx','xlsm') {
             Write-Host "VBA SHA256=$macroHash"
         }
     }
+}
+$loadBatch={
+    . $loadText
+    foreach($name in 'Audit','CopilotClient','CsvPipeline','XlsxPipeline'){. "$app\src\$name.ps1"}
+    . "$dev\tests\TestTranslator.ps1"
+    Set-YakuUserTerm POST '合成語' 'Synthetic'
+    $client=New-YakuCopilotClient -Transport mock
+    function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachments=@()){
+        if(!$Prompt.Contains("YAKULINGO_END:$RequestId")){throw 'missing terminator'}
+        if($Client.Cancel){throw 'turn after cancellation'}
+        if($Prompt -match '(?m)^PAIRS\r?$'){
+            $Client.Turns.Add(@{Kind='audit';Prompt=$Prompt})
+            if($Client.Fault -eq 'audit'){return 'invalid'}
+            return 'AUDIT_ALL_OK'
+        }
+        $items=[regex]::Matches($Prompt,'(?m)^(\[\[ID:\d+\]\]) \[[^\r\n]*?\] ([^\r\n]+)')
+        if(!$items.Count){throw 'missing items'}
+        $Client.Turns.Add(@{Kind='translate';Prompt=$Prompt;Items=$items})
+        if($Client.Fault -eq 'cancel'){$Client.Cancel=$true}
+        $lines=foreach($item in $items){
+            $value=$item.Groups[2].Value
+            if($value -match '35|15億'){throw 'unmasked amount'}
+            if($value.StartsWith('売上') -and ($Client.Fault -eq 'missing' -or ($Client.Fault -eq 'retry' -and $items.Count -gt 1))){continue}
+            $text=$value.Replace('合成語','Synthetic').Replace('営業利益は','Operating Profit does not exceed ').Replace('を超えない','').Replace('売上','Sales').Replace('利益','Profit')
+            $item.Groups[1].Value+' '+$text
+        }
+        if(!$lines){return 'missing'}
+        $lines -join "`n"
+    }
+    $client.Fault=''
+}
+Invoke-Case Files 'CsvBatch' {
+    . $loadBatch
+    Set-YakuUserTerm POST '合成式' '=SUM(A1)'
+    $csv="合成語,売上 35,00123`r`n合成式,売上 35,[[FIX:123]] 利益"
+    [IO.File]::WriteAllText("$sandbox\in.csv",$csv,[Text.Encoding]::UTF8)
+    $dest="$sandbox\out.csv"
+    Invoke-YakuCsvTranslation -Source "$sandbox\in.csv" -Destination $dest -Client $client -Direction ja_to_en
+    $actual=[IO.File]::ReadAllText($dest)
+    Write-Host "CSV turns=$($client.Turns.Count) $actual"
+    Assert-Phase ($client.Turns.Count -eq 1 -and $client.Turns[0].Items.Count -eq 2 -and ($client.Turns[0].Items.Value -join ' ') -notmatch '合成語|合成式|123') 'CSV exact, duplicate or FIX leak'
+    Assert-Phase ($actual -ceq "Synthetic,Sales 35,00123`r`n'=SUM(A1),Sales 35,[[FIX:123]] Profit") 'CSV restore and formula'
+    Assert-Phase ([BitConverter]::ToString([IO.File]::ReadAllBytes($dest),0,3) -eq 'EF-BB-BF') 'CSV BOM'
+}
+foreach($fault in 'none','retry','missing','audit'){
+    Invoke-Case Files "WorkbookBatch-$fault" {
+        . $loadBatch
+        $client.Fault=$fault
+        $source="$sandbox\in.xlsx"
+        $dest="$sandbox\out.xlsx"
+        New-WorkbookFixture $source $false -Batch
+        $reason=''
+        try{$result=Invoke-YakuXlsxTranslation $source $dest $client}catch{$reason=$_.Exception.GetBaseException().Message}
+        $turns=@($client.Turns|Where-Object Kind -eq translate)
+        $audits=@($client.Turns|Where-Object Kind -eq audit)
+        Write-Host "XLSX translate=$($turns.Count) audit=$($audits.Count) error=$reason"
+        Assert-Phase ($turns.Count -gt 0 -and $turns[0].Items.Count -eq 2 -and $turns[0].Prompt -notmatch '\] 合成語') 'expected two distinct items'
+        if($fault -in 'retry','missing'){
+            Assert-Phase ($turns.Count -eq 2 -and $turns[1].Items.Count -eq 1 -and $turns[1].Items[0].Groups[2].Value.StartsWith('売上')) 'retry only missing item'
+        }else{Assert-Phase ($turns.Count -eq 1) 'unexpected retry'}
+        if($fault -in 'missing','audit'){
+            $expected=if($fault -eq 'missing'){'invalid_item_ids'}else{'pass2_issues'}
+            Assert-Phase ($reason -ceq $expected -and !(Test-Path $dest)) "unsafe publication or wrong failure $reason"
+            if($fault -eq 'audit'){
+                Assert-Phase ($audits.Count -ge 2 -and [regex]::Matches($audits[1].Prompt,'(?m)^\[\[ID:\d+\]\] SOURCE:').Count -eq 1) 'missing single audit retry'
+            }
+            return
+        }
+        Assert-Phase (!$reason -and $result.integrity.ok) "workbook failure $reason"
+        if($fault -eq 'none'){
+            Assert-Phase ($audits.Count -eq 1 -and [regex]::Matches($audits[0].Prompt,'(?m)^\[\[ID:\d+\]\] SOURCE:').Count -eq 2) 'pass 2 batch'
+        }
+        [IO.Compression.ZipFile]::ExtractToDirectory($dest,"$sandbox\after")
+        [IO.Compression.ZipFile]::ExtractToDirectory($source,"$sandbox\before")
+        $sheet=[xml][IO.File]::ReadAllText("$sandbox\after\xl\worksheets\sheet1.xml")
+        $rows=$sheet.worksheet.sheetData.row
+        $values=($rows[2].c|ForEach-Object {$_.is.t}) -join ','
+        Write-Host "$($rows[0].c.is.t) / $values"
+        Assert-Phase ($values -ceq 'Synthetic,Sales 35,Sales 35' -and $rows[0].c.is.t -ceq 'Operating Profit does not exceed 15 oku') 'wrong cell values'
+        Assert-Phase ($rows[0].c.s -eq '1' -and $rows[1].c[1].f -eq '2+3' -and (Get-FileHash "$sandbox\before\xl\styles.xml").Hash -eq (Get-FileHash "$sandbox\after\xl\styles.xml").Hash) 'style or formula'
+    }
+}
+Invoke-Case Files 'BatchCancellation' {
+    . $loadBatch
+    $client.Fault='cancel'
+    $csv=(1..51|ForEach-Object {"売上 $($_+100)"}) -join ','
+    [IO.File]::WriteAllText("$sandbox\in.csv",$csv)
+    $reason=''
+    try{Invoke-YakuCsvTranslation -Source "$sandbox\in.csv" -Destination "$sandbox\out.csv" -Client $client}catch{$reason=$_.Exception.GetBaseException().Message}
+    Assert-Phase ($reason -eq 'cancelled' -and $client.Turns.Count -eq 1 -and !(Test-Path "$sandbox\out.csv")) "cancelled batch $reason"
+}
+Invoke-Case Files 'BatchBoundaries' {
+    . $loadBatch
+    $cells=@(foreach($sheet in 'Alpha','Beta'){
+        foreach($value in '売上 21','売上 22','売上 21'){
+            @{text=$value;role='table_label';sheet=$sheet;address='';ctx='';styleIds=@();layer=0;textLinkSource=$false}
+        }
+    })
+    $answers=@(Invoke-YakuBatchTranslation $client $cells ja_to_en oku full ([pscustomobject]@{}))
+    Assert-Phase (($answers -join ',') -ceq 'Sales 21,Sales 22,Sales 21,Sales 21,Sales 22,Sales 21') 'sheet or mask mapping'
+    Assert-Phase (($client.Turns.Kind -join ',') -eq 'translate,audit,translate,audit') 'sheet boundary'
+    $client.Turns.Clear()
+    $answers=@(Invoke-YakuBatchTranslation $client @(@{text='合成語';sheet='';layer=0;styleIds=@();textLinkSource=$false}) ja_to_en oku full $null)
+    Assert-Phase (!$client.Turns.Count -and $answers[0] -ceq 'Synthetic') 'exact match sent'
+}
+Invoke-Case Files 'BatchAuditFix' {
+    . $loadBatch
+    function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachments=@()){
+        if(!$Prompt.Contains("YAKULINGO_END:$RequestId")){throw 'missing audit marker'}
+        '[[FIX:2]] type=missing || correction'
+    }
+    $errorCode=''
+    try{Invoke-YakuAuditBatch $client @(@{Id=1;Masked='売上';Translation='Sales'},@{Id=2;Masked='利益';Translation='Profit'})}
+    catch{$errorCode=$_.Exception.Message}
+    Assert-Phase ($errorCode -eq 'pass2_issues') 'audit fix must stop publication'
+}
+Invoke-Case Files 'BatchStyleTags' {
+    . $loadBatch
+    $entry=@{Cell=@{text='⟪s1⟫売上⟪/s1⟫ 12';styleIds=@('s1');role='body';address='A1';sheet='Alpha';ctx=''};Value=$null}
+    Invoke-YakuFileBatch $client @($entry) ja_to_en oku full $true
+    Assert-Phase ($entry.Value -ceq '⟪s1⟫Sales⟪/s1⟫ 12' -and $client.Turns.Count -eq 2) 'rich text tags lost'
 }

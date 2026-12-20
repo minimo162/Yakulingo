@@ -262,3 +262,7 @@ body:has(#pdfDrawer:not([hidden])){overflow:hidden}
  #pdfPrintView div{margin-bottom:15pt}
  #pdfPrintView p+p{border-top:1px solid #666;padding-top:5pt}
 }
+#onboarding:not([hidden]){display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;background:var(--tint);border-radius:10px;padding:2px 10px;font-size:14px}
+#onboarding span{flex:1 1 240px}
+#onboarding button{padding-inline:10px}
+#work:has(#onboarding:not([hidden])) #textSend{display:none}

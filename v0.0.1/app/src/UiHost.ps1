@@ -3,6 +3,7 @@
 }
 function ConvertTo-YakuUpdateHttpStatus([string]$Code){
     switch($Code){
+        'update_disabled' {return 403}
         'update_network' {return 503}
         'update_downgrade' {return 409}
         'update_invalid_manifest' {return 502}
@@ -36,7 +37,11 @@ function Complete-YakuWorker($Job){
         $answer[0]
     }catch{
         $code=$_.Exception.GetBaseException().Message
-        if($code -notin 'model_limit','cancelled','signin_required','pass2_issues','translation_audit','invalid_item_ids','security_check','service_busy','truncated','invalid_ocr_output','timeout','stall_timeout'){$code='translation_failed'}
+        if($code -clike 'ERR_NUMERIC_MASK_LEAK:*'){$code='numeric_mask_leak'}
+        elseif($code -cnotin 'model_limit','cancelled','signin_required','pass2_issues','translation_audit','invalid_item_ids',
+            'security_check','service_busy','truncated','invalid_ocr_output','timeout','stall_timeout','limit_reached',
+            'cdp_disconnected','model_unavailable','upload_failed','refused','incomplete','cdp_error','chat_not_ready',
+            'profile_in_use','edge_missing','input_failed','send_failed','shorten_logic','shorten_audit'){$code='translation_failed'}
         $failure=@{status=$code;code=$code}
         if($Job.state.ContainsKey('pdfPages') -and $Job.state.pdfPages.Count){
             $failure.partial=$Job.state.pdfPages.ToArray()
@@ -44,19 +49,65 @@ function Complete-YakuWorker($Job){
         $failure
     }finally{$Job.shell.Dispose()}
 }
+$script:YakuSettingsNotice=''
+function Read-YakuStoredSettings {
+    $file=Join-Path (Get-YakuDataDir) settings.json
+    $valid=[pscustomobject]@{}
+    try{
+        try{$raw=[IO.File]::ReadAllText($file)}
+        catch [IO.FileNotFoundException]{
+            if($script:YakuSettingsNotice -eq 'settings_recovery_failed'){$script:YakuSettingsNotice=''}
+            return $valid
+        }
+
+        # PS 5.1 は単一要素の配列を展開するため、変換前にルートを確認する。
+        $record=$null
+        if($raw.TrimStart().StartsWith('{')){
+            try{$record=ConvertFrom-Json -InputObject $raw -ErrorAction Stop}
+            catch{$record=$null}
+        }
+        $partial=$record -is [pscustomobject]
+        if($partial){
+            Merge-YakuSettings $valid $record -Recover
+            if(@($valid.PSObject.Properties).Count -eq @($record.PSObject.Properties).Count){
+                if($script:YakuSettingsNotice -eq 'settings_recovery_failed'){$script:YakuSettingsNotice=''}
+                return $valid
+            }
+        }
+        $prefix=$file+'.corrupt-'+(Get-Date).ToString('yyyyMMdd-HHmmss')
+        $copy=$prefix
+        $suffix=2
+        while([IO.File]::Exists($copy) -or [IO.Directory]::Exists($copy)){
+            $copy="$prefix-$suffix"
+            $suffix++
+        }
+        if($partial){
+            [IO.File]::Copy($file,$copy)
+            Save-YakuData settings.json ($valid|ConvertTo-Json -Compress)
+        }else{[IO.File]::Move($file,$copy)}
+        $script:YakuSettingsNotice='settings_recovered'
+        return $valid
+    }catch [IO.IOException],[UnauthorizedAccessException]{
+        if($script:YakuSettingsNotice -ne 'settings_recovery_failed'){
+            Write-Warning '設定ファイルを復旧できません。原本を保護します。'
+            [Console]::Error.WriteLine('settings_recovery_failed')
+        }
+        $script:YakuSettingsNotice='settings_recovery_failed'
+        return [pscustomobject]@{}
+    }
+}
 function Get-YakuSettings($AppRoot,$Changes){
     $settings=[IO.File]::ReadAllText("$AppRoot\config\settings.default.json")|ConvertFrom-Json
-    $file=Join-Path (Get-YakuDataDir) settings.json
-    $stored=[pscustomobject]@{}
-    if([IO.File]::Exists($file)){
-        $stored=[IO.File]::ReadAllText($file)|ConvertFrom-Json
+    $stored=Read-YakuStoredSettings
+    if($null -ne $Changes){
+        Merge-YakuSettings $stored $Changes
+        if($script:YakuSettingsNotice -eq 'settings_recovery_failed'){throw 'settings_locked'}
     }
-    if($null -ne $Changes){Merge-YakuSettings $stored $Changes}
     Merge-YakuSettings $settings $stored
     if($null -ne $Changes){Save-YakuData settings.json ($stored|ConvertTo-Json -Compress)}
     $settings
 }
-function Merge-YakuSettings($Settings,$Changes){
+function Merge-YakuSettings($Settings,$Changes,[switch]$Recover){
     $allowed=@{
         unitMode=@('oku','bn')
         theme=@('system','light','dark')
@@ -64,11 +115,13 @@ function Merge-YakuSettings($Settings,$Changes){
         motion=@('on','off')
         sidebar=@('wide','compact')
         ocrConfirm=@('on','off')
+        onboarding=@('pending','done')
     }
     if($Changes -isnot [pscustomobject]){throw 'invalid_settings'}
     foreach($entry in $Changes.PSObject.Properties){
         $key=$entry.Name
         if($key -cnotin $allowed.Keys -or $entry.Value -isnot [string] -or $entry.Value -cnotin $allowed[$key]){
+            if($Recover){continue}
             throw 'invalid_settings'
         }
         $Settings | Add-Member -MemberType NoteProperty -Name $key -Value $entry.Value -Force
@@ -129,6 +182,9 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             if(!$request){continue}
             $path=$request.Path
             $method=$request.Method
+            if($method -eq 'POST' -and $path -in '/api/update/check','/api/update/apply' -and !(Test-YakuUpdateEnabled)){
+                throw 'update_disabled'
+            }
             $body=if($request.Body){$request.Body|ConvertFrom-Json}
             $assetType=[YakuV0.UiHttp]::AssetType($path)
             if($method -eq 'GET' -and $assetType){
@@ -151,7 +207,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 [YakuV0.UiHttp]::Reply($socket,200,$type,$content)
             }elseif($method -eq 'GET' -and $path -eq '/api/ready'){
                 Confirm-YakuLaunch $Context.Root $Context.Version
-                Send-YakuJson $socket @{version=$Context.Version}
+                Send-YakuJson $socket @{version=$Context.Version;updateEnabled=(Test-YakuUpdateEnabled);settingsNotice=$script:YakuSettingsNotice}
             }elseif($method -eq 'POST' -and $path -eq '/api/shutdown'){
                 $run=$false
                 Send-YakuJson $socket @{ok=$true}
@@ -239,6 +295,8 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             try{
                 if($request -and $request.Path -in '/api/update/check','/api/update/apply'){
                     Send-YakuUpdateFailure $socket $_.Exception
+                }elseif($request -and $request.Path -eq '/api/settings' -and $_.Exception.GetBaseException().Message -eq 'settings_locked'){
+                    Send-YakuJson $socket @{code='settings_locked'} 409
                 }else{Send-YakuJson $socket @{code='request_failed'} 400}
             }
             catch{Write-Warning '接続が閉じられました。'}

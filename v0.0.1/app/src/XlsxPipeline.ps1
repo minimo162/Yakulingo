@@ -11,9 +11,9 @@ function Invoke-YakuXlsxTranslation {
     $hash=(Get-FileHash -LiteralPath $Source).Hash
     $options=@{direction=$Direction}|ConvertTo-Json -Compress
     $book=[YakuV0.Api]::Extract($Source,$options)|ConvertFrom-Json
-    $items=@(foreach($cell in $book.items){
-        $answer=Invoke-YakuTextTranslation -Client $Client -Text $cell.text -Direction $Direction -UnitMode $UnitMode -AuditFile -Style $Style -StyleIds $cell.styleIds
-        @{itemId=$cell.itemId;text=$answer.displayText}
+    $answers=@(Invoke-YakuBatchTranslation $Client $book.items $Direction $UnitMode $Style $book.sheetTexts)
+    $items=@(for($i=0;$i -lt $book.items.Count;$i++){
+        @{itemId=$book.items[$i].itemId;text=$answers[$i]}
     })
     $part=$Destination+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
     try{
@@ -21,7 +21,8 @@ function Invoke-YakuXlsxTranslation {
         $result=[YakuV0.Api]::Write($Source,$part,$request)|ConvertFrom-Json
         $verify=[YakuV0.Api]::Verify($Source,$part)|ConvertFrom-Json
         if(!$verify.ok -or !$result.ok -or $result.results.Count -ne $items.Count -or ($result.results | Where-Object styleFallback)){throw 'workbook_integrity'}
-        if($Client.Cancel -or (Get-FileHash -LiteralPath $Source).Hash -ne $hash){throw 'workbook_interrupted'}
+        if($Client.Cancel){throw 'cancelled'}
+        if((Get-FileHash -LiteralPath $Source).Hash -ne $hash){throw 'workbook_interrupted'}
         Publish-YakuFile $part $Destination
         @{pass2=@{checked=$items.Count;issues=@()};integrity=$verify}
     }finally{[IO.File]::Delete($part)}

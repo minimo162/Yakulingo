@@ -107,6 +107,7 @@ function ConvertTo-YakuUpdateFailure([Exception]$Exception){
         if($inner.Message -eq 'invalid_zip'){return 'update_package_mismatch'}
     }
     switch($cause.Message){
+        'update_disabled' {return 'update_disabled'}
         'update_http' {return 'update_network'}
         'downgrade' {return 'update_downgrade'}
         'invalid_manifest' {return 'update_invalid_manifest'}
@@ -137,7 +138,11 @@ function Compare-YakuUpdate($Version,$Current){
     if($Version -ceq $Current){return 'current'}
     'available'
 }
+function Test-YakuUpdateEnabled {
+    $env:YAKULINGO_V0_PUBLIC_UPDATE -ceq '1'
+}
 function Invoke-YakuUpdateCheck([Parameter(Mandatory)]$CurrentVersion){
+    if(!(Test-YakuUpdateEnabled)){throw 'update_disabled'}
     $dir=[IO.Directory]::CreateDirectory((Join-Path (Get-YakuDataDir) ('tmp\'+[guid]::NewGuid()))).FullName
     try{
         Receive-YakuAsset $dir manifest.json 64KB
@@ -158,6 +163,7 @@ function Install-YakuPackage($Directory,$Root,$ConfirmedVersion,[Parameter(Manda
     @{status='pending';version=$m.version}
 }
 function Invoke-YakuUpdateApply($Version,[Parameter(Mandatory)]$CurrentVersion,[Parameter(Mandatory)]$Root){
+    if(!(Test-YakuUpdateEnabled)){throw 'update_disabled'}
     $mutex=[Threading.Mutex]::new($false,'Local\YakuLingo_v0_Update')
     $held=$false
     try{

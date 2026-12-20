@@ -5,7 +5,7 @@ document.querySelector('meta[name=session]').remove();
 history.replaceState(null, '', '/');
 const root = document.documentElement;
 const buttons = [...document.querySelectorAll('nav button')];
-const sections = [...document.querySelectorAll('section')];
+const sections = [...document.querySelectorAll('section:not(#onboarding)')];
 const system = matchMedia('(prefers-color-scheme: dark)');
 const mobile = matchMedia('(max-width: 767px)');
 let view = 0, busy = false, candidate;
@@ -82,11 +82,14 @@ function saveSettings(changes){
     const status=byId('unitMode' in changes || 'ocrConfirm' in changes?'translationStatus':'displayStatus');
     pendingSettings=pendingSettings.then(()=>api('settings',changes)).then(()=>{
         notifyAt(status,'','info');
+        return true;
     }).catch(()=>{
         const message='設定を保存できません。保存先の権限を確認してください。';
         notifyAt(status,message,'bad');
         if(view!==4)report(message,'bad');
+        return false;
     });
+    return pendingSettings;
 }
 system.addEventListener('change', syncTheme);
 for (const input of [theme,preset,motion]) input.onchange = () => {
@@ -122,9 +125,24 @@ direction.onchange=()=>{options();refreshNotices();};
 function syncReview(){
     byId('review').hidden=view!==0 || !byId('backText').textContent;
 }
+const intro=byId('onboarding');
+let onboardingPending=false;
+async function finishOnboarding(){
+    if(onboardingPending && await saveSettings({onboarding:'done'})){
+        onboardingPending=false;
+        intro.hidden=true;
+    }
+}
+byId('dismissIntro').onclick=finishOnboarding;
+byId('firstSignin').onclick=()=>{
+    if(busy || dialog.open)return;
+    navigate(4);
+    byId('signin').focus();
+};
 function navigate(index) {
     if(busy || dialog.open)return;
     view=index;
+    intro.hidden=index!==0 || !onboardingPending;
     byId('new').hidden=index===4;
     byId('textSend').hidden=byId('textNotice').hidden=index!==0;
     const status=byId('status');
@@ -258,21 +276,46 @@ function setBusy(value){
     busy=value;
     for(const input of [...buttons,source,direction,unitMode,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert')]) input.disabled=value;
 }
-function showFailure(error){
-    const errors=new Map([
-        ['model_limit','モデルの上限に達しました。時間をおいて再試行してください。'],
-        ['signin_required','サインインが必要です。業務版 M365 Copilot にサインインしてください。'],
-        ['cancelled','翻訳をキャンセルしました。再開するにはもう一度翻訳してください。'],
-        ['pass2_issues','訳文の内容確認で問題が見つかりました。原文を確認して再試行してください。']
-    ]);
-    report(errors.get(error.message) || '翻訳できませんでした。接続と入力内容を確認して再試行してください。',
-        ['model_limit','signin_required','cancelled'].includes(error.message) ? 'warn' : 'bad');
-    if(error.message==='signin_required'){
+const failureGuide=new Map([
+    ['security_check','セキュリティ確認が必要です。Copilot の画面で確認を済ませて再試行してください。'],
+    ['service_busy','Copilot が混雑しています。少し待ってから再試行してください。'],
+    ['limit_reached','Copilot の利用上限に達しました。利用枠が回復してから再試行してください。'],
+    ['model_limit','モデルの上限に達しました。時間をおいて再試行してください。'],
+    ['timeout','翻訳が時間内に終わりませんでした。入力を小さく分けて再試行してください。'],
+    ['stall_timeout','応答の途中で進行が止まりました。接続を確認してから再試行してください。'],
+    ['cdp_disconnected','Edge との接続が切れました。アプリを開き直してください。'],
+    ['model_unavailable','指定したモデルを利用できません。業務版 Copilot の利用状態を確認してください。'],
+    ['upload_failed','添付ファイルを送信できませんでした。サイズを小さくして再試行してください。'],
+    ['truncated','応答が途中で途切れました。範囲を小さくして再試行してください。'],
+    ['translation_audit','訳文の数値や書式を確認できませんでした。原文を短く分けて再試行してください。'],
+    ['invalid_item_ids','原文と訳文の対応が崩れました。対象を分割して再試行してください。'],
+    ['pass2_issues','訳文の内容確認で問題が見つかりました。原文を確認して再試行してください。'],
+    ['signin_required','サインインが必要です。業務版 M365 Copilot にサインインしてください。'],
+    ['cancelled','翻訳をキャンセルしました。再開するにはもう一度翻訳してください。'],
+    ['invalid_ocr_output','原文と訳文を読み分けられませんでした。文字がはっきり見える範囲を選び直してください。'],
+    ['update_disabled','公開 GitHub からの更新は無効です。標準の共有フォルダから起動してください。'],
+    ['refused','Copilot が回答を拒否しました。入力内容を見直してください。'],
+    ['incomplete','応答の完了を確認できませんでした。原文を分けて再試行してください。'],
+    ['cdp_error','Edge の操作に失敗しました。Copilot の画面を確認し、アプリを開き直してください。'],
+    ['chat_not_ready','新しいチャットを準備できませんでした。サインイン状態を確認して再試行してください。'],
+    ['profile_in_use','専用の Edge プロファイルが使用中です。先に開いた翻訳画面を閉じてください。'],
+    ['edge_missing','Microsoft Edge が見つかりません。管理者にインストールを依頼してください。'],
+    ['input_failed','原文を入力できませんでした。Copilot の入力欄を確認して再試行してください。'],
+    ['send_failed','送信に失敗しました。ネットワーク接続を確認して再試行してください。'],
+    ['shorten_logic','短縮すると意味が変わる可能性があります。全文訳を選んでください。'],
+    ['shorten_audit','短縮した訳文の数値や書式が一致しません。全文訳で再試行してください。'],
+    ['numeric_mask_leak','数値を保護できず送信を中止しました。原文の数値表記を確認してください。']
+]);
+function showFailure(error,status=byId('status')){
+    const code=error.message;
+    const signin=code==='signin_required' || code==='security_check';
+    notifyAt(status,failureGuide.get(code) || '翻訳できませんでした。接続と入力内容を確認して再試行してください。',
+        signin || ['model_limit','limit_reached','service_busy','cancelled'].includes(code)?'warn':'bad');
+    if(signin){
         const action=document.createElement('button');
         action.textContent='サインイン';
         action.onclick=()=>byId('signin').click();
-        byId('status').append(action);
-        notifyAt(byId('signStatus'),'サインインが必要です。','warn');
+        status.append(action);
     }
 }
 async function runJob(kind,body,cancel){
@@ -367,8 +410,14 @@ byId('signin').onclick=async()=>{
         if(view!==4)report(message,kind);
     };
     show('開いた画面でサインインしてください。','info');
-    try{await api('signin',{});show('サインインしました。','info');}
-    catch{show('サインインできません。接続を確認して再試行してください。','bad');}
+    try{
+        await api('signin',{});
+        show('サインインしました。','info');
+        await finishOnboarding();
+    }catch(error){
+        if(failureGuide.has(error.message))showFailure(error,byId(view===4?'signStatus':'status'));
+        else show('サインインできません。接続を確認して再試行してください。','bad');
+    }
     finally{setBusy(false);byId('signin').disabled=false;}
 };
 const term=byId('term'),target=byId('target');
@@ -444,6 +493,7 @@ for(const select of [unitMode,units])select.onchange=()=>{
 styleChoice.onchange=refreshNotices;
 const update=byId('update'),apply=byId('apply'),check=byId('check');
 const updateMessages=new Map([
+    ['update_disabled',failureGuide.get('update_disabled')],
     ['update_network','更新先に接続できません。ネットワーク接続を確認して再試行してください。'],
     ['update_downgrade','配布版が現在の版より古いため更新できません。現在の版をお使いください。'],
     ['update_invalid_manifest','配布情報に誤りがあります。配布元に確認してください。'],
@@ -480,7 +530,7 @@ async function checkVersion(){
 }
 check.onclick=checkVersion;
 apply.onclick=async()=>{
-    if(busy || !await ask('バージョン '+candidate+' を次回の起動から使いますか？','適用する'))return;
+    if(busy || apply.disabled || apply.hidden || !await ask('バージョン '+candidate+' を次回の起動から使いますか？','適用する'))return;
     check.disabled=apply.disabled=true;
     try{
         const response=await api('update/apply',{version:candidate,confirm:true});
@@ -510,7 +560,12 @@ async function start(){
         void document.body.offsetWidth;
         motion.checked=settings.motion==='on';
         syncTheme();
-        checkVersion();
+        check.disabled=apply.disabled=info.updateEnabled!==true;
+        if(check.disabled)showUpdateFailure(new Error('update_disabled'));
+        onboardingPending=settings.onboarding==='pending';
+        intro.hidden=!onboardingPending;
+        if(info.settingsNotice==='settings_recovery_failed')report('設定を復旧できないため既定値で起動しました。設定ファイルの権限を確認してください。','warn');
+        if(info.settingsNotice==='settings_recovered')report('不正な設定を隔離しました。設定画面で内容を確認してください。','warn');
     }catch{report('アプリに接続できません。ウィンドウを閉じて再起動してください。', 'bad');}
     finally{document.body.inert=false;if(view===0)source.focus();}
 }

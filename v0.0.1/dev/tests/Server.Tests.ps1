@@ -11,9 +11,11 @@ Invoke-Case Server 'LoopbackSession' {
         $listeners=@([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()|Where-Object Port -eq $port)
         Assert-Phase ($listeners.Count -eq 1 -and $listeners[0].Address.ToString() -eq '127.0.0.1') 'listener'
         Assert-Phase (!(Test-Path "$tmp\stale.bin")) 'stale file'
-        $other=Start-TestHost $Entry
+        $stdout="$sandbox\second.txt"
+        $other=Start-TestHost $Entry -Stdout $stdout
         try{Assert-Phase ($other.WaitForExit(8000) -and $other.ExitCode -eq 0) 'second instance'}
         finally{if(!$other.HasExited){$other.Kill();$other.WaitForExit()};$other.Dispose()}
+        $notice=[IO.File]::ReadAllText($stdout)
         foreach($test in @(@('/',401,@{}),@('/?token=bad',403,@{}),@("/?token=$($info.token)",200,@{}),@('/api/ready',401,@{}),@('/api/ready',403,@{'X-Yaku-Session'='wrong'}),@('/api/ready',200,$headers))){
             $reply=Send-TestHttp $test[0] GET $null $test[2]
             Assert-Phase ($reply.status -eq $test[1] -and $reply.cache -match 'no-store') "expected $($test[1]) got $($reply.status)"
@@ -29,7 +31,7 @@ Invoke-Case Server 'LoopbackSession' {
             Assert-Phase ((Send-TestHttp /api/shutdown POST @{} $missing).status -eq 403) "missing $key"
         }
         Write-Host '127.0.0.1 root/api=401,403,200 Host,Origin,Referer=403'
-        Assert-Phase ((Send-TestHttp /api/update/apply POST @{} $headers).status -eq 400) 'unconfirmed update'
+        Assert-Phase ($notice.Trim().Length -gt 0 -and !$notice.Contains($info.token)) 'second instance guidance'
     }
 }
 Invoke-Case Server 'SettingsRestart' {
@@ -44,7 +46,7 @@ Invoke-Case Server 'SettingsRestart' {
             Assert-Phase ((Send-TestHttp /api/settings POST $change $headers).status -eq 200) 'partial settings'
         }
         $before=(Get-FileHash $file).Hash
-        foreach($bad in @{theme='neon'},@{text='canary'},@{preset='bad'},@{motion=$true},@{sidebar='invalid'},@{unitMode='wrong'},@{theme='light';result='canary'}){
+        foreach($bad in @{theme='neon'},@{text='canary'},@{preset='bad'},@{motion=$true},@{sidebar='invalid'},@{unitMode='wrong'},@{theme='light';result='canary'},@{onboarding='maybe'}){
             Assert-Phase ((Send-TestHttp /api/settings POST $bad $headers).status -eq 400 -and (Get-FileHash $file).Hash -eq $before) 'invalid settings persisted'
         }
         $saved=[IO.File]::ReadAllText($file)|ConvertFrom-Json
@@ -166,4 +168,127 @@ Invoke-Case Server 'GlossaryAndText' {
         Assert-Phase ($short -ceq 'OP does not exceed 1.5bn,00123') "brief file $short"
         Write-Host "HTTP brief $short"
     }
+}
+Invoke-Case Server 'UpdatesDisabled' {
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $failed=@(foreach($action in 'check','apply'){
+            $response=Send-TestHttp "/api/update/$action" POST @{confirm=$true;version='0.0.2'} $headers
+            Write-Host "$action HTTP $($response.status) $($response.body)"
+            if($response.status -ne 403 -or ($response.body|ConvertFrom-Json).code -cne 'update_disabled'){$action}
+        })
+        Assert-Phase (!$failed.Count) "update routes: $failed"
+        Assert-Phase ($false -eq ((Send-TestHttp /api/ready GET $null $headers).body|ConvertFrom-Json).updateEnabled) 'ready update flag'
+    }
+}
+Invoke-Case Server 'UpdateConfirmation' {
+    $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        Assert-Phase ((Send-TestHttp /api/update/apply POST @{} $headers).status -eq 400) 'unconfirmed update'
+    }
+}
+Invoke-Case Server 'WorkerFailureCodes' {
+    . "$app\src\UiHost.ps1"
+    $wrong=@(foreach($reason in 'limit_reached','model_limit','security_check','service_busy','timeout','stall_timeout',
+        'cdp_disconnected','model_unavailable','upload_failed','truncated','translation_audit','invalid_item_ids',
+        'pass2_issues','signin_required','cancelled','invalid_ocr_output','refused','incomplete','cdp_error','chat_not_ready',
+        'profile_in_use','edge_missing','input_failed','send_failed','shorten_logic','shorten_audit','ERR_NUMERIC_MASK_LEAK:pass1','unknown'){
+        $shell=[powershell]::Create()
+        $null=$shell.AddScript({param($failure) throw $failure}).AddArgument($reason)
+        $result=Complete-YakuWorker @{shell=$shell;task=$shell.BeginInvoke();state=@{}}
+        $expected=switch($reason){unknown{'translation_failed'} 'ERR_NUMERIC_MASK_LEAK:pass1'{'numeric_mask_leak'} default{$reason}}
+        if($result.code -cne $expected -or $result.status -cne $expected){$reason}
+    })
+    Assert-Phase (!$wrong.Count) "misclassified: $wrong"
+}
+foreach($sample in @(
+    @('Syntax','{bad'),@('Array','[]'),@('Singleton','[{"unitMode":"bn"}]'),@('String','"x"'),@('Null','null'),
+    @('Unknown','{"foo":"x"}'),@('Invalid','{"theme":"pink"}'),@('Mixed','{"unitMode":"bn","foo":"x","theme":"pink"}'),
+    @('Locked','{bad')
+)){
+    Invoke-Case Server "Recover-$($sample[0])" {
+        $folder=$env:YAKULINGO_V0_DATA_ROOT
+        $file="$folder\settings.json"
+        [IO.File]::WriteAllText($file,$sample[1],[Text.Encoding]::UTF8)
+        $hash=(Get-FileHash $file).Hash
+        $locked=$sample[0] -eq 'Locked'
+        $mixed=$sample[0] -eq 'Mixed'
+        Invoke-TestHost "$app\Start-YakuLingo.ps1" {
+            if($locked){
+                $original=Get-Acl -LiteralPath $folder
+                $acl=Get-Acl -LiteralPath $folder
+                $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                    [Security.Principal.WindowsIdentity]::GetCurrent().User,'CreateFiles','Deny'))
+                $stream=[IO.File]::Open($file,'Open','Read','Read')
+            }
+            try{
+                if($locked){Set-Acl -LiteralPath $folder -AclObject $acl}
+                $page=Send-TestHttp "/?token=$($info.token)" GET $null @{}
+                $get=Send-TestHttp /api/settings GET $null $headers
+                Write-Host "root=$($page.status) settings=$($get.status) $($get.body)"
+                Assert-Phase ($page.status -eq 200 -and $page.body -match '<html' -and $get.status -eq 200) 'startup recovery'
+                $settings=$get.body|ConvertFrom-Json
+                $unit=if($mixed){'bn'}else{'oku'}
+                Assert-Phase ($settings.theme -ceq 'system' -and $settings.unitMode -ceq $unit -and $settings.ocrConfirm -ceq 'on') 'recovered values'
+                if($locked){
+                    $ready=(Send-TestHttp /api/ready GET $null $headers).body|ConvertFrom-Json
+                    $post=Send-TestHttp /api/settings POST @{theme='dark'} $headers
+                    Assert-Phase ($ready.settingsNotice -ceq 'settings_recovery_failed' -and $post.status -eq 409 -and ($post.body|ConvertFrom-Json).code -ceq 'settings_locked') 'missing recovery notice or lock'
+                    Assert-Phase ((Get-FileHash $file).Hash -eq $hash) 'original overwritten'
+                    Write-Host "locked notice=$($ready.settingsNotice) POST=$($post.status) $($post.body) original unchanged"
+                }else{
+                    $copies=@(Get-ChildItem $folder -Filter 'settings.json.corrupt-*')
+                    Assert-Phase ($copies.Count -eq 1 -and $copies[0].Name -match '^settings\.json\.corrupt-\d{8}-\d{6}(-\d+)?$' -and (Get-FileHash $copies[0].FullName).Hash -eq $hash) 'quarantine bytes'
+                    Write-Host "quarantine=$($copies[0].Name) original=$([IO.File]::ReadAllText($copies[0].FullName))"
+                    if($mixed){
+                        $saved=[IO.File]::ReadAllText($file)|ConvertFrom-Json
+                        Assert-Phase ($saved.unitMode -ceq 'bn' -and @($saved.PSObject.Properties).Count -eq 1) 'invalid keys persisted'
+                    }
+                }
+            }finally{
+                if($locked){$stream.Dispose();Set-Acl -LiteralPath $folder -AclObject $original}
+            }
+        }
+        if($locked){
+            Assert-Phase ([bool](Get-ChildItem $sandbox -Filter '*.err'|Select-String -SimpleMatch 'settings_recovery_failed')) 'recovery warning'
+        }
+    }
+}
+Invoke-Case Server 'CsvWorkerBatch' {
+    $env:YAKU_TEXT_SCENARIO='csv-batch'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $request=@{name='batch.csv';direction='ja_to_en';unitMode='oku';data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('甲試験,乙試験'))}
+        $start=(Send-TestHttp /api/jobs/file POST $request $headers).body|ConvertFrom-Json
+        $output=Wait-TestTranslationJob "/api/jobs/$($start.id)" succeeded
+        Assert-Phase ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($output.data)) -ceq 'First,Second') 'worker batch mapping'
+    }
+}
+Invoke-Case Server 'QuarantineCollision' {
+    . "$app\src\Paths.ps1"
+    . "$app\src\UiHost.ps1"
+    $file="$env:YAKULINGO_V0_DATA_ROOT\settings.json"
+    [IO.File]::WriteAllText($file,'{bad')
+    $start=Get-Date
+    $existing=0..30|ForEach-Object {
+        $path=$file+'.corrupt-'+$start.AddSeconds($_).ToString('yyyyMMdd-HHmmss')
+        [IO.File]::WriteAllText($path,'preserved')
+        $path
+    }
+    $settings=Get-YakuSettings $app $null
+    $copies=@(Get-ChildItem $env:YAKULINGO_V0_DATA_ROOT -Filter 'settings.json.corrupt-*-2')
+    Assert-Phase ($settings.theme -ceq 'system' -and $copies.Count -eq 1 -and [IO.File]::ReadAllText($copies[0].FullName) -ceq '{bad') 'missing collision suffix'
+    foreach($path in $existing){Assert-Phase ([IO.File]::ReadAllText($path) -ceq 'preserved') 'quarantine overwritten'}
+}
+Invoke-Case Server 'StoredSettingsUnlock' {
+    . "$app\src\Paths.ps1"
+    . "$app\src\UiHost.ps1"
+    $file="$env:YAKULINGO_V0_DATA_ROOT\settings.json"
+    [IO.File]::WriteAllText($file,'{bad')
+    $lock=[IO.File]::Open($file,'Open','Read','None')
+    try{
+        $stored=Read-YakuStoredSettings
+        Assert-Phase ($script:YakuSettingsNotice -eq 'settings_recovery_failed' -and !@($stored.PSObject.Properties).Count) 'read lock'
+    }finally{$lock.Dispose()}
+    $settings=Get-YakuSettings $app ([pscustomobject]@{onboarding='done';ocrConfirm='off'})
+    $saved=Read-YakuStoredSettings
+    Assert-Phase ($saved.onboarding -eq 'done' -and $settings.ocrConfirm -eq 'off' -and $script:YakuSettingsNotice -eq 'settings_recovered') 'recovery after unlock'
 }

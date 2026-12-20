@@ -337,7 +337,8 @@ byId('pdfRetranslate').onclick=async()=>{
         edit.value=answer.displayText;
         message.textContent='';
     }catch(error){
-        message.textContent=error.message==='cancelled'?'再翻訳をキャンセルしました。入力内容は残っています。':'再翻訳できませんでした。接続を確認してやり直してください。';
+        if(error.message==='cancelled')message.textContent='再翻訳をキャンセルしました。入力内容は残っています。';
+        else showFailure(error,message);
     }finally{
         setBusy(false);
         byId('pdfDiscard').hidden=false;

@@ -314,7 +314,6 @@ $versionsDir = Join-Path $localRootPath 'versions'
 if (!(Test-Path -LiteralPath $versionsDir)) { New-Item -ItemType Directory -Path $versionsDir -Force | Out-Null }
 
 $runDir = ''
-$legacyMode = $false
 
 $sharedVersionDir = ''
 try { $sharedVersionDir = Resolve-YakuSharedVersionDir -Root $SharedRoot }
@@ -330,10 +329,7 @@ if ([string]::IsNullOrWhiteSpace($sharedVersionDir)) {
 } else {
     $manifestPath = Join-Path $sharedVersionDir 'manifest.json'
     if (!(Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-        # manifest を持たない旧パッケージ（V91.58以前）へロールバックした場合の互換動作。
-        Write-YakuBootstrapWarn "manifest.json がないため、共有フォルダ上で直接起動します（旧方式）: $(Split-Path -Leaf $sharedVersionDir)"
-        $runDir = $sharedVersionDir
-        $legacyMode = $true
+        throw 'MANIFEST_MISSING: 共有フォルダの配布物を確認してください。'
     } else {
         $manifest = Read-YakuManifest -Path $manifestPath
         $manifestHash = Get-YakuHashHex -Path $manifestPath
@@ -380,13 +376,19 @@ $corpusDir = ''
 try { $corpusDir = Resolve-YakuCorpusDir -SharedRoot $SharedRoot -LocalRootPath $localRootPath } catch { $corpusDir = '' }
 if ([string]::IsNullOrWhiteSpace($corpusDir)) { Remove-Item Env:\YAKULINGO_CORPUS_DIR -ErrorAction SilentlyContinue }
 else { $env:YAKULINGO_CORPUS_DIR = $corpusDir }
-Write-YakuBootstrapInfo ("起動します: {0}{1}" -f (Split-Path -Leaf $runDir), $(if ($legacyMode) { '（共有フォルダ上・旧方式）' } else { '（ローカル）' }))
+Write-YakuBootstrapInfo ("起動します: {0}（ローカル）" -f (Split-Path -Leaf $runDir))
 Write-Host ''
 
 if ($NoLaunch) { return $runDir }
-# -Admin は V91.61 以降の起動スクリプトにしかない。V91.60 以前へ戻したときに
-# 「Admin というパラメーターが見つからない」で起動できなくなるため、指定時だけ渡す。
-if ($Admin) { & $startScript -NoBrowser:$NoBrowser -Admin }
-elseif ($env:YAKULINGO_VERIFY_ROOT) {
-    & $startScript -NoBrowser -UseMockTranslator:($env:YAKULINGO_VERIFY_TIER -eq 'fast')
-} else { & $startScript -NoBrowser:$NoBrowser }
+$parameters = (Get-Command -Name $startScript -CommandType ExternalScript).Parameters
+$launch = @{}
+if ($parameters.ContainsKey('NoBrowser')) { $launch.NoBrowser = [bool]($NoBrowser -or $env:YAKULINGO_VERIFY_ROOT) }
+if ($Admin -and $parameters.ContainsKey('Admin')) { $launch.Admin = $true }
+if ($env:YAKULINGO_VERIFY_ROOT) {
+    $env:YAKULINGO_V0_DATA_ROOT = Join-Path $env:YAKULINGO_VERIFY_ROOT 'data'
+    if ($env:YAKULINGO_VERIFY_TIER -eq 'fast') {
+        if (!$parameters.ContainsKey('Transport')) { throw 'MOCK_TRANSPORT_REQUIRED' }
+        $launch.Transport = 'mock'
+    }
+}
+& $startScript @launch
