@@ -1,9 +1,16 @@
 ﻿function New-YakuCopilotClient {
-    param([Parameter(Mandatory)][ValidateSet('mock')]$Transport)
-    [hashtable]::Synchronized(@{Transport=$Transport;Connection=$null;Cancel=$false;Progress=$null;Turns=[Collections.Generic.List[object]]::new()})
+    param([Parameter(Mandatory)][ValidateSet('mock')]$Transport,$Anchor)
+    [hashtable]::Synchronized(@{Transport=$Transport;Connection=$null;Cancel=$false;Progress=$null;Anchor=$Anchor;Step=$null;Preview=$null;Turns=[Collections.Generic.List[object]]::new()})
+}
+function Start-YakuBridgeWarmup($Anchor){
+    $Anchor.Phase=if($env:YAKU_BRIDGE_SCENARIO){$env:YAKU_BRIDGE_SCENARIO}else{'ready'}
+}
+function Invoke-YakuSignin($Client){
+    if($Client.Anchor){$Client.Anchor.Phase='ready'}
 }
 function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachments=@()){
     if($Client.Cancel){throw 'cancelled'}
+    if($Client.Anchor -and $Client.Anchor.Phase -eq 'signin_required'){throw 'signin_required'}
     if(!$Prompt.Contains("YAKULINGO_END:$RequestId")){throw 'missing end marker'}
     if($Attachments.Count -and $Prompt.Contains('[[SOURCE]]') -and $Prompt.Contains('[[TRANSLATION]]')){
         $root=[IO.Path]::GetFullPath("$env:YAKULINGO_V0_DATA_ROOT\tmp\ocr\")

@@ -73,7 +73,7 @@ function Wait-TestTranslationJob($Route,$Expected){
         if($timer.Elapsed.TotalSeconds -gt 20){throw 'translation timeout'}
         if($result.status -eq 'running'){Start-Sleep -Milliseconds 50}
     }while($result.status -eq 'running')
-    Assert-Phase ($result.status -eq $Expected) "translation terminal $($result.status)"
+    Assert-Phase ($result.status -in $Expected) "translation terminal $($result.status)"
     $result
 }
 Invoke-Case Server 'TextCancellation' {
@@ -292,4 +292,34 @@ Invoke-Case Server 'StoredSettingsUnlock' {
     $settings=Get-YakuSettings $app ([pscustomobject]@{onboarding='done';ocrConfirm='off'})
     $saved=Read-YakuStoredSettings
     Assert-Phase ($saved.onboarding -eq 'done' -and $settings.ocrConfirm -eq 'off' -and $script:YakuSettingsNotice -eq 'settings_recovered') 'recovery after unlock'
+}
+
+function Wait-TestBridge($Expected,$Seconds){
+    $null=Send-TestHttp /api/ready GET $null $headers
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $bridge=(Send-TestHttp /api/bridge GET $null $headers).body | ConvertFrom-Json
+        if($bridge.state -eq $Expected){return}
+        Start-Sleep -Milliseconds 100
+    }while($timer.Elapsed.TotalSeconds -lt $Seconds)
+    throw "bridge $($bridge.state) $($bridge.code)"
+}
+Invoke-Case Server 'PrewarmLifecycle' {
+    $env:COPILOT_BRIDGE_MOCK_SCENARIO='echo-input'
+    $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge"
+    $ids=@{}
+    Invoke-TestHost "$app\Start-YakuLingo.ps1" {
+        Wait-TestBridge ready 20
+        $ids.hostId=([IO.File]::ReadAllText("$dir\bridge.json") | ConvertFrom-Json).pid
+        Register-TestProcess $ids.hostId
+        $ids.child=(Get-Content "$dir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json | Where-Object op -eq child).childPid
+        Register-TestProcess $ids.child
+        foreach($i in 1,2){
+            $route=Start-TestTextJob @{text='売上';direction='ja_to_en';style='full';unitMode='oku';back_check=$false}
+            $null=Wait-TestTranslationJob $route @('succeeded','translation_failed','incomplete','invalid_item_ids')
+            Assert-Phase (([IO.File]::ReadAllText("$dir\bridge.json") | ConvertFrom-Json).pid -eq $ids.hostId) 'bridge restarted'
+        }
+        Assert-Phase (@(Get-Content "$dir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json | Where-Object op -eq child).Count -eq 1) 'child count'
+    }
+    Assert-Phase (!(Get-Process -Id $ids.hostId,$ids.child -ErrorAction SilentlyContinue) -and !(Test-Path "$dir\bridge.json")) 'prewarm cleanup'
 }

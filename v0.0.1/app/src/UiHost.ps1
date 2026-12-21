@@ -19,10 +19,33 @@ function Send-YakuUpdateFailure($Socket,[Exception]$Exception){
     $code=ConvertTo-YakuUpdateFailure $Exception
     Send-YakuJson $Socket @{code=$code} (ConvertTo-YakuUpdateHttpStatus $code)
 }
-function Start-YakuWorker($Body,$Context,$Kind,$Socket){
+function New-YakuBridgeAnchor([string]$Transport,[string]$StateDir,[int]$PoolSize=2){
+    [hashtable]::Synchronized(@{
+        Transport=$Transport;StateDir=$StateDir;PoolSize=$PoolSize
+        Connection=$null;Phase='idle';Code=$null;Gate=[object]::new();Closing=$false
+    })
+}
+function Start-YakuBridgeTask($Context,$Bridge,[switch]$Close){
+    $ps=[powershell]::Create()
+    $null=$ps.AddScript({
+        param($Source,$Modules,$Anchor,$Closing)
+        $ErrorActionPreference='Stop'
+        . "$Source\Paths.ps1"
+        . "$Source\CopilotClient.ps1"
+        foreach($module in $Modules){. $module}
+        if($Closing){Close-YakuBridgeAnchor $Anchor}
+        else{Start-YakuBridgeWarmup $Anchor}
+    }).AddArgument($PSScriptRoot).AddArgument($Context.WorkerModules).AddArgument($Bridge).AddArgument($Close.IsPresent)
+    @{shell=$ps;task=$ps.BeginInvoke()}
+}
+function Complete-YakuBridgeTask($Work){
+    try{$null=$Work.shell.EndInvoke($Work.task)}catch{}
+    finally{$Work.shell.Dispose()}
+}
+function Start-YakuWorker($Body,$Context,$Kind,$Socket,$Bridge){
     $state=[hashtable]::Synchronized(@{id=[guid]::NewGuid().ToString('N');client=$null;cancel=$false})
     $ps=[powershell]::Create()
-    [void]$ps.AddCommand("$PSScriptRoot\TranslationWorker.ps1").AddArgument($state).AddArgument($Body).AddArgument($Context.Transport).AddArgument($Kind).AddArgument($Context.WorkerModules)
+    [void]$ps.AddCommand("$PSScriptRoot\TranslationWorker.ps1").AddArgument($state).AddArgument($Body).AddArgument($Context.Transport).AddArgument($Kind).AddArgument($Context.WorkerModules).AddArgument($Bridge)
     @{state=$state;task=$ps.BeginInvoke();shell=$ps;socket=$Socket}
 }
 function Stop-YakuWorker($Job){
@@ -133,8 +156,16 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
     $checked=$null
     $checkJob=$null
     $capture=$null
+    $bridge=New-YakuBridgeAnchor $Context.Transport (Join-Path (Get-YakuDataDir) 'bridge')
+    $warm=$null
+    $started=$false
     $run=$true
+    try{
     while($run -and (!$Edge -or !$Edge.HasExited)){
+        if($warm -and $warm.task.IsCompleted){
+            Complete-YakuBridgeTask $warm
+            $warm=$null
+        }
         if($capture -and ($capture.process.HasExited -or [datetime]::UtcNow -ge $capture.deadline)){
             try{
                 Send-YakuJson $capture.socket (Complete-YakuScreenCapture $capture)
@@ -205,9 +236,22 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                     $content=$content.Replace('data-preset="space"','data-preset="'+$settings.preset+'"')
                 }
                 [YakuV0.UiHttp]::Reply($socket,200,$type,$content)
+            }elseif($method -eq 'GET' -and $path -eq '/api/bridge'){
+                $state=switch($bridge.Phase){
+                    'ready' {'ready'}
+                    'signin_required' {'signin_required'}
+                    'error' {'unavailable'}
+                    'closed' {'unavailable'}
+                    default {'preparing'}
+                }
+                Send-YakuJson $socket @{state=$state;code=$bridge.Code}
             }elseif($method -eq 'GET' -and $path -eq '/api/ready'){
                 Confirm-YakuLaunch $Context.Root $Context.Version
                 Send-YakuJson $socket @{version=$Context.Version;updateEnabled=(Test-YakuUpdateEnabled);settingsNotice=$script:YakuSettingsNotice}
+                if(!$started){
+                    $started=$true
+                    $warm=Start-YakuBridgeTask $Context $bridge
+                }
             }elseif($method -eq 'POST' -and $path -eq '/api/shutdown'){
                 $run=$false
                 Send-YakuJson $socket @{ok=$true}
@@ -237,7 +281,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 $capture.socket=$socket
             }elseif($method -eq 'POST' -and $path -eq '/api/signin'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
-                $job=Start-YakuWorker $body $Context signin $socket
+                $job=Start-YakuWorker $body $Context signin $socket $bridge
             }elseif($method -eq 'POST' -and $path -in '/api/jobs/text','/api/jobs/file','/api/jobs/pdf','/api/jobs/ocr'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
                 if($path -ne '/api/jobs/ocr' -and ($body.direction -notin 'ja_to_en','en_to_ja' -or $body.unitMode -notin 'oku','bn')){throw 'invalid_options'}
@@ -256,7 +300,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                     if($body.PSObject.Properties['style'] -and ($body.style -isnot [string] -or $body.style -notin 'full','brief')){throw 'invalid_options'}
                     'file'
                 }
-                $job=Start-YakuWorker $body $Context $kind $null
+                $job=Start-YakuWorker $body $Context $kind $null $bridge
                 $completed=$null
                 Send-YakuJson $socket @{id=$job.state.id}
             }elseif($path -match '^/api/jobs/([a-f0-9]{32})(/cancel)?$'){
@@ -306,11 +350,20 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             $request=$null
         }
     }
-    if($capture){$capture.socket.Dispose();Stop-YakuScreenCapture $capture}
-    if($checkJob){$checkJob.socket.Dispose();$checkJob.shell.Dispose()}
-    if($job){
-        Stop-YakuWorker $job
-        if($job.task.AsyncWaitHandle.WaitOne(10000)){$null=Complete-YakuWorker $job}
-        if($job.socket){$job.socket.Dispose()}
+    }finally{
+        if($capture){$capture.socket.Dispose();Stop-YakuScreenCapture $capture}
+        if($checkJob){$checkJob.socket.Dispose();$checkJob.shell.Dispose()}
+        $bridge.Closing=$true
+        if($job){
+            Stop-YakuWorker $job
+            $null=$job.task.AsyncWaitHandle.WaitOne(5000)
+        }
+        $close=Start-YakuBridgeTask $Context $bridge -Close
+        if($close.task.AsyncWaitHandle.WaitOne(7000)){Complete-YakuBridgeTask $close}
+        if($job){
+            if($job.task.IsCompleted){$null=Complete-YakuWorker $job}
+            if($job.socket){$job.socket.Dispose()}
+        }
+        if($warm){$warm.shell.Dispose()}
     }
 }

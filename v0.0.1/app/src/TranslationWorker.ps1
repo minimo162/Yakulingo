@@ -1,15 +1,15 @@
-﻿param($State,$Body,$Transport,$Kind,$WorkerModules)
+﻿param($State,$Body,$Transport,$Kind,$WorkerModules,$Bridge)
 $ErrorActionPreference='Stop'
 foreach($module in 'Paths','Glossary','MaskAndUnits','Audit','TextTsvPipeline','CopilotClient','CsvPipeline','XlsxPipeline','PdfPipeline','OcrPipeline'){
     . "$PSScriptRoot\$module.ps1"
 }
 foreach($module in $WorkerModules){. $module}
-$client=New-YakuCopilotClient -Transport $Transport
+$client=New-YakuCopilotClient -Transport $Transport -Anchor $Bridge
 $State.client=$client
 try{
     if($State.cancel){throw 'cancelled'}
     if($Kind -eq 'signin'){
-        $null=Invoke-CopilotBridgeSignin $client.Connection
+        $null=Invoke-YakuSignin $client
         return @{status='signed_in'}
     }
     if($Kind -eq 'ocr'){return Invoke-YakuOcrTranslation $State $client $Body}
