@@ -135,6 +135,10 @@
             source.dispatchEvent(new Event('input',{bubbles:true}));
         };
         try{
+            applyBridge({state:'signin_required'});
+            check(byId('firstSignin').textContent==='サインインする' && byId('signStatus').textContent.includes('サインインが必要'),'signin required');
+            applyBridge({state:'ready'});
+            check(byId('firstSignin').textContent==='サインインを確認' && byId('signStatus').textContent.includes('サインイン済み'),'signin ready');
             showFailure(new Error('signin_required'));
             const action=status.querySelector('button');
             check(action?.innerText.trim()==='サインイン','inline signin');
@@ -147,6 +151,7 @@
             const cancel=()=>[...document.querySelectorAll('main button:enabled')].find(b=>b.checkVisibility() && b.innerText.trim()==='キャンセル');
             await wait(()=>cancel(),'text cancel button');
             check(byId('translate').innerText.includes('翻訳中…'),'text progress');
+            check(byId('firstSignin').disabled && byId('dismissIntro').disabled,'busy onboarding');
             cancel().click();
             await wait(()=>!busy,'text cancelled');
             check(cancellations.length===2 && cancellations[1]==='cancelled' && /キャンセル/.test(status.innerText),'cancel terminal');

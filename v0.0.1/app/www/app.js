@@ -136,6 +136,7 @@ async function finishOnboarding(){
 byId('dismissIntro').onclick=finishOnboarding;
 byId('firstSignin').onclick=()=>{
     if(busy || dialog.open)return;
+    if(bridgeState==='signin_required')return byId('signin').click();
     navigate(4);
     byId('signin').focus();
 };
@@ -274,7 +275,7 @@ document.addEventListener('keydown',event=>{
 });
 function setBusy(value){
     busy=value;
-    for(const input of [...buttons,source,direction,unitMode,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert')]) input.disabled=value;
+    for(const input of [...buttons,source,direction,unitMode,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert'),byId('firstSignin'),byId('dismissIntro')]) input.disabled=value;
 }
 const failureGuide=new Map([
     ['security_check','セキュリティ確認が必要です。Copilot の画面で確認を済ませて再試行してください。'],
@@ -401,6 +402,37 @@ convert.onclick=async()=>{
     }catch(error){showFailure(error);}
     finally{clearInterval(timer);processing(convert,false);}
 };
+let bridgeState;
+function applyBridge({state}){
+    const changed=state!==bridgeState;
+    bridgeState=state;
+    const required=state==='signin_required';
+    const labels={
+        preparing:'Copilot を準備しています…',
+        ready:'サインイン済みです。すぐに翻訳できます。',
+        signin_required:'サインインが必要です。下のボタンからサインインしてください。',
+        unavailable:'Copilot を準備できませんでした。翻訳するともう一度接続します。'
+    };
+    if(!byId('signin').disabled)notifyAt(byId('signStatus'),labels[state],required?'warn':'info');
+    byId('firstSignin').textContent=required?'サインインする':'サインインを確認';
+    if(changed && required && !busy && !dialog.open && view===0 && intro.hidden && !byId('status').textContent){
+        showFailure(new Error('signin_required'));
+    }
+}
+async function refreshBridge(){
+    try{
+        const data=await api('bridge');
+        if(!byId('signin').disabled && data.state!==bridgeState)applyBridge(data);
+    }catch{}
+}
+async function watchBridge(){
+    const until=performance.now()+90000;
+    while(!leaving && performance.now()<until){
+        await refreshBridge();
+        if(bridgeState && bridgeState!=='preparing')return;
+        await new Promise(resolve=>setTimeout(resolve,1000));
+    }
+}
 byId('signin').onclick=async()=>{
     if(busy) return;
     setBusy(true);
@@ -414,6 +446,8 @@ byId('signin').onclick=async()=>{
         await api('signin',{});
         show('サインインしました。','info');
         await finishOnboarding();
+        byId('signin').disabled=false;
+        applyBridge({state:'ready'});
     }catch(error){
         if(failureGuide.has(error.message))showFailure(error,byId(view===4?'signStatus':'status'));
         else show('サインインできません。接続を確認して再試行してください。','bad');
@@ -567,6 +601,7 @@ async function start(){
         intro.hidden=!onboardingPending;
         if(info.settingsNotice==='settings_recovery_failed')report('設定を復旧できないため既定値で起動しました。設定ファイルの権限を確認してください。','warn');
         if(info.settingsNotice==='settings_recovered')report('不正な設定を隔離しました。設定画面で内容を確認してください。','warn');
+        void watchBridge();
     }catch{report('アプリに接続できません。ウィンドウを閉じて再起動してください。', 'bad');}
     finally{document.body.inert=false;if(view===0)source.focus();}
 }

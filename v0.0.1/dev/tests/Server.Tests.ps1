@@ -323,3 +323,15 @@ Invoke-Case Server 'PrewarmLifecycle' {
     }
     Assert-Phase (!(Get-Process -Id $ids.hostId,$ids.child -ErrorAction SilentlyContinue) -and !(Test-Path "$dir\bridge.json")) 'prewarm cleanup'
 }
+Invoke-Case Server 'BridgeStatus' {
+    $env:YAKU_BRIDGE_SCENARIO='signin_required'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        Assert-Phase ((Send-TestHttp /api/bridge GET $null @{}).status -eq 401) 'bridge authentication'
+        Wait-TestBridge signin_required 10
+        $query=@{text='売上';direction='ja_to_en';style='full';unitMode='oku';back_check=$false}
+        $null=Wait-TestTranslationJob (Start-TestTextJob $query) signin_required
+        Assert-Phase ((Send-TestHttp /api/signin POST @{} $headers).status -eq 200) 'sign in'
+        Assert-Phase (((Send-TestHttp /api/bridge GET $null $headers).body | ConvertFrom-Json).state -eq 'ready') 'signed in'
+        $null=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
+    }
+}
