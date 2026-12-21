@@ -37,7 +37,7 @@
 <section class="editor">
 <div><label for="source">原文</label><textarea id="source" autocomplete="off" spellcheck="false" placeholder="翻訳する文章を入力または貼り付けてください"></textarea>
 <footer><small id="count">0 文字</small><button id="textCancel" hidden>キャンセル</button><button class="primary" id="translate" title="翻訳する (Ctrl+Enter)"><span>翻訳する</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-6-6 6 6-6 6"/></svg></button></footer></div>
-<div><label for="result">訳文</label><textarea readonly id="result" placeholder="翻訳すると、ここに訳文が表示されます"></textarea>
+<div><label for="result">訳文</label><p id="resultWait" role="status" hidden></p><textarea readonly id="result" placeholder="翻訳すると、ここに訳文が表示されます"></textarea>
 <footer><button id="copy" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h12v13H8ZM4 16V3h12"/></svg>コピー</button></footer></div>
 </section>
 <section hidden class="panel">

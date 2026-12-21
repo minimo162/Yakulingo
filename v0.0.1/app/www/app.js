@@ -189,6 +189,7 @@ function refreshNotices(){
     const current=translationOptions();
     const messages=[conditionNotice(textRun,current)];
     if(textRun){
+        if(textRun.unverified)messages.push('戻し訳は未確認です。数値や否定条件を原文と照合してください。');
         if(textRun.warning)messages.push('戻し訳に違いがあります。数値や否定条件を原文と照合してください。');
         if(source.value!==textRun.text)messages.push('原文が変更されました（未反映）。');
     }
@@ -319,7 +320,7 @@ function showFailure(error,status=byId('status')){
         status.append(action);
     }
 }
-async function runJob(kind,body,cancel){
+async function runJob(kind,body,cancel,onTick){
     cancel.hidden=false;
     cancel.disabled=true;
     try{
@@ -337,6 +338,7 @@ async function runJob(kind,body,cancel){
             const answer=await api(route);
             if(answer.status==='succeeded')return answer;
             if(answer.status!=='running')throw new Error(answer.status);
+            onTick?.(answer);
             await new Promise(resolve=>setTimeout(resolve,300));
         }
     }finally{
@@ -350,14 +352,45 @@ function processing(button,active){
     label.textContent=active?'翻訳中…':'翻訳する';
     setBusy(active);
 }
+function waitLabel({step,progress}){
+    if(!step)return 'Copilot に接続しています…';
+    if(['warming','queued','preparing'].includes(progress?.stage))return '新しいチャットを準備しています…';
+    if(step==='shorten')return '訳文を短くしています…';
+    if(step==='back_check')return '戻し訳で確認しています…';
+    return '翻訳しています…';
+}
 byId('translate').onclick=async()=>{
     if(busy || dialog.open)return;
     if(!source.value.trim()){report('原文が空です。翻訳する文章を入力してください。','warn');source.focus();return;}
     const body={...translationOptions(),text:source.value,back_check:byId('back').checked};
     processing(byId('translate'),true);
     report('');
+    const wait=byId('resultWait'),copy=byId('copy'),previousDisabled=copy.disabled;
+    const started=performance.now();
+    let label=waitLabel({}),previewed=false;
+    const render=()=>{
+        const seconds=Math.floor((performance.now()-started)/1000);
+        wait.textContent=label+'（'+seconds+' 秒）';
+    };
+    copy.disabled=true;
+    result.classList.add('waiting');
+    wait.hidden=false;
+    render();
+    const timer=setInterval(render,1000);
     try{
-        const data=await runJob('text',body,byId('textCancel'));
+        const data=await runJob('text',body,byId('textCancel'),answer=>{
+            label=waitLabel(answer);
+            render();
+            if(!answer.preview || previewed)return;
+            previewed=true;
+            result.value=answer.preview.displayText;
+            result.classList.remove('waiting');
+            textRun=null;
+            byId('backText').textContent='';
+            byId('review').open=false;
+            syncReview();
+            refreshNotices();
+        });
         if(leaving)return;
         textRun={...body,warning:data.backCheck.issues.length>0};
         result.value=data.displayText;
@@ -366,8 +399,20 @@ byId('translate').onclick=async()=>{
         byId('review').open=textRun.warning;
         syncReview();
         updateSource();
-    }catch(error){showFailure(error);}
-    finally{processing(byId('translate'),false);}
+    }catch(error){
+        copy.disabled=previewed?false:previousDisabled;
+        if(previewed){
+            textRun={...body,warning:false,unverified:true};
+            refreshNotices();
+        }
+        showFailure(error);
+    }finally{
+        clearInterval(timer);
+        wait.hidden=true;
+        result.classList.remove('waiting');
+        processing(byId('translate'),false);
+        void refreshBridge();
+    }
 };
 byId('copy').onclick=async()=>{
     try{await navigator.clipboard.writeText(result.value);copyFeedback(byId('copy'));}

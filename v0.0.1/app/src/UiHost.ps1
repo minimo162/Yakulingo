@@ -307,8 +307,13 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 $id=$Matches[1]
                 if($job -and $id -eq $job.state.id){
                     if($method -eq 'POST' -and $Matches[2]){Stop-YakuWorker $job}
-                    $progress=if($job.state.client){$job.state.client.Progress}
-                    $running=@{status='running';progress=$progress}
+                    $client=$job.state.client
+                    $running=@{status='running';progress=$null}
+                    if($client){
+                        $running.progress=$client.Progress
+                        if($client['Step']){$running.step=$client['Step']}
+                        if($client['Preview']){$running.preview=$client['Preview']}
+                    }
                     if($job.state.ContainsKey('pdf')){$running.pdf=$job.state.pdf}
                     Send-YakuJson $socket $running
                 }elseif($completed -and $completed.id -eq $id -and $method -eq 'GET'){

@@ -151,9 +151,11 @@
             const cancel=()=>[...document.querySelectorAll('main button:enabled')].find(b=>b.checkVisibility() && b.innerText.trim()==='キャンセル');
             await wait(()=>cancel(),'text cancel button');
             check(byId('translate').innerText.includes('翻訳中…'),'text progress');
+            check(byId('resultWait').checkVisibility() && byId('resultWait').innerText.includes('秒'),'wait label');
             check(byId('firstSignin').disabled && byId('dismissIntro').disabled,'busy onboarding');
             cancel().click();
             await wait(()=>!busy,'text cancelled');
+            check(byId('resultWait').hidden && !result.classList.contains('waiting'),'wait cleared');
             check(cancellations.length===2 && cancellations[1]==='cancelled' && /キャンセル/.test(status.innerText),'cancel terminal');
             injectWarning=true;
             edit('売上 12%');

@@ -335,3 +335,28 @@ Invoke-Case Server 'BridgeStatus' {
         $null=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
     }
 }
+Invoke-Case Server 'TextPreview' {
+    $env:YAKU_TEXT_SCENARIO='back-delay'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        $query=@{text='売上';direction='ja_to_en';style='full';unitMode='oku';back_check=$true}
+        foreach($cancel in $false,$true){
+            $route=Start-TestTextJob $query
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            do{
+                Start-Sleep -Milliseconds 50
+                $tick=(Send-TestHttp $route GET $null $headers).body | ConvertFrom-Json
+                Assert-Phase ($tick.status -eq 'running' -and $timer.Elapsed.TotalSeconds -lt 10) 'preview timeout'
+            }while(!$tick.PSObject.Properties['preview'])
+            Assert-Phase ($tick.step -eq 'back_check' -and $tick.preview.displayText -ceq 'Revenue') "preview content $($tick.step) $($tick.preview.displayText)"
+            if($cancel){
+                $null=Send-TestHttp "$route/cancel" POST @{} $headers
+                $null=Wait-TestTranslationJob $route cancelled
+                $route=Start-TestTextJob $query
+            }
+            [IO.File]::WriteAllText("$env:TEMP\release",'')
+            $done=Wait-TestTranslationJob $route succeeded
+            Assert-Phase ($done.displayText -ceq $tick.preview.displayText) 'preview mismatch'
+            if(!$cancel){[IO.File]::Move("$env:TEMP\release","$env:TEMP\released")}
+        }
+    }
+}

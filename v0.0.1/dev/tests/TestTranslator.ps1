@@ -92,6 +92,14 @@ function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachm
             $text=$Matches[3]
         }elseif($Prompt -cmatch '(?ms)^Translate the item back into (Japanese|English)\..*?^\[\[ID:1\]\] (.+?)\r?\nYAKULINGO_END:'){
             $kind='back_check'
+            if($env:YAKU_TEXT_SCENARIO -eq 'back-delay'){
+                $timer=[Diagnostics.Stopwatch]::StartNew()
+                while(!$Client.Cancel -and ![IO.File]::Exists("$env:TEMP\release")){
+                    if($timer.Elapsed.TotalSeconds -gt 20){throw 'timeout'}
+                    Start-Sleep -Milliseconds 25
+                }
+                if($Client.Cancel){throw 'cancelled'}
+            }
             $japanese=$Matches[1] -ceq 'Japanese'
             $text=$Matches[2]
         }else{throw 'invalid prompt'}

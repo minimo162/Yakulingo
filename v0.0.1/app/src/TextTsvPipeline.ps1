@@ -87,6 +87,10 @@ function Invoke-YakuTextTranslation {
         $language=if($reverse -eq 'en_to_ja'){'Japanese'}else{'English'}
         Assert-YakuNumericMaskClean $translated 'back_check'
         $prompt=(Get-YakuPromptTemplate back_check).Replace('{{LANGUAGE}}',$language).Replace('{{REQUEST_ID}}',$id).Replace('{{TEXT}}',$translated)
+        Set-YakuClientNote $Client Step back_check
+        if(!$AuditFile){
+            Set-YakuClientNote $Client Preview @{displayText=(Complete-YakuTranslatedText $translated $item.Map $Direction)}
+        }
         $back=Read-YakuTranslation (Invoke-YakuTranslatorTurn $Client $prompt $id)
         $issues=@(Get-YakuBackIssues $item.Masked $back $Direction)
         $back=Restore-YakuNumericMask $back $item.Map
@@ -100,6 +104,7 @@ function Invoke-YakuSingleTranslation($Client,$Item,$Direction,$UnitMode){
     $single.Id=1
     $id=[guid]::NewGuid().ToString('N')
     $prompt=New-YakuTranslatePrompt @($single) $Direction $UnitMode $id
+    Set-YakuClientNote $Client Step translate
     $translated=Read-YakuTranslation (Invoke-YakuTranslatorTurn $Client $prompt $id)
     $audit=Test-YakuTranslationAudit $Item.Masked $translated $Direction $Item.StyleIds
     if(!$audit.Ok -or $audit.Text -match $script:YakuReservedPattern){throw 'translation_audit'}
@@ -110,6 +115,7 @@ function Complete-YakuTranslationStyle($Client,$Item,$Translated,$Direction,$Sty
     if($Client.Cancel){throw 'cancelled'}
     $id=[guid]::NewGuid().ToString('N')
     $prompt=New-YakuShortenPrompt $Item.Masked $Translated $Item.Role $id $Direction
+    Set-YakuClientNote $Client Step shorten
     $short=Read-YakuTranslation (Invoke-YakuTranslatorTurn $Client $prompt $id)
     if(!(Test-YakuShortenPreservesLogic $Translated $short $Item.Masked $Direction).Ok){throw 'shorten_logic'}
     $check=Test-YakuTranslationAudit $Item.Masked $short $Direction $Item.StyleIds
@@ -136,6 +142,7 @@ function Read-YakuBatchReply([string]$Reply,[int]$Count){
 function Invoke-YakuAuditBatch($Client,[object[]]$Pairs){
     if($Client.Cancel){throw 'cancelled'}
     $id=[guid]::NewGuid().ToString('N')
+    Set-YakuClientNote $Client Step audit
     $reply=Invoke-YakuTranslatorTurn $Client (New-YakuAuditPrompt $Pairs $id) $id
     if($reply.Trim() -ceq 'AUDIT_ALL_OK'){return}
     if($Pairs.Count -eq 1 -or $reply -match '\[\[FIX:'){throw 'pass2_issues'}
