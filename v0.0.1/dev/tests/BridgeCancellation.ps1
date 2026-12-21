@@ -1,7 +1,7 @@
 ﻿function Test-BridgeCancellation($attachment){
     . "$app\src\CopilotClient.ps1"
     $dir="$sandbox\state"
-    $client=New-YakuCopilotClient -Transport mock -StateDir $dir
+    $client=New-YakuCopilotClient -Transport mock -StateDir $dir -EdgeProfileDir "$sandbox\profile"
     $bridgePid=$client.Connection.pid
     Register-TestProcess $bridgePid
     $worker=[powershell]::Create()

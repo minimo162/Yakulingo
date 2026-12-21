@@ -2,8 +2,14 @@
     param([Parameter(Mandatory)][ValidateSet('mock')]$Transport,$Anchor)
     [hashtable]::Synchronized(@{Transport=$Transport;Connection=$null;Cancel=$false;Progress=$null;Anchor=$Anchor;Step=$null;Preview=$null;Turns=[Collections.Generic.List[object]]::new()})
 }
-function Start-YakuBridgeWarmup($Anchor){
+function Start-YakuBridgeWarmup($Anchor,[int]$TimeoutSec=60,[switch]$Async){
     $Anchor.Phase=if($env:YAKU_BRIDGE_SCENARIO){$env:YAKU_BRIDGE_SCENARIO}else{'ready'}
+    $Anchor.Code=$null
+}
+function Close-YakuBridgeAnchor($Anchor,[int]$TimeoutMs=7000){
+    $Anchor.Closing=$true
+    $Anchor.Phase='closed'
+    $Anchor.Code=$null
 }
 function Invoke-YakuSignin($Client){
     if($Client.Anchor){$Client.Anchor.Phase='ready'}

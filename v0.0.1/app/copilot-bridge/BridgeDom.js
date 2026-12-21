@@ -47,10 +47,16 @@ const outsideModelSel=bubble+',nav,aside,[role=navigation],[role=complementary],
 const disabledModelSel='[disabled],[aria-disabled=true],[data-disabled=true]';
 const modelPopupSel=modelMenuSel+','+modelItemSel;
 const modelNameRx=/モデル|\bmodel\b/i;
-const modelFamilyRx=/^(?:GPT|Claude|Opus|Sonnet|Think Deeper)\b/i;
+const nonModelSel=outsideModelSel+','+chipSel+','+dialogSel+
+    ',.fx-AttachmentList,.fx-AttachmentOverflowMenuButton,[data-composer-chip],[role=alert],[role=status],[role=tab],[role=tablist],[class*="GroundingCommandBar"]';
+const pickerSuffix=/(?:[,、:：–—-]\s*|\s+)(?:AI\s*|Copilot\s*)?(?:モデル\s*(?:セレクター|スイッチャー|ピッカー|選択|メニュー)|models?\s*(?:selector|switcher|picker|menu))$/i;
+const modelLabelRx = /^(?:(?:select|choose|change|switch|current|ai|copilot)\s+)?models?(?:\s*(?:selector|switcher|picker|menu|options?)|(?:\s*[:：–—-]\s*|\s*\().*)?$|^(?:AI\s*|Copilot\s*|使用(?:中)?の?)?モデル(?:を?(?:選択|切替|切り替える|変更)(?:する)?|の?(?:選択|切替|変更|メニュー)|(?:\s*[:：–—-]\s*|\s*[（(]).*)?$/i;
+const modelFamilyRx=/^(?:(?:GPT|Claude|Opus|Sonnet|Think Deeper|Quick(?:\s+response)?)\b|クイック応答)/i;
+const pickerLabel=value=>modelLabelRx.test(value)||/^モデル\s*(セレクター|スイッチャー|ピッカー)$/i.test(value)||
+    (pickerSuffix.test(value)&&value.replace(pickerSuffix,'').length<=40);
 const modelValueRx=/^(Auto|自動)(?:$|\s*[(（,:：、–—-]|\s+(?:model\b|モデル|recommended\b|推奨))/i;
 const autoNameRx=/^(Auto|自動)(\s|$)/i;
-const skipModelRx=/添付|attach|ファイル|file|upload|アップロード|plugin|プラグイン|新しいチャット|new chat|履歴|history|サイドバー|sidebar|ナビゲーション|navigation|アカウント|account|プロフィール|profile|設定|settings|共有|share|auto[- ]?(fill|save|translate|correct|play)|自動(入力|保存|翻訳|再生|修正)/i;
+const skipModelRx=/削除|取り消し|remove|delete|dismiss|エージェント|agent|その他のオプション|more options|フィードバック|feedback|ヘルプ|help|ダウンロード|download|プレビュー|preview|コネクタ|connectors?|プロンプト|prompts?|添付|attach|ファイル|file|upload|アップロード|plugin|プラグイン|新しいチャット|new chat|履歴|history|サイドバー|sidebar|ナビゲーション|navigation|アカウント|account|プロフィール|profile|設定|settings|共有|share|auto[- ]?(fill|save|translate|correct|play)|自動(入力|保存|翻訳|再生|修正)/i;
 
 function modelText(node) {
     // A combobox can contain its own options. Only read the rendered trigger text.
@@ -64,10 +70,10 @@ function modelText(node) {
     return parts.join(' ').trim();
 }
 
-function modelCandidates() {
-    const eligible=n=>n instanceof HTMLElement&&visible(n)&&!n.closest(outsideModelSel+','+modelPopupSel);
+function modelCandidateRecords() {
+    const eligible=n=>n instanceof HTMLElement&&visible(n)&&!n.closest(nonModelSel+','+modelPopupSel);
     const fixed=all('#gptModeSwitcher,[data-testid="model-switcher"]').filter(eligible);
-    if(fixed.length)return fixed;
+    if(fixed.length)return fixed.map(node=>({node,src:node.id==='gptModeSwitcher'?'id':'tid'}));
     const named=[],shown=[];
     for(const n of all(':is(button:not([role]),[role=button])[aria-haspopup],[role=combobox]')){
         if(!eligible(n))continue;
@@ -75,10 +81,10 @@ function modelCandidates() {
         const aria=(n.getAttribute('aria-label')||'').trim();
         const text=modelText(n).replace(/\s+/g,' ');
         if(skipModelRx.test(aria+' '+text+' '+n.title))continue;
-        if(modelNameRx.test(aria))named.push(n);
-        else if([text,aria].some(value=>value.length<=40&&(modelNameRx.test(value)||modelFamilyRx.test(value)||modelValueRx.test(value)))){
+        if(pickerLabel(aria))named.push({node:n,src:'named'});
+        else if([text,aria].some(value=>value.length<=40&&(pickerLabel(value)||modelFamilyRx.test(value)||modelValueRx.test(value)))){
             if(aria&&!modelValueRx.test(aria)&&!modelFamilyRx.test(aria))continue;
-            shown.push(n);
+            shown.push({node:n,src:'shown'});
         }
     }
     return named.length?named:shown;
@@ -93,12 +99,35 @@ function nearestModels(candidates) {
     return candidates;
 }
 
+const rawModelRecords=modelCandidateRecords();
+const modelCandidates=()=>rawModelRecords.map(r=>r.node);
 const models=nearestModels(modelCandidates());
 const model=models.length===1?models[0]:null;
+function modelLabels(node) {
+    const children=all('[aria-label],[title]',node).filter(n=>!n.closest(modelPopupSel+',[aria-hidden=true]'));
+    return [node,...children].flatMap(n=>[n.getAttribute('aria-label'),n.getAttribute('title')]).filter(Boolean);
+}
+
+function extractPickerModel(raw) {
+    const name=raw.replace(/\s+/g,' ').trim().replace(pickerSuffix,'').replace(/^(?:model|モデル)\s*[:：]\s*/i,'').trim();
+    return pickerLabel(name)?'':name;
+}
+
+function stampSelectedIfLabelOnly(node,name) {
+    const text=modelText(node).replace(/\s+/g,' ');
+    delete node.dataset.copilotBridgeModel;
+    if(!text||pickerLabel(text)){
+        node.dataset.copilotBridgeModel=name;
+        node.dataset.copilotBridgeModelText=text;
+    }
+}
+
 function auto() {
     if(!model)return false;
-    const name=model.getAttribute('aria-label')||model.title;
-    return /\bAuto\b|自動/i.test(name+' '+modelText(model));
+    const text=modelText(model),name=modelLabels(model).join(' ')+' '+text;
+    if(/\bAuto\b|自動/i.test(name)&&!skipModelRx.test(name))return true;
+    return model.dataset.copilotBridgeModel==='Auto'&&text===model.dataset.copilotBridgeModelText&&
+        (!text||modelLabelRx.test(text));
 }
 
 function modelMenus() {
@@ -131,26 +160,58 @@ function modelItemName(item) {
 
 const noSwitcher=()=>!models.length&&!!editor;
 
-function selectedModel(name) {
-    return !name||name==='Auto'?auto()||noSwitcher():!!model&&modelText(model).trim()===name;
+function clearImplicitModel() {
+    for(const n of all('[data-copilot-bridge-implicit]'))delete n.dataset.copilotBridgeImplicit;
+}
+
+function acceptImplicitModel(node) {
+    if(node.getAttribute('aria-expanded')==='true')node.click();
+    node.dataset.copilotBridgeImplicit='true';
+    return 'ready';
+}
+
+function selectedModel(name,implicit=false) {
+    if(!name||name==='Auto')return auto()||noSwitcher()||!!(implicit&&model?.dataset.copilotBridgeImplicit==='true');
+    if(!model)return false;
+    const text=modelText(model).replace(/\s+/g,' ');
+    const actual=extractPickerModel(text)||modelLabels(model).map(extractPickerModel).find(Boolean);
+    if(actual)return actual===name||(/^(Opus|Sonnet)\s/.test(name)&&actual==='Claude '+name);
+    return model.dataset.copilotBridgeModel===name&&text===(model.dataset.copilotBridgeModelText||'');
 }
 
 function retryModelMenu(poll,elapsedMs,previousMs) {
     return poll%30===0||Math.floor(elapsedMs/1500)>Math.floor(previousMs/1500);
 }
 
-function selectModel(name,scan,poll,elapsedMs=0,force=false,previousMs=0) {
+function selectModel(name,scan,poll,elapsedMs=0,force=false,previousMs=0,implicit=false,agent=false,attachCount=0) {
     const result={state:'waiting',names:[]};
-    if(!scan&&name==='Auto')return {state:ensureAuto(poll,elapsedMs,previousMs),names:[]};
+    if(!scan&&name==='Auto'){
+        result.state=ensureAuto(poll,elapsedMs,previousMs,implicit,agent||attachCount>0,result);
+        if(result.state==='waiting'&&!result.step&&model){
+            const menus=modelMenus();
+            if(menus.length===1){
+                const groups=modelEntries(menus[0]).filter(isModelGroup);
+                const priority=n=>Number(n.dataset.testid==='gptSubMenuModelTrigger-AutoGroup');
+                if(groups.length)return visitModelGroups(groups.sort((a,b)=>priority(b)-priority(a)),[],name,false,result,force,implicit);
+            }
+        }
+        return result;
+    }
     if(scan&&!force&&name==='Auto'&&(poll>=60||elapsedMs>=3000)&&selectedModel('Auto')){
         if(model&&model.getAttribute('aria-expanded')==='true')model.click();
         return {state:'ready',names:['Auto'],skip:true};
     }
-    if(!model||model.closest(disabledModelSel))return result;
+    if(!model||model.closest(disabledModelSel)){
+        if(force||name!=='Auto'){
+            if(noSwitcher()&&(poll>=60||elapsedMs>=3000))return {state:'unavailable',names:[],reason:'model_not_in_menu'};
+            if(model&&(poll>=30||elapsedMs>=1500))return {state:'unavailable',names:[],reason:'model_disabled'};
+        }
+        return result;
+    }
     const menus=modelMenus();
     if(!menus.length){
         if(!scan&&selectedModel(name))result.state='ready';
-        else if(model.getAttribute('aria-expanded')!=='true'&&retryModelMenu(poll,elapsedMs,previousMs))model.click();
+        else if((poll>0||model.getAttribute('aria-expanded')!=='true')&&retryModelMenu(poll,elapsedMs,previousMs))model.click();
         return result;
     }
     if(menus.length!==1)return result;
@@ -159,15 +220,22 @@ function selectModel(name,scan,poll,elapsedMs=0,force=false,previousMs=0) {
     const groups=items.filter(isModelGroup);
     const leaves=items.filter(n=>!isModelGroup(n));
     if(!scan&&chooseModel(leaves,name,result))return result;
-    if(groups.length||!scan)return visitModelGroups(groups,leaves,name,scan,result);
-    finishModelScan(result,leaves.map(modelValue).filter(Boolean),leaves,name);
-    return result;
+    if(groups.length||!scan)return visitModelGroups(groups,leaves,name,scan,result,force,implicit);
+    return finishModelScan(result,leaves.map(modelValue).filter(Boolean),leaves,name,force,implicit);
 }
 
-function finishModelScan(result,names,leaves,name) {
+function finishModelScan(result,names,leaves,name,force,implicit) {
     result.names=[...new Set(names)];
-    if(selectedModel(name)){model.click();result.state='ready';}
-    else chooseModel(leaves,name,result);
+    if(selectedModel(name,implicit)){
+        if(model.getAttribute('aria-expanded')==='true')model.click();
+        result.state='ready';
+    }else if(!chooseModel(leaves,name,result,true)){
+        if(model.getAttribute('aria-expanded')==='true')model.click();
+        if(name==='Auto'&&implicit)result.state=acceptImplicitModel(model);
+        else if(force&&result.names.length&&!result.names.includes(name))result.state='ready';
+        else {result.state='unavailable';result.reason='model_not_in_menu';}
+    }
+    return result;
 }
 
 const isModelGroup=n=>n.matches('[aria-haspopup]:not([aria-haspopup=false])')||
@@ -175,8 +243,8 @@ const isModelGroup=n=>n.matches('[aria-haspopup]:not([aria-haspopup=false])')||
 const modelValue=n=>autoNameRx.test(modelItemName(n))?'Auto':modelItemName(n);
 const modelEntries=menu=>all(modelItemSel,menu).filter(n=>visible(n)&&!n.closest(outsideModelSel)&&n.closest(modelMenuSel)===menu);
 
-function chooseModel(items,name,result) {
-    const choices=items.filter(n=>modelValue(n)===name);
+function chooseModel(items,name,result,confirmNow=false) {
+    const choices=items.filter(n=>modelValue(n)===name&&(name!=='Auto'||!skipModelRx.test(modelItemName(n))));
     if(choices.length!==1)return false;
     const item=choices[0];
     if(modelLimit(item.innerText))result.state='limited';
@@ -184,8 +252,12 @@ function chooseModel(items,name,result) {
         result.state='unavailable';
         result.reason='model_disabled';
     }
-    else item.click();
-    if(result.state!=='waiting')model.click();
+    else {
+        stampSelectedIfLabelOnly(model,name);
+        item.click();
+        if(confirmNow&&selectedModel(name))result.state='ready';
+    }
+    if(result.state!=='waiting'&&model.getAttribute('aria-expanded')==='true')model.click();
     return true;
 }
 
@@ -215,7 +287,8 @@ async function openModelGroup(group,deadline) {
     return [];
 }
 
-async function visitModelGroups(groups,leaves,name,scan,result) {
+async function visitModelGroups(groups,leaves,name,scan,result,force,implicit) {
+    const matchedGroups=[];
     const names=leaves.map(modelValue).filter(Boolean);
     const deadline=performance.now()+6000;
     const pending=groups.reverse();
@@ -228,15 +301,43 @@ async function visitModelGroups(groups,leaves,name,scan,result) {
         const items=await openModelGroup(group,deadline);
         if(!items.length)incomplete=true;
         const options=items.filter(n=>!isModelGroup(n));
-        if(!scan&&chooseModel(options,name,result))return result;
-        if(scan)names.push(...options.map(modelValue).filter(Boolean));
+        if(scan){
+            names.push(...options.map(modelValue).filter(Boolean));
+            const matches=options.filter(n=>modelValue(n)===name);
+            if(matches.length===1)matchedGroups.push({group,item:matches[0]});
+        }else if(name==='Auto'){
+            const choices=options.filter(n=>modelValue(n)==='Auto'&&!skipModelRx.test(modelItemName(n))&&!n.closest(disabledModelSel));
+            if(choices.length===1){
+                model.dataset.bridgeAutoAttempts=Number(model.dataset.bridgeAutoAttempts||0)+1;
+                chooseModel(choices,name,result,true);
+                if(result.state==='waiting')result.state='selecting';
+                result.step='selecting';
+                return result;
+            }
+        }else if(chooseModel(options,name,result))return result;
         pending.push(...items.filter(isModelGroup).reverse());
     }
     if(incomplete||pending.length){
         if(selectedModel(name))result.state='ready';
         model.click();
         result.reason='menu_incomplete_timeout';
-    }else if(scan)finishModelScan(result,names,leaves,name);
+    }else if(scan){
+        // Fluent unmounts the previous submenu when a sibling opens.
+        if(!selectedModel(name,implicit)&&!leaves.some(n=>modelValue(n)===name)&&matchedGroups.length===1){
+            const {group,item}=matchedGroups[0];
+            leaves=item.isConnected&&visible(item)?[item]:(await openModelGroup(group,deadline)).filter(n=>!isModelGroup(n));
+            if(!leaves.length){
+                model.click();
+                result.reason='menu_incomplete_timeout';
+                return result;
+            }
+        }
+        return finishModelScan(result,names,leaves,name,force,implicit);
+    }else if(name==='Auto'){
+        result.step='no_auto';
+        if(implicit)result.state=acceptImplicitModel(model);
+        else if(model.getAttribute('aria-expanded')==='true')model.click();
+    }
     else{
         model.click();
         result.state='unavailable';
@@ -257,13 +358,35 @@ function uploadInput(final,extension) {
     return best&&score(best)>0&&(best.id==='upload-file-button'||final)?best:null;
 }
 
-function ensureAuto(poll=0,elapsedMs=0,previousMs=0) {
+function ensureAuto(poll=0,elapsedMs=0,previousMs=0,implicit=false,restricted=false,result={}) {
     if(!model)return models.length?'ambiguous':(noSwitcher()&&(poll>=60||elapsedMs>=3000)?'ready':'missing');
-    if(auto())return 'ready';
-    if(model.closest(disabledModelSel))return 'waiting';
+    const counts=model.dataset;
+    if(!poll){
+        counts.bridgeOpenAttempts='0';
+        counts.bridgeAutoAttempts='0';
+    }
+    if(selectedModel('Auto',implicit)){
+        if(model.getAttribute('aria-expanded')==='true')model.click();
+        return 'ready';
+    }
+    if(model.closest(disabledModelSel)){
+        result.step='disabled';
+        return implicit?acceptImplicitModel(model):'waiting';
+    }
     const menus=modelMenus();
+    if(Number(counts.bridgeAutoAttempts)>=2&&elapsedMs>=1500){
+        result.step='selecting';
+        if(implicit&&restricted)return acceptImplicitModel(model);
+    }
     if(!menus.length){
-        if(model.getAttribute('aria-expanded')==='true'&&!retryModelMenu(poll,elapsedMs,previousMs))return 'waiting';
+        if(Number(counts.bridgeOpenAttempts)>=2&&elapsedMs>=2200&&!Number(counts.bridgeAutoAttempts)){
+            result.step='no_menu';
+            if(implicit&&restricted)return acceptImplicitModel(model);
+            return 'waiting';
+        }
+        if((model.getAttribute('aria-expanded')==='true'||Number(counts.bridgeOpenAttempts)>0)&&
+           !retryModelMenu(poll,elapsedMs,previousMs))return 'waiting';
+        counts.bridgeOpenAttempts=Number(counts.bridgeOpenAttempts||0)+1;
         model.click();
         return 'opening';
     }
@@ -275,7 +398,16 @@ function ensureAuto(poll=0,elapsedMs=0,previousMs=0) {
         const name=modelItemName(item);
         return autoNameRx.test(name)&&!skipModelRx.test(name);
     });
-    if(choices.length!==1)return 'waiting';
+    if(choices.length!==1){
+        const items=modelEntries(menu);
+        if(!choices.length&&elapsedMs>=400&&items.length&&!items.some(isModelGroup)){
+            result.step='no_auto';
+            if(implicit)return acceptImplicitModel(model);
+        }
+        return 'waiting';
+    }
+    stampSelectedIfLabelOnly(model,'Auto');
+    counts.bridgeAutoAttempts=Number(counts.bridgeAutoAttempts||0)+1;
     choices[0].click();
     return 'selecting';
 }
@@ -302,18 +434,142 @@ function plusButton() {
     return {node,state:loading?'loading':'ready'};
 }
 
-function uploadItem() {
+const popupSel='[role=menu],[role=listbox],.fui-MenuPopover,.fui-PopoverSurface,.fui-MenuList';
+const visibleMark='data-copilot-bridge-visible';
+const seenMark='data-copilot-bridge-seen';
+const popupButtons=()=>all('button,[role=button]').filter(n=>n.parentElement?.closest(popupSel));
+
+function uploadChoices() {
     const local=[],generic=[];
-    for(const item of all(uploadSel)){
-        if(!visible(item)||item.closest(dialogSel+', [disabled],[aria-disabled=true],[data-disabled=true],[inert],[aria-hidden=true]')||
-            item.hasAttribute('aria-haspopup')||item.hasAttribute('data-copilot-bridge-visible'))continue;
-        const names=[label(item),item.title,item.innerText.trim()];
-        if(/OneDrive|SharePoint|クラウド|cloud|最近|recent|Teams|Loop|Outlook/i.test(names.join(' ')))continue;
-        if(names.some(s=>/デバイスからアップロード|upload from (this )?(device|computer)\b|コンピューターからアップロード/i.test(s)))local.push(item);
-        else if(names.some(s=>/^(ファイルのアップロード|ファイルをアップロード|アップロード|upload)$/i.test(s)))generic.push(item);
+    const freshItem=n=>visible(n)&&!n.hasAttribute(visibleMark);
+    const roles=all(uploadSel).filter(freshItem),plain=popupButtons().filter(freshItem);
+    const counts={menuCount:all(popupSel).filter(freshItem).length,roleItems:roles.length,buttonItems:plain.length,
+        cloudCount:0,dialogCount:0,disabledCount:0,submenuCount:0};
+    for(const item of new Set([...roles,...plain])){
+        const text=item.innerText||'';
+        const names=[label(item),item.title||'',text,...text.split('\n')].map(s=>s.replace(/\s+/g,' ').trim().replace(/[….]+$/,'').trim());
+        if(/OneDrive|SharePoint|クラウド|cloud|最近|recent|Teams|Loop|Outlook/i.test(names.join(' '))){counts.cloudCount++;continue;}
+        const specific=names.some(s=>/デバイスからアップロード|コンピューターからアップロード|このデバイスから|ローカル ?ファイル|upload from (this |your |my )?(device|computer|pc)\b|from (this |your |my )?(device|computer|pc)\b|local files?\b/i.test(s));
+        if(!specific&&!names.some(s=>/^(ファイルのアップロード|ファイルをアップロード|ファイルを追加|ファイルの追加|アップロード|upload|upload files?|upload a file|add files?)$/i.test(s)))continue;
+        if(item.closest(dialogSel)){counts.dialogCount++;continue;}
+        if(item.closest('[disabled],[aria-disabled=true],[data-disabled=true],[inert],[aria-hidden=true]')){counts.disabledCount++;continue;}
+        if(item.hasAttribute('aria-haspopup')){counts.submenuCount++;continue;}
+        (specific?local:generic).push(item);
     }
-    const choices=local.length?local:generic;
+    const matches=local.length?local:generic;
+    const choices=matches.filter(n=>!matches.some(other=>other!==n&&other.contains(n)));
+    return {choices,counts:{...counts,localCount:local.length,genericCount:generic.length,candidateCount:choices.length}};
+}
+
+function uploadItem() {
+    const {choices}=uploadChoices();
     return choices.length===1?choices[0]:null;
+}
+
+function plusPoint() {
+    const {node,state}=plusButton();
+    if(state!=='ready')return null;
+    node.scrollIntoView({block:'center',inline:'center'});
+    const r=node.getBoundingClientRect();
+    if(!r.width||!r.height)return null;
+    const x=r.left+r.width/2,y=r.top+r.height/2;
+    return node.contains(document.elementFromPoint(x,y))?{x,y}:null;
+}
+
+function directInputs(extension) {
+    return all('input[type=file]:enabled').filter(n=>{
+        if(n.closest(dialogSel+',nav,aside,[inert]'))return false;
+        if(!n.accept.trim())return n.id==='upload-file-button'||composer?.contains(n)||!n.hasAttribute(seenMark);
+        const types=n.accept.toLowerCase().split(',').map(t=>t.trim());
+        return types.includes('*/*')||!!extension&&types.includes(extension);
+    });
+}
+
+function fallbackInput(extension) {
+    const rows=directInputs(extension);
+    for(const tier of [rows.filter(n=>!n.hasAttribute(seenMark)),rows.filter(n=>composer?.contains(n)),rows]){
+        if(tier.length)return tier.length===1?tier[0]:null;
+    }
+    return null;
+}
+
+function pageKind(){
+    const path=location.pathname;
+    return path.endsWith('/home')?'home':path.includes('/chat/conversation/')?'conversation':path.includes('/chat')?'chat':'other';
+}
+function lexicalState(){
+    if(!editor)return 'none';
+    const v=editor.getAttribute('data-lexical-editor');
+    if(v==='true')return 'ready';
+    return v!==null||editor.id==='m365-chat-editor-target-element'?'pending':'none';
+}
+async function recoverModel(data){
+    if(data.selected&&data.selected!=='Auto'&&visibleBanners().some(n=>
+        n.dataset.copilotBridgeStale!==n.innerText&&modelLimit(n.innerText))){
+        return {state:'model',modelError:'limited',...inputDiag(data.selected,false,'limited')};
+    }
+    const r=await selectModel(data.selected||'Auto',false,data.modelPoll,data.modelElapsedMs,false,
+        data.modelPrevMs,data.implicit,data.agent,data.attachCount);
+    const step=r.step||(r.state==='ready'?'waiting':r.state);
+    return {state:'model',modelError:r.state,modelReason:r.reason,...inputDiag(data.selected,data.implicit,step)};
+}
+
+function modelKind(value){
+    const text=(value||'').trim();
+    if(!text)return 'empty';
+    if(modelValueRx.test(text))return 'auto';
+    if(/^(quick|クイック応答)/i.test(text))return 'fast';
+    for(const kind of ['gpt','claude','opus','sonnet','think','fast']){
+        if(text.toLowerCase().startsWith(kind))return kind;
+    }
+    if(pickerLabel(text))return 'picker';
+    return 'other'+Math.min(99,text.length);
+}
+
+function modelSummary(node){
+    const src=rawModelRecords.find(r=>r.node===node).src;
+    const tag=new Map([['BUTTON','btn'],['DIV','div'],['SPAN','span'],['INPUT','input'],['A','a']]).get(node.tagName)||'el';
+    const role=node.getAttribute('role'),popup=node.getAttribute('aria-haspopup');
+    const kind=!role?'none':role==='button'?'btn':role==='combobox'?'cb':role.startsWith('menuitem')?'mi':role==='tab'?'tab':'other';
+    const menu=!popup?'none':popup==='listbox'?'list':['menu','true'].includes(popup)?popup:'other';
+    const flags=(composer?.contains(node)?'c':'o')+(node.getAttribute('aria-expanded')==='true'?'e':'x')+
+        (node.closest(disabledModelSel)?'d':'n');
+    return [src,tag,kind,menu,flags,'a_'+modelKind(node.getAttribute('aria-label')),'t_'+modelKind(modelText(node))].join(':');
+}
+
+function inputDiag(selected,implicit=false,modelStep='none'){
+    const selectedNow=selectedModel(selected,implicit);
+    const extra={};
+    if(!selectedNow){
+        extra.nearModelCount=models.length;
+        extra.modelStep=modelStep;
+        const node=model||models[0]||rawModelRecords[0]?.node;
+        if(node)extra.modelSummary=modelSummary(node);
+    }
+    const active=document.activeElement;
+    return {editorFound:!!editor,composerReady:composerReady(),lexicalReady:lexicalState()!=='pending',
+        lexicalAttr:!!editor?.hasAttribute('data-lexical-editor'),selectedModel:selectedNow,modelCount:rawModelRecords.length,...extra,
+        activeIsEditor:!!editor&&active===editor,activeInEditor:!!editor?.contains(active),activeIsBody:active===document.body,
+        hasFocus:document.hasFocus(),pageVisible:document.visibilityState==='visible',plusState:plusButton().state,pageKind:pageKind(),
+        bodyReady:!!editor?.hasAttribute('data-copilot-bridge-body-ready'),inlineChips:editor?all(chipSel,editor).length:0,
+        upperCount:composer?upperAttachments(trayScope()).length:0,
+        rawCount:editor?all('a[href]',editor).filter(n=>!n.closest(chipSel)&&visible(n)).length:0};
+}
+
+function chooserProbe(extension,mark=false) {
+    if(mark){
+        markInputs();
+        for(const n of new Set([...all(uploadSel),...all(popupSel),...popupButtons()]))n.toggleAttribute(visibleMark,visible(n));
+        return;
+    }
+    const triggers=attachmentTriggers(composer),{node,state}=plusButton();
+    return {...uploadChoices().counts,plusState:state,composerReady:composerReady(),triggerCount:triggers.length,
+        fixedTrigger:triggers.some(n=>/^PlusMenuButton(Loading)?$/i.test(n.dataset.testid)),
+        expanded:node?.getAttribute('aria-expanded')==='true',dialogOpen:all(dialogSel).some(visible),
+        pageVisible:document.visibilityState==='visible',
+        pageKind:pageKind(),
+        inputCount:all('input[type=file]').length,newInputCount:all('input[type=file]:enabled').filter(n=>!n.hasAttribute(seenMark)&&!n.closest(dialogSel)).length,
+        directCount:directInputs(extension).length};
 }
 
 function markInputs() {

@@ -283,7 +283,7 @@ Invoke-Case OcrJobs 'BridgeCancel' {
     $request=New-OcrRequest
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         $route=Start-OcrTestJob $request
-        $events="$env:YAKULINGO_V0_DATA_ROOT\bridge\mock-events.jsonl"
+        $events="$env:YAKULINGO_V0_DATA_ROOT\bridge\state\mock-events.jsonl"
         Wait-OcrFile $events '"newChat"'
         Register-TestProcess $proc.Id
         Assert-ActiveImage $route $request.image

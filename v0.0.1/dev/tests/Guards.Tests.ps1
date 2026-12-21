@@ -59,25 +59,25 @@ Invoke-Case Guards 'BridgeBytes' {
     $expected = @{
         'ArtifactDirectory.cs' = 'ab056813728a27558c2554b343764b87a99951283a4c435ca99905eb80b7559b'
         'BridgeArtifacts.ps1' = '4fdc90a33c919eca439419e9ba0c61f07f438d3811ad208969d0a352cea2a044'
-        'BridgeAttach.ps1' = 'e59245cc9b9a0e49b4d2575240af1c3739a2378183b4f526781ab52a49cc3b96'
-        'BridgeCdp.ps1' = '0ac69502c4031bed91c8616be14f85f21500834f2ac886013dbd495ffca8b2b4'
-        'BridgeCommon.ps1' = '43055e3f0801af714d7ade5e63de1709bc7158792a55a5512e21312a820edc8c'
+        'BridgeAttach.ps1' = '9b371bb111629bf0633b7595e7262d7154d5f75039e1652de6f6e712cd7ed8f2'
+        'BridgeCdp.ps1' = 'c7212e07cd4e2fa48670173d84eeb72f7fefa275f1e97b7570936049fbcc052d'
+        'BridgeCommon.ps1' = '752f490c9c91c3602695e28b05e1c22ee468da093b39c7dfe40d2b268565df84'
         'BridgeCompletion.ps1' = '0ab1b3dadc8124850c78698b27e14b1c24a66e4975a79d2a2f370cba8a7a31d6'
-        'BridgeDom.js' = '6ba4037e4f7840ec1aaf706544601dee29adbcffbf1c8fd7a8fd0db7768a030e'
+        'BridgeDom.js' = '274c27a01f18f61a1b056cb532c02088a610478bba49c42215a1c1bae1252268'
         'BridgeDownload.ps1' = '3e72ce62621488ab972b17ecf298afa0b9857a9c71a55242ff1a6d21938b6f99'
         'BridgeHttp.cs' = '766a1df9910dfa6fe993cab79e67ed3172ba9ad0cd9301d4e5569466d7bd19af'
-        'BridgeRequest.ps1' = 'e69e3d1eb4af6ac623734ff5865d2047fa7a3fcd777cd0f5cfbcf5ef0229a96f'
-        'BridgeWorker.ps1' = '4ef5e496c0efdefb43d496d233b4641f72c298b31c051e425123341b880b64cf'
-        'CopilotBridgeClient.ps1' = 'a7a094a95e38f070924be171c4878cbfceeb5658568a4a9452ec23f298893773'
-        'CopilotBridgeServer.ps1' = '6e7c9add94876382491df04831ad4730b534016fe084eef3554668ab99dd9857'
-        'CopilotCdpWorker.ps1' = '0e1ac36a4e04e535fb526187901fb28e900998577d2bbb6151a638e16610fecd'
-        'CopilotMockTransport.ps1' = '5fa94b20268e58701768852483bb62e63c3f79a3bce59f69a5f5eb699d4dc0a3'
+        'BridgeRequest.ps1' = '25032429924286f18bcba244eccb72a398ea73418c90a91b920a4cdccd9f9713'
+        'BridgeWorker.ps1' = '49c69d75730d1ddc10ae28cd577cc690209ea864f5161d4634058c4b19686e86'
+        'CopilotBridgeClient.ps1' = '138da5ce539fd6255c6a520937fdef1a4392fa4573556d0930d60414d2fd866f'
+        'CopilotBridgeServer.ps1' = '69076827815cf57441f0d2b9aaeff2b8afaba65d97434bf1d88271c8a33780b7'
+        'CopilotCdpWorker.ps1' = '046560c920ba726c4223074cd482d40e275dc21aa178dcd989d46b288561dd71'
+        'CopilotMockTransport.ps1' = 'cb8bb0f766d5ca206d2dc2fd7ae7f18a841628ae027d66014fe36a3a5b687ba9'
         'JobObject.cs' = 'e7acd1bbaf9d7de04f4bbae5fdf774d4124ef3bbaa853fcc726d31b9c000c03c'
-        'Start-CopilotBridge.ps1' = '3d2c007e2667e232e6de67576efd64127e55306b70e501d45bc1f66a6f3c0dc7'
+        'Start-CopilotBridge.ps1' = '60984cfdd3ce68be3cbc41b90b0ccbb26fc6614f19ea0db01bf7a4ca93c0b6c4'
     }
     $dir = "$app\copilot-bridge"
     $lines = [IO.File]::ReadAllLines("$dir\COPILOT_BRIDGE.SOURCE.txt")
-    Assert-Phase ($lines -ccontains 'copilot-bridge v0.2.14' -and $lines -ccontains 'commit d2c24947affe88fc7b054e5154d65d0e38afdeec') 'bridge revision'
+    Assert-Phase ($lines -ccontains 'copilot-bridge v0.3.3' -and $lines -ccontains 'commit df873490a4c9ca15623d7b698295a227bd267c7b') 'bridge revision'
     $files = @(Get-ChildItem $dir -Recurse -File -Force | Where-Object Name -cne 'COPILOT_BRIDGE.SOURCE.txt')
     Assert-Phase ($files.Count -eq 17 -and $lines.Count -eq 19) 'bridge set size'
     foreach ($name in $expected.Keys) {

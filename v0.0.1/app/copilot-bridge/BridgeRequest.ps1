@@ -102,6 +102,7 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if ($t.ContainsKey('attachSec') -and ($t.attachSec -isnot [int] -or $t.attachSec -lt 10 -or $t.attachSec -gt 3600)) { throw 'invalid_job' }
     if ($a.ContainsKey('saveDir')) { $a.saveDir=Resolve-BridgeSaveDirectory $a.saveDir }
     if ($c.ContainsKey('endMarker') -and ($c['endMarker'] -isnot [string] -or !$c['endMarker'].Trim() -or $c['endMarker'] -match '[\r\n]')) { throw 'invalid_job' }
+    $r['implicitModel']=!$r.ContainsKey('model') -and !$r.ContainsKey('modelCandidates')
     if ($r.ContainsKey('modelCandidates')) {
         if ($r.ContainsKey('model') -or !$r['modelCandidates'].Length) { throw 'invalid_job' }
     } else {
@@ -131,7 +132,10 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if (!$t.ContainsKey('stuckSec')) { $t.stuckSec=[Math]::Max([double]$t.stallSec,900.0) }
     elseif (($t.stuckSec -isnot [int] -and $t.stuckSec -isnot [long] -and $t.stuckSec -isnot [double] -and $t.stuckSec -isnot [decimal]) -or
         !($t.stuckSec -gt 0) -or [double]::IsInfinity($t.stuckSec) -or [double]::IsNaN($t.stuckSec)) { throw 'invalid_job' }
-    if (!$t['stableMs']) { $t['stableMs']=1800 }
+    if (!$c.ContainsKey('endMarker')) { $c.endMarker='' }
+    if (!$t['stableMs']) {
+        $t['stableMs']=if ($c.endMarker) { $BridgeMarkerStableMs } else { $BridgeDefaultStableMs }
+    }
     if (!$a['maxCount']) { $a['maxCount']=20 }
     if (!$a.ContainsKey('gzb64Prefixes')) { $a['gzb64Prefixes']=@('BRIDGE-ARTIFACT-GZB64') }
     if (!$a.ContainsKey('expectedNames')) { $a['expectedNames']=@() }
@@ -139,7 +143,6 @@ function ConvertTo-BridgeJobRequest($Body,[long]$MaxAttachmentBytes=512MB) {
     if (!$a.ContainsKey('allowPartial')) { $a.allowPartial=$false }
     if (!$a.ContainsKey('excludeNames')) { $a.excludeNames=@() }
     if (!$a.ContainsKey('enabled')) { $a.enabled=$false }
-    if (!$c.ContainsKey('endMarker')) { $c.endMarker='' }
     $c['timeouts']=$t
     $r['completion']=$c
     $r['artifacts']=$a

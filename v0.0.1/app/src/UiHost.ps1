@@ -1,4 +1,5 @@
-﻿function Send-YakuJson($Socket,$Value,[int]$Code=200){
+﻿. "$PSScriptRoot\CopilotClient.ps1"
+function Send-YakuJson($Socket,$Value,[int]$Code=200){
     [YakuV0.UiHttp]::Reply($Socket,$Code,'application/json',(ConvertTo-Json -InputObject $Value -Depth 8 -Compress))
 }
 function ConvertTo-YakuUpdateHttpStatus([string]$Code){
@@ -19,29 +20,6 @@ function Send-YakuUpdateFailure($Socket,[Exception]$Exception){
     $code=ConvertTo-YakuUpdateFailure $Exception
     Send-YakuJson $Socket @{code=$code} (ConvertTo-YakuUpdateHttpStatus $code)
 }
-function New-YakuBridgeAnchor([string]$Transport,[string]$StateDir,[int]$PoolSize=2){
-    [hashtable]::Synchronized(@{
-        Transport=$Transport;StateDir=$StateDir;PoolSize=$PoolSize
-        Connection=$null;Phase='idle';Code=$null;Gate=[object]::new();Closing=$false
-    })
-}
-function Start-YakuBridgeTask($Context,$Bridge,[switch]$Close){
-    $ps=[powershell]::Create()
-    $null=$ps.AddScript({
-        param($Source,$Modules,$Anchor,$Closing)
-        $ErrorActionPreference='Stop'
-        . "$Source\Paths.ps1"
-        . "$Source\CopilotClient.ps1"
-        foreach($module in $Modules){. $module}
-        if($Closing){Close-YakuBridgeAnchor $Anchor}
-        else{Start-YakuBridgeWarmup $Anchor}
-    }).AddArgument($PSScriptRoot).AddArgument($Context.WorkerModules).AddArgument($Bridge).AddArgument($Close.IsPresent)
-    @{shell=$ps;task=$ps.BeginInvoke()}
-}
-function Complete-YakuBridgeTask($Work){
-    try{$null=$Work.shell.EndInvoke($Work.task)}catch{}
-    finally{$Work.shell.Dispose()}
-}
 function Start-YakuWorker($Body,$Context,$Kind,$Socket,$Bridge){
     $state=[hashtable]::Synchronized(@{id=[guid]::NewGuid().ToString('N');client=$null;cancel=$false})
     $ps=[powershell]::Create()
@@ -59,7 +37,8 @@ function Complete-YakuWorker($Job){
         if($answer.Count -ne 1){throw 'invalid_output'}
         $answer[0]
     }catch{
-        $code=$_.Exception.GetBaseException().Message
+        $base=$_.Exception.GetBaseException()
+        $code=if($base.Data['BridgeErrorCode']){[string]$base.Data['BridgeErrorCode']}else{$base.Message}
         if($code -clike 'ERR_NUMERIC_MASK_LEAK:*'){$code='numeric_mask_leak'}
         elseif($code -cnotin 'model_limit','cancelled','signin_required','pass2_issues','translation_audit','invalid_item_ids',
             'security_check','service_busy','truncated','invalid_ocr_output','timeout','stall_timeout','limit_reached',
@@ -157,16 +136,12 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
     $checked=$null
     $checkJob=$null
     $capture=$null
-    $bridge=New-YakuBridgeAnchor $Context.Transport (Join-Path (Get-YakuDataDir) 'bridge')
-    $warm=$null
+    foreach($module in $Context.WorkerModules){. $module}
+    $bridge=New-YakuBridgeAnchor -Transport $Context.Transport
     $started=$false
     $run=$true
     try{
     while($run -and (!$Edge -or !$Edge.HasExited)){
-        if($warm -and $warm.task.IsCompleted){
-            Complete-YakuBridgeTask $warm
-            $warm=$null
-        }
         if($capture -and ($capture.process.HasExited -or [datetime]::UtcNow -ge $capture.deadline)){
             try{
                 Send-YakuJson $capture.socket (Complete-YakuScreenCapture $capture)
@@ -213,6 +188,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
         }
         $socket=$Server.Next()
         if(!$socket){Start-Sleep -Milliseconds 10;continue}
+        $request=$null
         try{
             $request=$Server.Read($socket)
             if(!$request){continue}
@@ -242,27 +218,23 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 }
                 [YakuV0.UiHttp]::Reply($socket,200,$type,$content)
             }elseif($method -eq 'GET' -and $path -eq '/api/bridge'){
-                $state=switch($bridge.Phase){
-                    'ready' {'ready'}
-                    'signin_required' {'signin_required'}
-                    'error' {'unavailable'}
-                    'closed' {'unavailable'}
-                    default {'preparing'}
-                }
-                Send-YakuJson $socket @{state=$state;code=$bridge.Code}
+                Send-YakuJson $socket (Get-YakuBridgeStatus $bridge)
             }elseif($method -eq 'GET' -and $path -eq '/api/ready'){
                 Confirm-YakuLaunch $Context.Root $Context.Version
                 Send-YakuJson $socket @{version=$Context.Version;updateEnabled=(Test-YakuUpdateEnabled);settingsNotice=$script:YakuSettingsNotice}
                 if(!$started){
                     $started=$true
-                    $warm=Start-YakuBridgeTask $Context $bridge
+                    Start-YakuBridgeWarmup $bridge -Async
                 }
             }elseif($method -eq 'POST' -and $path -eq '/api/shutdown'){
                 $run=$false
                 Send-YakuJson $socket @{ok=$true}
             }elseif($path -eq '/api/glossary' -and $method -in 'GET','POST','PUT','DELETE'){
                 try{
-                    if($method -ne 'GET'){Set-YakuUserTerm $method $body.source $body.target}
+                    if($method -ne 'GET'){
+                        if($body -isnot [pscustomobject] -or !$body.PSObject.Properties['source'] -or !$body.PSObject.Properties['target']){throw 'invalid_term'}
+                        Set-YakuUserTerm $method $body.source $body.target
+                    }
                     $terms=@(Get-YakuUserTerms | Select-Object Source,Target)
                 }catch{
                     $code=$_.Exception.GetBaseException().Message
@@ -346,7 +318,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
                 $checkJob=@{shell=$ps;task=$ps.BeginInvoke();socket=$socket}
             }elseif($method -eq 'POST' -and $path -eq '/api/update/apply'){
                 if($job){Send-YakuJson $socket @{code='UPDATE_BLOCKED_JOB'} 409;continue}
-                if(!$checked -or $checked.status -ne 'available' -or $body.confirm -isnot [bool] -or !$body.confirm -or $body.version -cne $checked.version){
+                if(!$checked -or $checked.status -ne 'available' -or $body -isnot [pscustomobject] -or !$body.PSObject.Properties['confirm'] -or $body.confirm -isnot [bool] -or !$body.confirm -or !$body.PSObject.Properties['version'] -or $body.version -cne $checked.version){
                     Send-YakuJson $socket @{code='confirmation_required'} 400
                     continue
                 }
@@ -371,17 +343,14 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
     }finally{
         if($capture){$capture.socket.Dispose();Stop-YakuScreenCapture $capture}
         if($checkJob){$checkJob.socket.Dispose();$checkJob.shell.Dispose()}
-        $bridge.Closing=$true
         if($job){
             Stop-YakuWorker $job
             $null=$job.task.AsyncWaitHandle.WaitOne(5000)
         }
-        $close=Start-YakuBridgeTask $Context $bridge -Close
-        if($close.task.AsyncWaitHandle.WaitOne(7000)){Complete-YakuBridgeTask $close}
+        Close-YakuBridgeAnchor $bridge -TimeoutMs 7000
         if($job){
             if($job.task.IsCompleted){$null=Complete-YakuWorker $job}
             if($job.socket){$job.socket.Dispose()}
         }
-        if($warm){$warm.shell.Dispose()}
     }
 }

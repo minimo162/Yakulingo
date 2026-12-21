@@ -73,6 +73,8 @@ function Sync-BridgeModels {
 
 function Invoke-BridgeTurn($Job) {
     $r=$Job.Request
+    $hasNonAuto=@($r.modelCandidates | Where-Object { $_ -cne 'Auto' }).Count -gt 0
+    $session.ImplicitModel=[bool]$r['implicitModel']
     $dir=Join-Path $Options.Temp $Job.View.jobId
     $view=$Job.View
     $reply=$null
@@ -89,7 +91,16 @@ function Invoke-BridgeTurn($Job) {
             Initialize-BridgeBrowser
             $session.InitialUrl=$r.agentUrl
             $session.Agent=$true
-            Open-AgentChat $session.InitialUrl
+            $session.Models=@()
+            $session.ModelsScanned=$false
+            Open-AgentChat $session.InitialUrl -SkipAuto:$hasNonAuto
+            if ($hasNonAuto -and !$session.ModelsScanned) {
+                try { Select-BridgeModel Auto -Discover -ForceScan }
+                catch {
+                    if ($_.Exception.Message -ne 'model_unavailable' -or !$r['fallbackOnLimit'] -or
+                        $r.modelCandidates -cnotcontains 'Auto') { throw }
+                }
+            }
             $session.NeedsStop=$session.ResetInput=$false
             $Shared.State='ready'
         } elseif (!$Slot.Warm) {
@@ -110,10 +121,13 @@ function Invoke-BridgeTurn($Job) {
         $view.stage='processing'
         $tried=@{}
         $sawLimit=$false
-        if (!$session['Agent'] -and ($r.modelCandidates -ne 'Auto') -and !$Shared.ModelsScanned) { Sync-BridgeModels }
+        if (!$session['Agent'] -and $hasNonAuto -and !$Shared.ModelsScanned) { Sync-BridgeModels }
         foreach ($token in $r.modelCandidates) {
             Assert-BridgeActive $context
-            $model=Resolve-BridgeModelName $token $Shared['Models']
+            $modelList=if ($session['Agent']) { $session['Models'] } else { $Shared['Models'] }
+            $model=Resolve-BridgeModelName $token $modelList
+            $session.ImplicitModel=[bool]$r['implicitModel'] -or
+                ($model -ceq 'Auto' -and $tried.Count -gt 0 -and $r['fallbackOnLimit'])
             if ($tried.ContainsKey($model)) { continue }
             $tried[$model]=$true
             $view.modelUsed=$model
@@ -173,6 +187,9 @@ function Invoke-BridgeTurn($Job) {
             'input_failed','send_failed','upload_failed','artifact_missing','invalid_artifact','service_busy','security_check','cdp_error','cdp_disconnected',
             'refused','truncated','profile_in_use','chat_not_ready','edge_missing') { $code='worker_error' }
     } finally {
+        $session.Remove('Models')
+        $session.Remove('ModelsScanned')
+        $session.Remove('ImplicitModel')
         [Threading.Monitor]::Enter($Job.SyncRoot)
         try {
             $Job.Finishing=$true
@@ -220,9 +237,7 @@ function Invoke-BridgeTurn($Job) {
             $final.error=@{code=$code;message=(Get-BridgeMessage $code)}
             if (Test-BridgeSubreason $code $subreason) {
                 $final.error.detail=@{subreason=$subreason}
-                if ($subreason -cin $BridgeTrayTimeouts) {
-                    $final.error.detail+=ConvertTo-BridgeDiagnostic $diagnostic
-                }
+                $final.error.detail+=ConvertTo-BridgeFailureDetail $subreason $diagnostic
             }
             $final.completionInfo=@{endMarkerMatched=$false;refused=($code -eq 'refused')
                 truncated=($code -in 'truncated','stall_timeout','timeout');finishReason=$code}

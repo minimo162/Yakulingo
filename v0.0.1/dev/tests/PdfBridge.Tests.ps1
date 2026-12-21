@@ -10,7 +10,7 @@ Invoke-Case PdfBridge 'PngDelayCancel' {
 Invoke-Case PdfBridge 'AttachmentTurn' {
     . "$app\src\CopilotClient.ps1"
     $env:COPILOT_BRIDGE_MOCK_REPLY="[[PAGE:1]]`n[[P:1]] Sales 12`nYAKULINGO_END:TEST"
-    $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state"
+    $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state" -EdgeProfileDir "$sandbox\profile"
     try{
         Register-TestProcess $client.Connection.pid
         $prompt="[[PAGE:1]]`nYAKULINGO_END:TEST"
@@ -25,7 +25,7 @@ Invoke-Case PdfBridge 'AttachmentTurn' {
 Invoke-Case PdfBridge 'MissingEndMarker' {
     . "$app\src\CopilotClient.ps1"
     $env:COPILOT_BRIDGE_MOCK_REPLY='[[PAGE:1]]'
-    $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state"
+    $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state" -EdgeProfileDir "$sandbox\profile"
     try{
         Register-TestProcess $client.Connection.pid
         $request=@{prompt='OCR YAKULINGO_END:TEST';attachments=@((New-TestPng));modelCandidates=@('Auto');fallbackOnLimit=$true
@@ -52,7 +52,7 @@ Invoke-Case PdfBridge 'CancelDuringNewChat' {
     $env:COPILOT_BRIDGE_MOCK_NEWCHAT_MS='20000'
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         $route=Start-PdfTestJob (New-PdfRequest @(1..6|ForEach-Object {New-PdfImagePage $_}))
-        $events="$env:YAKULINGO_V0_DATA_ROOT\bridge\mock-events.jsonl"
+        $events="$env:YAKULINGO_V0_DATA_ROOT\bridge\state\mock-events.jsonl"
         $watch=[Diagnostics.Stopwatch]::StartNew()
         while(!(Test-Path $events) -or [IO.File]::ReadAllText($events) -notmatch '"newChat"'){
             if($watch.Elapsed.TotalSeconds -gt 15){throw 'no bridge newChat'}

@@ -130,7 +130,7 @@ foreach($mode in 'Complete','MissingEnd'){
         [IO.File]::WriteAllBytes($path,[Convert]::FromBase64String((New-OcrImage)))
         $env:COPILOT_BRIDGE_MOCK_REPLY="[[SOURCE]]`n$ocrSource`n[[TRANSLATION]]`n$ocrTarget"
         if($mode -eq 'Complete'){$env:COPILOT_BRIDGE_MOCK_REPLY+="`nYAKULINGO_END:$id"}
-        $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state"
+        $client=New-YakuCopilotClient -Transport mock -StateDir "$sandbox\state" -EdgeProfileDir "$sandbox\profile"
         try{
             Register-TestProcess $client.Connection.pid
             if($mode -eq 'Complete'){
