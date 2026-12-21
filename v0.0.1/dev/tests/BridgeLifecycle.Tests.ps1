@@ -116,3 +116,15 @@ Invoke-Case Bridge 'AnchorRecover' {
         Assert-Phase ($anchor.Connection.pid -ne $oldId) 'host not replaced'
     }
 }
+Invoke-Case Bridge 'StableMs' {
+    . "$app\src\CopilotClient.ps1"
+    $capture=@{}
+    function Start-CopilotBridgeJob($Connection,$Request){
+        $capture.request=$Request
+        throw 'captured'
+    }
+    $client=@{Connection=$null;Anchor=$null;Cancel=$false}
+    try{Invoke-YakuTranslatorTurn $client synthetic TEST}
+    catch{if($_.Exception.Message -ne 'captured'){throw}}
+    Assert-Phase ($capture.request.completion.timeouts.stableMs -eq 700 -and $capture.request.completion.endMarker -ceq 'YAKULINGO_END:TEST') 'completion settings'
+}

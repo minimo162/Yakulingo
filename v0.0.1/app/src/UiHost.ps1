@@ -207,7 +207,7 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             }
         }
         $socket=$Server.Next()
-        if(!$socket){Start-Sleep -Milliseconds 25;continue}
+        if(!$socket){Start-Sleep -Milliseconds 10;continue}
         try{
             $request=$Server.Read($socket)
             if(!$request){continue}

@@ -135,6 +135,8 @@
             source.dispatchEvent(new Event('input',{bubbles:true}));
         };
         try{
+            check(document.querySelector('link[rel=icon]'),'favicon');
+            check(byId('signin').compareDocumentPosition(byId('theme')) & Node.DOCUMENT_POSITION_FOLLOWING,'settings order');
             applyBridge({state:'signin_required'});
             check(byId('firstSignin').textContent==='サインインする' && byId('signStatus').textContent.includes('サインインが必要'),'signin required');
             applyBridge({state:'ready'});

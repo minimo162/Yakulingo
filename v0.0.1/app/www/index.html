@@ -1,6 +1,7 @@
 ﻿<!doctype html>
 <html lang="ja" data-preset="space" data-theme="system">
 <head>
+<link rel="icon" href="data:,">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="session" content="{{SESSION}}">
@@ -88,6 +89,11 @@
 </div>
 </section>
 <section hidden class="panel">
+<h2>翻訳</h2><div class="tools"><button id="signin">業務版 Copilot にサインイン</button><label>金額の単位<select id="units"><option value="oku">億円（oku）</option><option value="bn">十億円（bn）</option></select></label></div>
+<p role="status" id="signStatus">Copilot を準備しています…</p>
+<label><input type="checkbox" role="switch" id="ocrConfirm" checked>送信前の画像プレビュー確認</label>
+<p>オフにすると、範囲の選択後すぐに画像を業務版 M365 Copilot に送信します。</p>
+<p role="status" id="translationStatus"></p>
 <h2>表示</h2>
 <div class="tools">
 <label>画面の明るさ<select id="theme"><option value="system">システム</option><option value="light">ライト</option><option value="dark">ダーク</option></select></label>
@@ -100,11 +106,6 @@
 <label><input type="radio" name="preset" value="ember">茜</label>
 <label><input type="radio" name="preset" value="iris">菖蒲</label>
 </div></fieldset><p role="status" id="displayStatus"></p>
-<h2>翻訳</h2><div class="tools"><button id="signin">業務版 Copilot にサインイン</button><label>金額の単位<select id="units"><option value="oku">億円（oku）</option><option value="bn">十億円（bn）</option></select></label></div>
-<p role="status" id="signStatus">サインイン状態は未確認です。</p>
-<label><input type="checkbox" role="switch" id="ocrConfirm" checked>送信前の画像プレビュー確認</label>
-<p>オフにすると、範囲の選択後すぐに画像を業務版 M365 Copilot に送信します。</p>
-<p role="status" id="translationStatus"></p>
 <h2>ユーザー用語集</h2><form id="termForm" autocomplete="off" class="tools">
 <input id="term" aria-label="日本語" placeholder="日本語" required><input id="target" aria-label="英語" placeholder="英語" required><button class="primary" id="save">追加</button><button type="button" id="reset" hidden>キャンセル</button></form><p id="termStatus" role="status"></p><div id="terms"></div>
 <h2>更新 <small id="version"></small></h2>

@@ -623,9 +623,8 @@ async function start(){
     document.body.inert=true;
     navigate(0);
     try{
-        const info=await api('ready');
+        const [info,settings]=await Promise.all([api('ready'),api('settings')]);
         byId('version').textContent='v'+info.version;
-        const settings=await api('settings');
         setUnitMode(settings.unitMode);
         ocrConfirm.checked=settings.ocrConfirm!=='off';
         theme.value=settings.theme;

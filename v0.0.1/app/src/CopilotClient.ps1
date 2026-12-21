@@ -1,6 +1,8 @@
 ﻿. "$PSScriptRoot\..\copilot-bridge\CopilotBridgeClient.ps1"
 . "$PSScriptRoot\Prompts.ps1"
 
+$script:YakuTurnStableMs=700
+
 function New-YakuCopilotClient {
     param([Parameter(Mandatory)][ValidateSet('mock','cdp')]$Transport,[string]$StateDir,$Anchor)
     $connection=$null
@@ -183,7 +185,7 @@ function Invoke-YakuCopilotTurn($Client,[hashtable]$Request){
 }
 function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachments=@()){
     if($Client.Cancel){throw 'cancelled'}
-    $request=@{prompt=$Prompt;modelCandidates=@('Auto');fallbackOnLimit=$true;completion=@{endMarker="YAKULINGO_END:$RequestId"}}
+    $request=@{prompt=$Prompt;modelCandidates=@('Auto');fallbackOnLimit=$true;completion=@{endMarker="YAKULINGO_END:$RequestId";timeouts=@{stableMs=$script:YakuTurnStableMs}}}
     if($Attachments.Count){$request.attachments=$Attachments}
     $result=Invoke-YakuCopilotTurn $Client $request
     if($result.status -ne 'succeeded'){throw $result.code}
