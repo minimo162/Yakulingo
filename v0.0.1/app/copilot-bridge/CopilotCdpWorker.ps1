@@ -2,58 +2,178 @@
 . "$PSScriptRoot\BridgeAttach.ps1"
 . "$PSScriptRoot\BridgeDownload.ps1"
 
-function Add-BridgePromptPart($Part) {
-    $hydration=[Diagnostics.Stopwatch]::StartNew()
-    do {
+$BridgeInputTiming=@{HydrateMs=5000;LexicalMs=3000;FocusMs=2000;ModelMs=4500;GrowthMs=1000;InsertMs=8000;InlineMs=2000}
+
+function New-BridgeInputFailure($Subreason,$Stage,$Page,$Extra) {
+    $detail=ConvertTo-BridgeFailureDetail $Subreason $Page
+    $detail.stage=$Stage
+    foreach ($key in $Extra.Keys) { $detail[$key]=$Extra[$key] }
+    New-BridgeFailure input_failed $Subreason $detail
+}
+
+# Retry the entire guarded operation so each attempt sees a fresh DOM and origin.
+function Invoke-BridgeModelPage($Script,$Data=@{},$Stage='focus',$Info=@{}) {
+    $modelStart=$null
+    $modelPoll=0
+    $modelPrevMs=0
+    $argsData=$Data.Clone()
+    $argsData.attachCount=[int]$Info['attachCount']
+    while ($true) {
         Assert-BridgeActive $context
-        $focus=Invoke-BridgePage -UserGesture -Data @{part=$Part} -Script @'
-if(!composerReady())return 'hydrating';
-if(!selectedModel(data.selected))return false;
-editor.click();
-editor.focus();
-const selection=getSelection();
-selection.selectAllChildren(editor);selection.collapseToEnd();
-if(document.activeElement!==editor)return false;
-return {before:inputLength(),expected:lexicalText(data.part).length};
-'@
-        if ($focus -cne 'hydrating') { break }
-        if ($hydration.ElapsedMilliseconds -ge 5000) { throw 'input_failed' }
+        $argsData.modelPoll=$modelPoll
+        $argsData.modelPrevMs=$modelPrevMs
+        $argsData.modelElapsedMs=if ($modelStart) { $modelStart.ElapsedMilliseconds } else { 0 }
+        $page=Invoke-BridgePage -UserGesture -Data $argsData -Script $Script
+        if ($null -eq $page -or !$page.PSObject.Properties['state'] -or $page.state -cne 'model') { return $page }
+        if (!$modelStart) { $modelStart=[Diagnostics.Stopwatch]::StartNew() }
+        if ($page.modelError -ceq 'limited') { throw 'model_limit' }
+        if ($page.modelError -ceq 'unavailable') { throw (New-BridgeFailure model_unavailable $page.modelReason) }
+        if ($modelStart.ElapsedMilliseconds -ge $BridgeInputTiming.ModelMs) {
+            $Info.elapsedMs=$modelStart.ElapsedMilliseconds
+            throw (New-BridgeInputFailure model_not_selected $Stage $page $Info)
+        }
+        $modelPrevMs=$argsData.modelElapsedMs
+        $modelPoll++
+        $Info.attempts=[int]$Info['attempts']+1
         Start-Sleep -Milliseconds 100
-    } while ($true)
-    if (!$focus.PSObject.Properties['before'] -or !$focus.PSObject.Properties['expected']) { throw 'input_failed' }
+    }
+}
+
+function Add-BridgePromptPart($Part,$PartIndex=1,$PartCount=1,$AttachCount=0) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $info=@{partIndex=$PartIndex;partCount=$PartCount;partLen=$Part.Length;attachCount=$AttachCount;forced=$false;attempts=0}
+    $focusStart=$null
+    $lexicalStart=$null
+    while ($true) {
+        Assert-BridgeActive $context
+        $info.attempts++
+        $attempt=$info.attempts
+        $focus=Invoke-BridgeModelPage -Info $info -Data @{part=$Part;force=$info.forced} -Script @'
+const d=inputDiag(data.selected,data.implicit);
+if(!d.composerReady)return {state:'hydrating',...d};
+if(!d.lexicalReady&&!data.force)return {state:'lexical',...d};
+if(!d.selectedModel)return recoverModel(data);
+if(model?.getAttribute('aria-expanded')==='true')model.click();
+editor.click();editor.focus();
+const selection=getSelection();selection.selectAllChildren(editor);selection.collapseToEnd();
+if(document.activeElement!==editor)return {state:'focus',...inputDiag(data.selected,data.implicit)};
+return {state:'ok',...d,before:inputLength(),expected:lexicalText(data.part).length};
+'@
+        if ($attempt -ne $info.attempts) { $focusStart=$null }
+        if ($null -eq $focus) { throw 'input_failed' }
+        $info.elapsedMs=$timer.ElapsedMilliseconds
+        if (!$focus.PSObject.Properties['state'] -or $focus.state -ceq 'ok') {
+            if (!$focus.PSObject.Properties['before'] -or !$focus.PSObject.Properties['expected']) { throw 'input_failed' }
+            break
+        }
+        if ($focus.state -ceq 'hydrating') {
+            if ($info.elapsedMs -ge $BridgeInputTiming.HydrateMs) {
+                throw (New-BridgeInputFailure composer_not_ready focus $focus $info)
+            }
+        } elseif ($focus.state -ceq 'lexical') {
+            if ($null -eq $lexicalStart) { $lexicalStart=$info.elapsedMs }
+            if ($info.elapsedMs-$lexicalStart -ge $BridgeInputTiming.LexicalMs) { $info.forced=$true; continue }
+        } elseif ($focus.state -ceq 'focus') {
+            if ($null -eq $focusStart) { $focusStart=$info.elapsedMs }
+            if ($info.elapsedMs-$focusStart -ge $BridgeInputTiming.FocusMs) {
+                throw (New-BridgeInputFailure focus_not_editor focus $focus $info)
+            }
+        } else { throw 'input_failed' }
+        Start-Sleep -Milliseconds 100
+    }
     Assert-BridgeActive $context
     $null=Invoke-BridgeCdp Input.insertText @{text=$Part}
-    $timer=[Diagnostics.Stopwatch]::StartNew()
-    $fallback=$false
+    $timer.Restart()
+    $info.before=$focus.before
+    $info.expected=$focus.expected
+    $info.fallbackUsed=$false
+    $info.attempts=0
+    $growthStart=0
+    $focusStart=$null
+    $stage='insert'
+    $page=$focus
     while ($true) {
         Assert-BridgeActive $context
         $length=Invoke-BridgePage 'return inputLength();'
-        if ($length -lt 0) { throw 'input_failed' }
+        $info.elapsedMs=$timer.ElapsedMilliseconds
+        if ($length -lt 0) {
+            $info.editorFound=$false
+            throw (New-BridgeInputFailure editor_lost $stage $null $info)
+        }
         $growth=$length-$focus.before
-        if ($growth -ge $focus.expected*0.9) { return }
-        if ($timer.ElapsedMilliseconds -lt 1000) {
+        if ($growth -ge $focus.expected*0.9) { return $info.forced }
+        $info.length=$length
+        $info.shrunk=$growth -lt 0
+        $info.growth=if ($info.shrunk) { 0 } else { $growth }
+        $info.lengthSame=$growth -eq 0
+        if ($info.elapsedMs -ge $BridgeInputTiming.InsertMs) {
+            throw (New-BridgeInputFailure growth_partial insert $page $info)
+        }
+        if ($info.elapsedMs-$growthStart -lt $BridgeInputTiming.GrowthMs) {
             Start-Sleep -Milliseconds 100
             continue
         }
-        # Partial input must never be replayed. Recheck in the same evaluation as the fallback.
-        if ($fallback -or $growth -ne 0) { throw 'input_failed' }
+        if ($info.fallbackUsed) { throw (New-BridgeInputFailure growth_after_fallback fallback $page $info) }
+        if ($growth -ne 0) { throw (New-BridgeInputFailure growth_partial insert $page $info) }
+
+        # Recheck length atomically with execCommand. Never replay partial input.
         Assert-BridgeActive $context
-        $ok=Invoke-BridgePage -UserGesture -Data @{part=$Part;before=$focus.before} -Script @'
-if(!composerReady())return 'hydrating';
-if(!selectedModel(data.selected))return false;
+        $info.attempts++
+        $attempt=$info.attempts
+        $page=Invoke-BridgeModelPage -Stage fallback -Info $info -Data @{part=$Part;before=$focus.before} -Script @'
+const d=inputDiag(data.selected,data.implicit);
+if(!d.composerReady)return {state:'hydrating',...d};
+if(!d.selectedModel)return recoverModel(data);
+if(model?.getAttribute('aria-expanded')==='true')model.click();
 editor.focus();
-const selection=getSelection();
-selection.selectAllChildren(editor);selection.collapseToEnd();
-return document.activeElement===editor&&inputLength()===data.before&&document.execCommand('insertText',false,data.part);
+const selection=getSelection();selection.selectAllChildren(editor);selection.collapseToEnd();
+if(document.activeElement!==editor)return {state:'focus',...inputDiag(data.selected,data.implicit)};
+if(inputLength()!==data.before)return {state:'changed',...inputDiag(data.selected,data.implicit)};
+const ok=document.execCommand('insertText',false,data.part);
+return {state:ok?'ok':'exec',execOk:ok,...inputDiag(data.selected,data.implicit)};
 '@
-        if ($ok -is [string] -and $ok -ceq 'hydrating') {
-            if ($timer.ElapsedMilliseconds -ge 5000) { throw 'input_failed' }
-            Start-Sleep -Milliseconds 100
+        $info.elapsedMs=$timer.ElapsedMilliseconds
+        if ($attempt -ne $info.attempts) { $focusStart=$null }
+        if ($page -is [bool] -and $page) { $state='ok' }
+        elseif ($null -ne $page -and $page.PSObject.Properties['state']) { $state=$page.state }
+        else { throw (New-BridgeInputFailure fallback_rejected fallback $page $info) }
+        if ($state -ceq 'changed') { $info.lengthSame=$false; continue }
+        if ($state -ceq 'ok') {
+            $info.fallbackUsed=$true
+            $stage='fallback'
+            $growthStart=$info.elapsedMs
             continue
         }
-        if ($ok -ne $true) { throw 'input_failed' }
-        $fallback=$true
-        $timer.Restart()
+        if ($state -ceq 'hydrating') {
+            if ($info.elapsedMs -ge $BridgeInputTiming.HydrateMs) {
+                throw (New-BridgeInputFailure fallback_not_ready fallback $page $info)
+            }
+        } elseif ($state -ceq 'focus') {
+            if ($null -eq $focusStart) { $focusStart=$info.elapsedMs }
+            if ($info.elapsedMs-$focusStart -ge $BridgeInputTiming.FocusMs) {
+                throw (New-BridgeInputFailure fallback_rejected fallback $page $info)
+            }
+        } else {
+            $info.fallbackUsed=$state -ceq 'exec'
+            throw (New-BridgeInputFailure fallback_rejected fallback $page $info)
+        }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
+function Set-BridgeInlineAttachments($Action) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $attempts=0
+    $script=if ($Action -eq 'reset') { 'return resetInlineAttachments();' } else { 'return markInlineAttachments();' }
+    while ($true) {
+        Assert-BridgeActive $context
+        $attempts++
+        if (Invoke-BridgePage -UserGesture -Script $script) { return }
+        if ($timer.ElapsedMilliseconds -ge $BridgeInputTiming.InlineMs) {
+            throw (New-BridgeInputFailure "inline_${Action}_failed" inline $null @{
+                editorFound=$false;attempts=$attempts;elapsedMs=$timer.ElapsedMilliseconds})
+        }
+        Start-Sleep -Milliseconds 100
     }
 }
 
@@ -74,19 +194,21 @@ function Send-BridgePrompt($Request) {
     $session.Origin=Get-BridgePageOrigin
     if ($session['ResetInput']) {
         $cleared=Invoke-BridgePage -UserGesture -Script @'
-if(!editor||sendState().busy)return false;
+if(!editor||sendState().busy)return inputDiag(data.selected,data.implicit);
 if(inputLength()===0)return true;
 editor.focus();
 const selection=getSelection();
 selection.selectAllChildren(editor);
-return document.activeElement===editor&&document.execCommand('delete',false)&&inputLength()===0;
+return document.activeElement===editor&&document.execCommand('delete',false)&&inputLength()===0||inputDiag(data.selected,data.implicit);
 '@
-        if (!$cleared) { throw 'input_failed' }
+        if ($cleared -isnot [bool] -or !$cleared) { throw (New-BridgeInputFailure reset_failed reset $cleared @{}) }
         $session.ResetInput=$false
     }
-    $clean=Invoke-BridgePage @'
-if(model&&model.getAttribute('aria-expanded')==='true')model.click();
-if(!editor||!selectedModel(data.selected))return false;
+    $clean=Invoke-BridgeModelPage -Script @'
+if(!data.implicit||(data.selected&&data.selected!=='Auto'))clearImplicitModel();
+if(!editor)return false;
+if(!selectedModel(data.selected,data.implicit))return recoverModel(data);
+if(model?.getAttribute('aria-expanded')==='true')model.click();
 for(const chip of all(chipSel,composer)) {
     const remove=all('button,[role=button]',chip).find(b=>/remove|削除|取り消し/i.test(label(b)));
     if(remove)remove.click();
@@ -106,7 +228,7 @@ return true;
     $null=Invoke-BridgeCdp Emulation.setFocusEmulationEnabled @{enabled=$true}
     $timeouts=$Request.completion.timeouts
     $totalBytes=0L
-    if (!(Invoke-BridgePage 'return resetInlineAttachments();')) { throw (New-BridgeFailure input_failed) }
+    Set-BridgeInlineAttachments reset
     foreach ($file in $Request.files) {
         if ($file.plain) { continue }
         Assert-BridgeActive $context
@@ -127,14 +249,20 @@ return true;
     }
     $text=$Request.text
     Assert-BridgeActive $context
-    if (!(Invoke-BridgePage 'return markInlineAttachments();')) { throw (New-BridgeFailure input_failed) }
-    foreach ($part in (Split-BridgePrompt $text 3000)) { Add-BridgePromptPart $part }
+    Set-BridgeInlineAttachments mark
+    $parts=@(Split-BridgePrompt $text 3000)
+    $forced=$false
+    for ($i=0;$i -lt $parts.Count;$i++) {
+        if (Add-BridgePromptPart $parts[$i] ($i+1) $parts.Count $names.Count) { $forced=$true }
+    }
     if ($names.Count) { Wait-BridgeTray $names $remote $names -Urls $urls -LimitSec (Get-BridgeUploadLimitSec $totalBytes $timeouts.totalSec $timeouts['attachSec']) }
     $data=@{text=$text;verify=$Request.completion.verifyInput;names=$names;urls=$urls;remote=$remote;confirmed=$names}
     $prepare=@'
 const trayState=tray(data.names,data.remote,data.confirmed,false,data.urls);
 if(trayState==='failed')return 'upload_failed';
-if(!editor||!selectedModel(data.selected)||trayState!=='done')return 'send_failed';
+if(!editor||trayState!=='done')return 'send_failed';
+if(!selectedModel(data.selected,data.implicit))return recoverModel(data);
+if(model?.getAttribute('aria-expanded')==='true')model.click();
 if(data.before)editor.focus();
 const state=sendState();
 if(data.before){
@@ -143,10 +271,27 @@ if(data.before){
 const expected=promptText(data.text);
 const body=promptBody(data.remote);
 const actual=promptText(body);
-if(!actual.length)return 'input_failed';
+function verifyDiag(){
+    const a=lexicalText(body),b=lexicalText(data.text);
+    const diag={...inputDiag(data.selected,data.implicit),verify:data.verify,attachCount:data.names.length,
+        actualLen:actual.length,expectedLen:expected.length,exactMatch:actual===expected,
+        normActualLen:a.length,normExpectedLen:b.length,lexicalMatch:a===b};
+    function compare(x,y,first,tail){
+        if(x===y)return;
+        const n=Math.min(x.length,y.length);
+        let i=0,j=0;
+        while(i<n&&x[i]===y[i])i++;
+        while(j<n&&x[x.length-1-j]===y[y.length-1-j])j++;
+        diag[first]=i;diag[tail]=j;
+    }
+    compare(actual,expected,'firstDiff','tailMatch');
+    compare(a,b,'firstLexDiff','lexTailMatch');
+    return diag;
+}
+if(!actual.length)return {failure:'verify_empty',...verifyDiag()};
 if(data.verify&&actual!==expected){
     const normalized=lexicalText(data.text);
-    if(!normalized||lexicalText(body)!==normalized)return 'input_failed';
+    if(!normalized||lexicalText(body)!==normalized)return {failure:'verify_mismatch',...verifyDiag()};
 }
 const status={};
 const send=sendButton(status);
@@ -159,7 +304,10 @@ return {...state,clicked:!!send};
     $timer=[Diagnostics.Stopwatch]::StartNew()
     do {
         Assert-BridgeActive $context
-        $before=Invoke-BridgePage -UserGesture -Script $prepare -Data $data
+        $before=Invoke-BridgeModelPage -Script $prepare -Data $data -Stage verify -Info @{attachCount=$names.Count}
+        if ($before.PSObject.Properties['failure']) {
+            throw (New-BridgeInputFailure $before.failure verify $before @{forced=$forced})
+        }
         if ($before -is [string]) {
             if ($before -cne 'send_pending') { break }
             if ($timer.ElapsedMilliseconds -ge 4000) { throw 'send_failed' }
@@ -176,7 +324,10 @@ return {...state,clicked:!!send};
     # A delayed click must not be followed by Enter after the composer has changed.
     Assert-BridgeActive $context
     $data.before=$before
-    $ready=Invoke-BridgePage -UserGesture -Script $prepare -Data $data
+    $ready=Invoke-BridgeModelPage -Script $prepare -Data $data -Stage verify -Info @{attachCount=$names.Count}
+    if ($ready.PSObject.Properties['failure']) {
+        throw (New-BridgeInputFailure $ready.failure verify $ready @{forced=$forced})
+    }
     if ($ready -ceq 'upload_failed') { throw (New-BridgeFailure upload_failed final_failed) }
     if ($ready -ceq 'send_pending') { throw 'send_failed' }
     if ($ready -is [string]) { throw $ready }

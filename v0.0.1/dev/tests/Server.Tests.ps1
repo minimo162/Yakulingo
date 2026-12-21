@@ -311,11 +311,13 @@ function Wait-TestBridge($Expected,$Seconds){
 }
 Invoke-Case Server 'PrewarmLifecycle' {
     $env:COPILOT_BRIDGE_MOCK_SCENARIO='echo-input'
-    $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge"
+    $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge\state"
     $ids=@{}
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         Wait-TestBridge ready 20
-        $ids.hostId=([IO.File]::ReadAllText("$dir\bridge.json") | ConvertFrom-Json).pid
+        $info=[IO.File]::ReadAllText("$dir\bridge.json") | ConvertFrom-Json
+        Assert-Phase ($info.version -ceq '0.3.3' -and $info.clientName -ceq 'YakuLingo' -and $info.resident -eq $false) 'bridge metadata'
+        $ids.hostId=$info.pid
         Register-TestProcess $ids.hostId
         $ids.child=(Get-Content "$dir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json | Where-Object op -eq child).childPid
         Register-TestProcess $ids.child
@@ -326,7 +328,7 @@ Invoke-Case Server 'PrewarmLifecycle' {
         }
         Assert-Phase (@(Get-Content "$dir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json | Where-Object op -eq child).Count -eq 1) 'child count'
     }
-    Assert-Phase (!(Get-Process -Id $ids.hostId,$ids.child -ErrorAction SilentlyContinue) -and !(Test-Path "$dir\bridge.json")) 'prewarm cleanup'
+    Assert-Phase (!(Get-Process -Id $ids.hostId,$ids.child -ErrorAction SilentlyContinue) -and !(Test-Path "$dir\bridge.json") -and !(Test-Path "$dir\bridge.token")) 'prewarm cleanup'
 }
 Invoke-Case Server 'BridgeStatus' {
     $env:YAKU_BRIDGE_SCENARIO='signin_required'

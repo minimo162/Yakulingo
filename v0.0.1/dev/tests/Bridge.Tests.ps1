@@ -3,7 +3,7 @@
     $env:COPILOT_BRIDGE_MOCK_SCENARIO = $Scenario
     $marker = 'YAKULINGO_END:TEST'
     $env:COPILOT_BRIDGE_MOCK_REPLY = "OK$([Environment]::NewLine)$marker"
-    $client = New-YakuCopilotClient -Transport mock -StateDir "$sandbox\bridge"
+    $client = New-YakuCopilotClient -Transport mock -StateDir "$sandbox\bridge\state" -EdgeProfileDir "$sandbox\bridge\profile"
     try {
         Register-TestProcess $client.Connection.pid
         $request = @{
@@ -39,4 +39,10 @@ foreach ($flag in 'endMarkerMatched','truncated','refused','missing') {
         $outcome = ConvertTo-YakuCopilotOutcome -Record $record
         Assert-Phase ($outcome.status -eq 'failed') 'incomplete success accepted'
     }
+}
+Invoke-Case Bridge 'InputFailedDetail' {
+    $result=Invoke-MockTurn input-detail @('Auto') 'synthetic'
+    Assert-Phase ($result.status -ceq 'failed' -and $result.code -ceq 'input_failed') 'input failure classification'
+    Assert-Phase ($result.detail.subreason -ceq 'focus_not_editor' -and $result.detail.stage -ceq 'focus') 'missing input diagnostics'
+    Assert-Phase (!$result.detail.PSObject.Properties['text'] -and !$result.detail.PSObject.Properties['note']) 'private input leaked'
 }

@@ -127,7 +127,7 @@ function Get-BridgePageOrigin([switch]$InitialWait) {
     Get-BridgeOrigin $result.result.value
 }
 
-$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,chipSel,fresh,model,selectedModel,selectModel,markStaleBanners,uploadInput,ensureAuto,plusButton,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,latest,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
+$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,markStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,latest,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
 
 function Get-BridgeDomScript {
     'globalThis.__copilotBridgeDom=()=>{'+$session.Dom+";return {$bridgeDomNames};};"
@@ -137,6 +137,8 @@ function Invoke-BridgePage([string]$Script,[hashtable]$Data=@{},[switch]$Node,[s
     if ($UserGesture) { $session.Origin=Get-BridgePageOrigin }
     $Data=$Data.Clone()
     $Data.selected=$session['Selected']
+    $Data.implicit=[bool]$session['ImplicitModel']
+    $Data.agent=[bool]$session['Agent']
     $origins=ConvertTo-Json -InputObject @($BridgeOrigins) -Compress
     $argsJson=ConvertTo-Json -InputObject $Data -Depth 8 -Compress
     $originMismatch='copilot-bridge:untrusted-origin'
@@ -392,12 +394,12 @@ function Open-BridgeAgentPage($Url) {
     $session.Origin=Assert-BridgeAgentPage
 }
 
-function Open-AgentChat($Url) {
+function Open-AgentChat($Url,[switch]$SkipAuto) {
     Close-BridgeTab
     New-BridgeTab
     $session.Selected='Auto'
     Open-BridgeAgentPage $Url
-    Select-BridgeModel Auto
+    if (!$SkipAuto) { Select-BridgeModel Auto }
 }
 
 function Open-NewChat {
@@ -424,7 +426,7 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
         Assert-BridgeActive $context
         $previousMs=$elapsedMs
         $elapsedMs=$timer.ElapsedMilliseconds
-        $step=Invoke-BridgePage 'return selectModel(data.selected,data.scan,data.poll,data.elapsedMs,data.force,data.previousMs);' @{
+        $step=Invoke-BridgePage 'return selectModel(data.selected,data.scan,data.poll,data.elapsedMs,data.force,data.previousMs,data.implicit,data.agent);' @{
             scan=(!$scanned);force=($ForceScan.IsPresent -or $retryScan);poll=$poll;elapsedMs=$elapsedMs;previousMs=$previousMs
         } -UserGesture
         $reason=if ($step.PSObject.Properties['reason']) { $step.reason }
@@ -439,7 +441,10 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
             return
         }
         if ($step.names.Count) {
-            if (!$session['Agent']) {
+            if ($session['Agent']) {
+                $session.Models=@($step.names)
+                $session.ModelsScanned=$true
+            } else {
                 [Threading.Monitor]::Enter($Shared.SyncRoot)
                 try {
                     $Shared.Models=@($step.names)

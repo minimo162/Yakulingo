@@ -3,7 +3,7 @@
         $env:YAKULINGO_V0_PUBLIC_UPDATE='1'
         $env:COPILOT_BRIDGE_MOCK_SCENARIO='echo-input'
         $children=[Collections.Generic.List[Diagnostics.Process]]::new()
-        $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge"
+        $dir="$env:YAKULINGO_V0_DATA_ROOT\bridge\state"
         $canary=[guid]::NewGuid().ToString('N')
         Invoke-TestHost "$app\Start-YakuLingo.ps1" -ForceExit:$force -Check {
             $payload=@{direction='ja_to_en';unitMode='oku';name='sample.csv';data=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("売上$canary,利益"))}
