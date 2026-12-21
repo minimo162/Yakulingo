@@ -31,6 +31,152 @@ Invoke-Case Text 'FullBriefAndReverse' {
         Write-Host "$($params.Text) -> $($full.displayText) / $($brief.displayText)"
     } finally { Close-YakuCopilotClient -Client $client }
 }
+Invoke-Case Text 'OnDemandBackCheck' {
+    . $loadText
+    . "$app\src\Audit.ps1"
+    . "$app\src\CopilotClient.ps1"
+    . "$dev\tests\TestTranslator.ps1"
+    $client = New-YakuCopilotClient -Transport mock
+    try {
+        $params=@{Client=$client;Text='営業利益は15億円を超えない';Direction='ja_to_en';UnitMode='oku';Style='brief'}
+        $r=Invoke-YakuTextTranslation @params -Review
+        Assert-Phase (($client.Turns.Kind -join ',') -eq 'translate,shorten') 'unexpected automatic check'
+        Assert-Phase ($r.backCheck.text -eq '' -and !$r.backCheck.issues.Count -and !$r.logicCheck.issues.Count) 'initial checks'
+        $ctx=$r.reviewContext
+        Assert-Phase ($ctx.masked -notmatch '15' -and $ctx.translated -notmatch '15' -and $ctx.direction -eq 'ja_to_en') 'context'
+        $check=Invoke-YakuBackCheck $client $ctx
+        Assert-Phase ($client.Turns.Count -eq 3 -and $client.Turns[-1].Kind -eq 'back_check') 'one back turn'
+        $prompt=$client.Turns[-1].Prompt -replace 'YAKULINGO_END:[a-f0-9]{32}',''
+        Assert-Phase ($prompt -notmatch '15' -and $prompt -cmatch '⟦#[A-Z]{3}⟧' -and $prompt.Contains($ctx.translated)) 'masked prompt'
+        Assert-Phase ($check.text -match '15' -and !$check.issues.Count) 'restored check'
+        $legacy=Invoke-YakuTextTranslation @params
+        Assert-Phase ((($legacy.Keys|Sort-Object) -join ',') -ceq 'backCheck,displayText') 'legacy keys'
+        $client.Turns.Clear()
+        $pass=Invoke-YakuTextTranslation $client Sales ja_to_en -Review
+        Assert-Phase (!$pass.ContainsKey('reviewContext') -and !$pass.logicCheck.issues.Count -and !$client.Turns.Count) 'passthrough'
+    }finally{Close-YakuCopilotClient $client}
+}
+Invoke-Case Text 'BackCheckGuards' {
+    . $loadText
+    . "$app\src\Audit.ps1"
+    . "$app\src\CopilotClient.ps1"
+    . "$dev\tests\TestTranslator.ps1"
+    $client = New-YakuCopilotClient -Transport mock
+    try {
+        $ctx=@{masked='売上';translated='Sales 15';map=@{};direction='ja_to_en'}
+        foreach($expected in '^ERR_NUMERIC_MASK_LEAK','^cancelled$'){
+            $message=''
+            try{$null=Invoke-YakuBackCheck $client $ctx}catch{$message=$_.Exception.Message}
+            Assert-Phase ($message -match $expected -and !$client.Turns.Count) "back guard $expected $message"
+            $client.Cancel=$true
+            $ctx.masked='出荷しない場合'
+            $ctx.translated='Ship'
+        }
+        $client.Cancel=$false
+        $check=Invoke-YakuBackCheck $client $ctx
+        Assert-Phase (($check.issues -join ',') -eq 'negation,condition') 'back differences'
+    }finally{Close-YakuCopilotClient $client}
+}
+Invoke-Case Text 'LogicCorpus' {
+    . "$app\src\Audit.ps1"
+    $corpus=@(
+     @('M01','ja_to_en','当社は本件について責任を負わない。','The Company is responsible for this matter.','negation'),
+     @('M02','ja_to_en','目標には達しなかった。','We met the target.','negation'),
+     @('M03','ja_to_en','追加費用は発生しません。','Additional costs will be incurred.','negation'),
+     @('M04','ja_to_en','計画を変更せずに継続する。','We will change the plan and continue.','negation'),
+     @('M05','ja_to_en','今期の売上目標は未達となった。','We achieved the sales target for this fiscal year.','negation'),
+     @('M06','ja_to_en','在庫がある場合は翌日に出荷します。','We will ship the next day.','condition'),
+     @('M07','ja_to_en','価格は据え置く。ただし、為替が急変したときは見直す。','Prices will be kept unchanged. We will review them.','condition'),
+     @('M08','ja_to_en','対象は正社員のみとする。','This applies to regular employees.','condition'),
+     @('M09','ja_to_en','10億円以上の案件は取締役会の承認を要する。','Projects of 10 oku require Board approval.','comparison'),
+     @('M10','ja_to_en','営業利益は前年を下回った。','Operating profit was in line with the previous year.','comparison'),
+     @('M11','ja_to_en','為替影響を除く売上高は増加した。','Net sales increased.','exclusion'),
+     @('M12','ja_to_en','日本以外の地域で販売する。','We sell in Japan.','exclusion'),
+     @('M13','ja_to_en','目標には達しなかった。⟦#NOT⟧件','We met the target. ⟦#NOT⟧ cases','negation'),
+     @('M14','en_to_ja','The product is not covered by the warranty.','本製品は保証の対象です。','negation'),
+     @('M15','en_to_ja','We never share customer data with third parties.','当社は顧客データを第三者と共有します。','negation'),
+     @('M16','en_to_ja','We will refund the fee if the order is cancelled.','手数料を返金します。','condition'),
+     @('M17','en_to_ja','Unless otherwise agreed, payment is due in advance.','支払いは前払いとします。','condition'),
+     @('M18','en_to_ja','Orders of at least 100 units qualify for the discount.','100個の注文が割引の対象です。','comparison'),
+     @('M19','en_to_ja','All figures exclude one-time items.','すべての数値は一時的な項目を含みます。','exclusion'),
+     @('M20','ja_to_en','返品は未使用の場合に限り受け付けない。','Returns are accepted.','negation,condition'),
+     @('G01','ja_to_en','売上高は前年同期比で増加した。','Net sales increased year on year.',''),
+     @('G02','ja_to_en','当社は本件について責任を負わない。','The Company assumes no responsibility for this matter.',''),
+     @('G03','ja_to_en','目標には達しなかった。','We fell short of the target.',''),
+     @('G04','ja_to_en','在庫がある場合は翌日に出荷します。','If in stock, we ship the next day.',''),
+     @('G05','ja_to_en','10億円以上の案件は取締役会の承認を要する。','Projects of 10 oku or more require Board approval.',''),
+     @('G06','ja_to_en','為替影響を除く売上高は増加した。','Net sales excluding currency effects increased.',''),
+     @('G07','ja_to_en','報告書を提出しなければならない。','The report must be submitted.',''),
+     @('G08','ja_to_en','不動産事業は非常に好調で、必ず目標を達成する。','The real estate business is performing very well and will certainly achieve its target.',''),
+     @('G09','ja_to_en','可能な限り早く対応します。','We will respond as soon as possible.',''),
+     @('G10','ja_to_en','以下の3点を確認してください。以上です。','Please check the following 3 points. That is all.',''),
+     @('G11','ja_to_en','未払金は減少した。','Accounts payable decreased.',''),
+     @('G12','ja_to_en','少なくとも3社が参加する。','At least 3 companies will participate.',''),
+     @('G13','ja_to_en','対象は正社員のみとする。','This applies only to regular employees.',''),
+     @('G14','ja_to_en','営業利益は前年を下回った。','Operating profit was lower than the previous year.',''),
+     @('G15','ja_to_en','問題ありません。','There is no problem.',''),
+     @('G16','ja_to_en','申し訳ございません。確認のうえ折り返します。','We apologize. We will check and get back to you.',''),
+     @('G17','ja_to_en','計画を変更せずに継続する。','We will continue without changing the plan.',''),
+     @('G18','ja_to_en','まず、未来に向けた投資を進める。','First, we will advance investments for the future.',''),
+     @('G19','ja_to_en','今期の売上目標は未達となった。','We missed the sales target for this fiscal year.',''),
+     @('G20','ja_to_en','営業利益は⟦#ABC⟧ okuを超えない','Operating Profit does not exceed ⟦#ABC⟧ oku',''),
+     @('H01','en_to_ja','Net sales increased year on year.','売上高は前年同期比で増加した。',''),
+     @('H02','en_to_ja','The product is not covered by the warranty.','本製品は保証の対象外です。',''),
+     @('H03','en_to_ja','We will refund the fee if the order is cancelled.','注文がキャンセルされた場合、手数料を返金します。',''),
+     @('H04','en_to_ja','Orders of at least 100 units qualify for the discount.','100個以上の注文が割引の対象です。',''),
+     @('H05','en_to_ja','All figures exclude one-time items.','すべての数値は一時的な項目を除いています。',''),
+     @('H06','en_to_ja','Please submit the report no later than Friday.','金曜日までに報告書を提出してください。',''),
+     @('H07','en_to_ja','When the meeting ends, please share the minutes.','会議が終わったら、議事録を共有してください。',''),
+     @('H08','en_to_ja','See the table below. The above figures are unaudited.','下の表を参照してください。上記の数値は未監査です。',''),
+     @('H09','en_to_ja','Sales grew over the past year.','売上はこの一年で伸びた。',''),
+     @('H10','en_to_ja','Only approved vendors may submit bids.','承認済みの業者のみが入札できます。',''),
+     @('H11','en_to_ja','This is not only cost-effective but also scalable.','これは費用対効果が高いだけでなく、拡張性もあります。',''),
+     @('H12','en_to_ja','No. 1 in market share.','市場シェア第1位。','')
+    )
+    $detected=$clean=$oldDetected=$oldClean=0
+    foreach($row in $corpus){
+        $id,$dir,$source,$target,$expected=$row
+        $got=@(Get-YakuLogicDropWarnings $source $target $dir) -join ','
+        Assert-Phase ($got -ceq $expected) "$id expected=$expected got=$got"
+        if($dir -eq 'ja_to_en'){
+            $before=Get-YakuJapaneseLogicCategories $source
+            $after=Get-YakuEnglishLogicCategories $target
+        }else{
+            $before=Get-YakuEnglishLogicCategories $source
+            $after=Get-YakuJapaneseLogicCategories $target
+        }
+        $old=foreach($key in 'negation','condition','comparison','exclusion'){
+            if($before.Contains($key) -and !$after.Contains($key)){$key}
+        }
+        if($expected){$detected++;if(($old -join ',') -ceq $expected){$oldDetected++}}
+        else{$clean++;if(!$old){$oldClean++}}
+    }
+    Assert-Phase ($detected -eq 20 -and $clean -eq 32) 'corpus size'
+    $source=($corpus[23][2]+$corpus[24][2])*60
+    $target=($corpus[23][3]+$corpus[24][3])*60
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    for($i=0;$i -lt 20;$i++){$null=Get-YakuLogicDropWarnings $source $target ja_to_en}
+    $ms=$timer.Elapsed.TotalMilliseconds/20
+    Write-Host "LogicCorpus detected=$detected/20 clean=$clean/32 shared=$oldDetected/20,$oldClean/32 chars=$($source.Length) meanMs=$ms"
+    Assert-Phase ($ms -lt 50) 'logic comparison budget'
+}
+Invoke-Case Text 'NumberCorpus' {
+    . $loadText
+    . "$app\src\Audit.ps1"
+    foreach($row in @(
+        @('売上は15%増加した','Sales increased','placeholder'),
+        @('売上は15%増加した','Sales increased #% #%','placeholder'),
+        @('利益は▲3%','Profit #%','sign'),
+        @('成長率は5%','Growth #','percent'),
+        @('売上は15%増加した','Sales increased #%','')
+    )){
+        $item=New-YakuMaskedItem 1 $row[0] ja_to_en oku body
+        $token=[regex]::Match($item.Masked,'⟦#[A-Z]{3}⟧').Value
+        $audit=Test-YakuTranslationAudit $item.Masked ($row[1].Replace('#',$token))
+        if($row[2]){Assert-Phase (!$audit.Ok -and $row[2] -in $audit.Issues.Code) "numeric $($row[2])"}
+        else{Assert-Phase $audit.Ok 'clean number'}
+    }
+}
 Invoke-Case Text 'GlossaryPrompt' {
     . $loadText
     . "$app\src\Audit.ps1"

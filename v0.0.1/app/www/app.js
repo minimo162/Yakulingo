@@ -118,13 +118,9 @@ mobile.addEventListener('change',()=>drawer(false));
 drawer(false);
 function options() {
     byId('style').hidden = direction.value === 'en_to_ja';
-    byId('backLabel').hidden = view !== 0;
     byId('options').hidden = view > 3;
 }
 direction.onchange=()=>{options();refreshNotices();};
-function syncReview(){
-    byId('review').hidden=view!==0 || !byId('backText').textContent;
-}
 const intro=byId('onboarding');
 let onboardingPending=false;
 async function finishOnboarding(){
@@ -166,6 +162,47 @@ const ocrConfirm=byId('ocrConfirm');
 const fileInput=byId('file'),download=byId('download'),convert=byId('convert');
 const filePrompt=byId('fileName').textContent;
 let textRun,fileRun,fileSaved=false,leaving=false;
+let glossaryRev=0,backBusy=false,backWait='',backStarted=0;
+function reviewCurrent(){
+    return Boolean(textRun) && source.value===textRun.text && textRun.glossary===glossaryRev &&
+        !conditionNotice(textRun,translationOptions());
+}
+function reviewState(){
+    if(!textRun || (!textRun.reviewId && !textRun.back))return null;
+    if(backBusy)return 'checking';
+    if(!reviewCurrent())return 'idle';
+    if(textRun.back)return textRun.back.issues.length?'diff':'ok';
+    return textRun.backFailed?'failed':'idle';
+}
+const reviewLabels={idle:'戻し訳：未実施',checking:'戻し訳：確認中…',diff:'戻し訳：差異あり',ok:'戻し訳：確認済み',failed:'戻し訳：失敗'};
+const issueLabels={numbers:'数値',negation:'否定',condition:'条件',comparison:'比較',exclusion:'除外'};
+function syncReview(){
+    const state=reviewState(),toggle=byId('backCheck'),badge=byId('backState'),panel=byId('review'),note=byId('backStatus');
+    const shown=view===0 && state!==null;
+    toggle.hidden=badge.hidden=!shown;
+    const done=state==='diff' || state==='ok';
+    const open=shown && (state==='checking' || state==='failed' || (done && textRun.open));
+    panel.hidden=!open;
+    if(!shown){
+        byId('backText').textContent='';
+        note.replaceChildren();
+        toggle.setAttribute('aria-expanded','false');
+        return;
+    }
+    badge.dataset.state=state;
+    badge.textContent=reviewLabels[state];
+    toggle.textContent=state==='checking'?'確認中…':done?(open?'戻し訳を閉じる':'戻し訳を表示'):state==='failed'?'戻し訳を再試行':'戻し訳で確認';
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.setAttribute('aria-disabled',String(state==='checking'));
+    toggle.disabled=(busy && !backBusy) || (!done && state!=='checking' && !reviewCurrent());
+    toggle.classList.toggle('attention',(state==='idle' || state==='failed') && reviewCurrent() && textRun.logic.length>0);
+    byId('backText').textContent=done?textRun.back.text:'';
+    if(state==='checking')notifyAt(note,backWait+'（'+Math.floor((performance.now()-backStarted)/1000)+' 秒）','info');
+    else if(state==='diff')notifyAt(note,'原文と戻し訳で'+textRun.back.issues.map(code=>issueLabels[code]).join('・')+'が一致しません。原文と照合してください。','warn');
+    else if(state==='ok')notifyAt(note,'原文と戻し訳で、数値・否定・条件・比較・除外は一致しました。','info');
+    else if(state==='failed')showFailure(textRun.backFailed,note);
+    else notifyAt(note,'','info');
+}
 const modes=[
     {dirty:()=>Boolean(result.value),reset:()=>{source.value='';clearResult();source.focus();}},
     {dirty:()=>Boolean(download.href)&&!fileSaved,reset:()=>{
@@ -189,13 +226,18 @@ function refreshNotices(){
     const current=translationOptions();
     const messages=[conditionNotice(textRun,current)];
     if(textRun){
-        if(textRun.unverified)messages.push('戻し訳は未確認です。数値や否定条件を原文と照合してください。');
-        if(textRun.warning)messages.push('戻し訳に違いがあります。数値や否定条件を原文と照合してください。');
+        const state=reviewState();
+        if(state==='diff')messages.push('戻し訳に違いがあります。数値や否定条件を原文と照合してください。');
+        else if(state && state!=='ok' && reviewCurrent() && textRun.logic.length){
+            messages.push('原文の'+textRun.logic.map(code=>issueLabels[code]).join('・')+'にあたる表現が訳文に見当たりません。戻し訳で確認してください。');
+        }
         if(source.value!==textRun.text)messages.push('原文が変更されました（未反映）。');
+        if(textRun.glossary!==glossaryRev)messages.push('用語集が変更されました（未反映）。');
     }
     byId('textNotice').textContent=messages.filter(Boolean).join('\n');
     byId('fileNotice').textContent=conditionNotice(fileRun,current);
     byId('pdfPanel').dispatchEvent(new Event('conditions'));
+    syncReview();
 }
 function updateSource(){
     byId('count').textContent=source.value.length+' 文字';
@@ -205,8 +247,6 @@ function clearResult(){
     textRun=null;
     result.value='';
     byId('copy').disabled=true;
-    byId('backText').textContent='';
-    byId('review').open=false;
     syncReview();
     updateSource();
     report('');
@@ -276,9 +316,11 @@ document.addEventListener('keydown',event=>{
 });
 function setBusy(value){
     busy=value;
-    for(const input of [...buttons,source,direction,unitMode,byId('back'),byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert'),byId('firstSignin'),byId('dismissIntro')]) input.disabled=value;
+    for(const input of [...buttons,source,direction,unitMode,byId('style'),byId('file'),byId('new'),byId('translate'),byId('convert'),byId('firstSignin'),byId('dismissIntro')]) input.disabled=value;
+    syncReview();
 }
 const failureGuide=new Map([
+    ['review_expired','戻し訳の対象が見つかりません。翻訳し直してから確認してください。'],
     ['security_check','セキュリティ確認が必要です。Copilot の画面で確認を済ませて再試行してください。'],
     ['service_busy','Copilot が混雑しています。少し待ってから再試行してください。'],
     ['limit_reached','Copilot の利用上限に達しました。利用枠が回復してから再試行してください。'],
@@ -362,12 +404,12 @@ function waitLabel({step,progress}){
 byId('translate').onclick=async()=>{
     if(busy || dialog.open)return;
     if(!source.value.trim()){report('原文が空です。翻訳する文章を入力してください。','warn');source.focus();return;}
-    const body={...translationOptions(),text:source.value,back_check:byId('back').checked};
+    const body={...translationOptions(),text:source.value,back_check:false,review:true},glossary=glossaryRev;
     processing(byId('translate'),true);
     report('');
     const wait=byId('resultWait'),copy=byId('copy'),previousDisabled=copy.disabled;
     const started=performance.now();
-    let label=waitLabel({}),previewed=false;
+    let label=waitLabel({});
     const render=()=>{
         const seconds=Math.floor((performance.now()-started)/1000);
         wait.textContent=label+'（'+seconds+' 秒）';
@@ -381,36 +423,49 @@ byId('translate').onclick=async()=>{
         const data=await runJob('text',body,byId('textCancel'),answer=>{
             label=waitLabel(answer);
             render();
-            if(!answer.preview || previewed)return;
-            previewed=true;
-            result.value=answer.preview.displayText;
-            result.classList.remove('waiting');
-            textRun=null;
-            byId('backText').textContent='';
-            byId('review').open=false;
-            syncReview();
-            refreshNotices();
         });
         if(leaving)return;
-        textRun={...body,warning:data.backCheck.issues.length>0};
+        textRun={text:body.text,direction:body.direction,style:body.style,unitMode:body.unitMode,glossary,
+            reviewId:data.reviewId||null,logic:data.logicCheck.issues,back:null,backFailed:null,open:false};
         result.value=data.displayText;
-        byId('copy').disabled=false;
-        byId('backText').textContent=data.backCheck.text;
-        byId('review').open=textRun.warning;
-        syncReview();
+        copy.disabled=false;
         updateSource();
     }catch(error){
-        copy.disabled=previewed?false:previousDisabled;
-        if(previewed){
-            textRun={...body,warning:false,unverified:true};
-            refreshNotices();
-        }
+        copy.disabled=previousDisabled;
         showFailure(error);
     }finally{
         clearInterval(timer);
         wait.hidden=true;
         result.classList.remove('waiting');
         processing(byId('translate'),false);
+        void refreshBridge();
+    }
+};
+byId('backCheck').onclick=async()=>{
+    if(dialog.open || !textRun)return;
+    const state=reviewState();
+    if(state==='diff' || state==='ok'){textRun.open=!textRun.open;syncReview();return;}
+    if(busy || state==='checking' || !reviewCurrent())return;
+    const run=textRun;
+    run.backFailed=null;
+    backBusy=true;backWait=waitLabel({});backStarted=performance.now();
+    setBusy(true);
+    report('');
+    syncReview();
+    const timer=setInterval(syncReview,1000);
+    try{
+        const data=await runJob('backcheck',{id:run.reviewId},byId('backCancel'),answer=>{backWait=waitLabel(answer);syncReview();});
+        if(leaving)return;
+        run.back=data.backCheck;
+        run.open=true;
+    }catch(error){
+        if(error.message==='cancelled')report('戻し訳の確認をキャンセルしました。','warn');
+        else run.backFailed=error;
+    }finally{
+        clearInterval(timer);
+        backBusy=false;
+        setBusy(false);
+        refreshNotices();
         void refreshBridge();
     }
 };
@@ -532,7 +587,7 @@ async function loadTerms(body,method){
             }
             byId('terms').append(row);
         }
-        if(body) editTerm(null);
+        if(body){editTerm(null);glossaryRev++;refreshNotices();}
         notifyAt(byId('termStatus'),'','info');
     }catch(error){
         let message='用語集を更新できません。保存先の権限を確認してください。';

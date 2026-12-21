@@ -152,6 +152,7 @@ function Merge-YakuSettings($Settings,$Changes,[switch]$Recover){
 }
 function Invoke-YakuUiHost($Server,$Context,$Edge){
     $job=$null
+    $review=$null
     $completed=$null
     $checked=$null
     $checkJob=$null
@@ -178,6 +179,10 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
         }
         if($job -and $job.task.IsCompleted){
             $result=Complete-YakuWorker $job
+            if($job.state.ContainsKey('reviewContext')){
+                $review=if($job.state.reviewContext -and $result.status -eq 'succeeded'){@{id=$job.state.id;context=$job.state.reviewContext}}
+                $job.state.Remove('reviewContext')
+            }
             if($job.socket){
                 try{Send-YakuJson $job.socket $result}
                 catch [IO.IOException]{Write-Warning '応答先が閉じられました。'}
@@ -282,12 +287,20 @@ function Invoke-YakuUiHost($Server,$Context,$Edge){
             }elseif($method -eq 'POST' -and $path -eq '/api/signin'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
                 $job=Start-YakuWorker $body $Context signin $socket $bridge
+            }elseif($method -eq 'POST' -and $path -eq '/api/jobs/backcheck'){
+                if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
+                if($body -isnot [pscustomobject] -or $body.id -isnot [string] -or $body.id -cnotmatch '\A[a-f0-9]{32}\z'){throw 'invalid_input'}
+                if(!$review -or $review.id -cne $body.id){Send-YakuJson $socket @{code='review_expired'} 409;continue}
+                $job=Start-YakuWorker $review.context $Context backcheck $null $bridge
+                $completed=$null
+                Send-YakuJson $socket @{id=$job.state.id}
             }elseif($method -eq 'POST' -and $path -in '/api/jobs/text','/api/jobs/file','/api/jobs/pdf','/api/jobs/ocr'){
                 if($job -or $capture){Send-YakuJson $socket @{code='busy'} 409;continue}
                 if($path -ne '/api/jobs/ocr' -and ($body.direction -notin 'ja_to_en','en_to_ja' -or $body.unitMode -notin 'oku','bn')){throw 'invalid_options'}
                 $kind=if($path -eq '/api/jobs/text'){
                     if($body.text -isnot [string] -or !$body.text.Trim() -or $body.style -isnot [string] -or
-                        $body.style -notin 'full','brief' -or $body.back_check -isnot [bool]){throw 'invalid_input'}
+                        $body.style -notin 'full','brief' -or $body.back_check -isnot [bool] -or
+                        ($body.PSObject.Properties['review'] -and ($body.review -isnot [bool] -or ($body.review -and $body.back_check)))){throw 'invalid_input'}
                     'text'
                 }elseif($path -eq '/api/jobs/pdf'){
                     Assert-YakuPdfJob $body

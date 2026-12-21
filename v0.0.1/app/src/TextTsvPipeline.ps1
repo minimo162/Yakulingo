@@ -65,13 +65,26 @@ function Get-YakuBackIssues($Source,$Back,$Direction){
         if($before.Contains($category) -ne $after.Contains($category)){$category}
     }
 }
+function Invoke-YakuBackCheck($Client,$Context){
+    # $Context: @{masked;translated;map;direction}。訳文はマスク済みのまま送り、復元は戻り値だけに行う。
+    $id=[guid]::NewGuid().ToString('N')
+    $language=if($Context.direction -eq 'ja_to_en'){'Japanese'}else{'English'}
+    Assert-YakuNumericMaskClean $Context.translated 'back_check'
+    $prompt=(Get-YakuPromptTemplate back_check).Replace('{{LANGUAGE}}',$language).Replace('{{REQUEST_ID}}',$id).Replace('{{TEXT}}',$Context.translated)
+    Set-YakuClientNote $Client Step back_check
+    $back=Read-YakuTranslation (Invoke-YakuTranslatorTurn $Client $prompt $id)
+    @{text=(Restore-YakuNumericMask $back $Context.map);issues=@(Get-YakuBackIssues $Context.masked $back $Context.direction)}
+}
+
 function Invoke-YakuTextTranslation {
     param($Client,[string]$Text,[ValidateSet('ja_to_en','en_to_ja')]$Direction,
         [ValidateSet('oku','bn')]$UnitMode='oku',[ValidateSet('full','brief')]$Style='full',
-        [bool]$BackCheck=$false,[switch]$AuditFile,[string[]]$StyleIds=@())
+        [bool]$BackCheck=$false,[switch]$AuditFile,[string[]]$StyleIds=@(),[switch]$Review)
     if(!$Text.Trim()){throw 'empty_input'}
     if(!$AuditFile -and (Test-YakuPassthroughCell $Text $Direction)){
-        return @{displayText=$Text;backCheck=@{text=$(if($BackCheck){$Text}else{''});issues=@()}}
+        $result=@{displayText=$Text;backCheck=@{text=$(if($BackCheck){$Text}else{''});issues=@()}}
+        if($Review){$result.logicCheck=@{issues=@()}}
+        return $result
     }
     $item=New-YakuMaskedItem -Id 1 -Text $Text -Direction $Direction -UnitMode $UnitMode -Role (Get-YakuTextRole $Text) -StyleIds $StyleIds
     $translated=Invoke-YakuSingleTranslation $Client $item $Direction $UnitMode
@@ -79,23 +92,22 @@ function Invoke-YakuTextTranslation {
     if($AuditFile){
         Invoke-YakuAuditBatch $Client @(@{Id=1;Masked=$item.Masked;Translation=$translated})
     }
-    $issues=@()
-    $back=''
+    $context=@{masked=$item.Masked;translated=$translated;map=$item.Map;direction=$Direction}
+    $check=@{text='';issues=@()}
     if($BackCheck){
-        $id=[guid]::NewGuid().ToString('N')
-        $reverse=if($Direction -eq 'ja_to_en'){'en_to_ja'}else{'ja_to_en'}
-        $language=if($reverse -eq 'en_to_ja'){'Japanese'}else{'English'}
         Assert-YakuNumericMaskClean $translated 'back_check'
-        $prompt=(Get-YakuPromptTemplate back_check).Replace('{{LANGUAGE}}',$language).Replace('{{REQUEST_ID}}',$id).Replace('{{TEXT}}',$translated)
         Set-YakuClientNote $Client Step back_check
         if(!$AuditFile){
             Set-YakuClientNote $Client Preview @{displayText=(Complete-YakuTranslatedText $translated $item.Map $Direction)}
         }
-        $back=Read-YakuTranslation (Invoke-YakuTranslatorTurn $Client $prompt $id)
-        $issues=@(Get-YakuBackIssues $item.Masked $back $Direction)
-        $back=Restore-YakuNumericMask $back $item.Map
+        $check=Invoke-YakuBackCheck $Client $context
     }
-    @{displayText=(Complete-YakuTranslatedText $translated $item.Map $Direction);backCheck=@{text=$back;issues=$issues}}
+    $result=@{displayText=(Complete-YakuTranslatedText $translated $item.Map $Direction);backCheck=$check}
+    if($Review){
+        $result.logicCheck=@{issues=@(Get-YakuLogicDropWarnings $item.Masked $translated $Direction)}
+        $result.reviewContext=$context
+    }
+    $result
 }
 
 function Invoke-YakuSingleTranslation($Client,$Item,$Direction,$UnitMode){

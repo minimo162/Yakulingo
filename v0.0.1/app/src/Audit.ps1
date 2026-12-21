@@ -33,6 +33,64 @@ function Get-YakuJapaneseLogicCategories {
     return ,$cats
 }
 
+function Get-YakuLogicDropWarnings {
+    # 原文にある否定・条件・比較・除外が訳文から落ちていないかを、戻し訳なしで直接比べる（0 ターン）。
+    param([AllowNull()][string]$Source,[AllowNull()][string]$Translation,[ValidateSet('ja_to_en','en_to_ja')][string]$Direction)
+    $sets=@{
+    ja_to_en=@{
+        Ignore='なければな(?:らない|りません)|なくてはな(?:らない|りません)|ねばならない|かもしれ(?:ない|ません)|に違いない|少ない|欠かせ(?:ない|ません)|やむを得(?:ない|ず)|せざるを得(?:ない|ません)|申し訳(?:ない|ありません|ございません)|すみません|可能な限り|(?:できる|出来る)限り|必ず|まず|とりあえず|相変わらず|絶えず|少なからず|のみならず|に(?:かか|関)わらず|を問わず'
+        Rules=[ordered]@{
+            negation=@{
+                Source='ない|ません|なかっ|せず|ず(?:に|、|。|$)|不可|未達|未定|未実施|未了|未完了|非該当'
+                Target="(?<![a-z])(?:not|no|non|never|without|cannot|neither|nor|none|nothing|unable|fail(?:s|ed|ing|ure)?|lack(?:s|ed|ing)?|miss(?:es|ed|ing)?|short(?:fall)?|pending|absent|absence|prohibit(?:s|ed)?|tbd|to be determined)(?![a-z])|n't|(?<![a-z])un(?!der|til|it|ion|ique|iver|iform)[a-z]{3,}|(?<![a-z])(?:in|im|ir|il|dis)(?:sufficient|adequate|complete|eligible|valid|accurate|applicable|possible|regular|legal|approved|allowed|continued|qualified)"
+            }
+            condition=@{
+                Source='場合|限り|但し|ただし|ならば|であれば|なければ|のみ|に限る'
+                Target='(?<![a-z])(?:if|unless|only|provided|providing|subject to|when|whenever|where|in case|in the event|as long as|so long as|except|however|but|contingent|conditional|conditions?|assuming|otherwise|solely|exclusively|limited to|once|should|until|upon|to the extent)(?![a-z])'
+            }
+            comparison=@{
+                Source='[#\d０-９][^、。\n]{0,8}?(?:以上|以下|未満|超)|超え|超過|上回|下回|半数以上|一定以上'
+                Target='(?<![a-z])(?:less|more|fewer|greater|higher|lower|over|under|below|above|least|most|up to|exceed(?:s|ed|ing)?|minimum|maximum|min|max|within|beyond|than|surpass(?:es|ed|ing)?|outperform(?:s|ed|ing)?|underperform(?:s|ed|ing)?|majority)(?![a-z])|[<>≤≥≦≧]|#\+'
+            }
+            exclusion=@{
+                Source='除く|除き|除い|以外|除外|対象外'
+                Target='(?<![a-z])(?:excl\.?|ex-|exclud(?:e|es|ed|ing)|except|other than|aside from|apart from|outside|without|net of|but not|save for|not includ(?:e|ed|ing))(?![a-z])'
+            }
+        }
+    }
+    en_to_ja=@{
+        Ignore=''
+        Rules=[ordered]@{
+            negation=@{
+                Source="(?<![a-z])(?:not|never|cannot|without|neither|nor|none)(?![a-z])|n't|(?<![a-z])no(?![a-z.])"
+                Target='ない|なく|なし|無|ません|なかっ|ず|ぬ|未|非|不|否|禁|欠|外|ゼロ|までに|以内'
+            }
+            condition=@{
+                Source='(?<![a-z])(?:if|unless|only|provided that|subject to|in case|in the event|as long as)(?![a-z])'
+                Target='場合|限|但し|ただし|なら|れば|たら|条件|のみ|だけ|しか|とき|時|際|前提|次第|応じ|もし'
+            }
+            comparison=@{
+                Source='(?<![a-z])(?:less than|more than|fewer than|greater than|higher than|lower than|at least|at most|up to|or more|or less|or above|or below|exceed(?:s|ed|ing)?|below|above)(?![a-z])|(?<![a-z])(?:over|under)\s+[#\d$¥€£]'
+                Target='以上|以下|未満|超|上回|下回|より|最大|最小|最低|最高|上限|下限|まで|満た|少なくとも|以内|上記|下記|前述|後述|高|低|多|少'
+            }
+            exclusion=@{
+                Source='(?<![a-z])(?:excl\.?|exclud(?:e|es|ed|ing)|except|other than|aside from|apart from)(?![a-z])'
+                Target='除|以外|外|別|ほか|他|含ま|含め'
+            }
+        }
+    }
+}
+    $set=$sets[$Direction]
+    $texts=foreach($value in $Source,$Translation){
+        ([regex]::Replace([string]$value,'⟪/?s\d+⟫','') -replace '⟦#[A-Z]{3}⟧','#').ToLowerInvariant()
+    }
+    if($set.Ignore){$texts[0]=[regex]::Replace($texts[0],$set.Ignore,'')}
+    foreach($category in $set.Rules.Keys){
+        $rule=$set.Rules[$category]
+        if([regex]::IsMatch($texts[0],$rule.Source) -and ![regex]::IsMatch($texts[1],$rule.Target)){$category}
+    }
+}
+
 function Get-YakuSignProfile {
     # 伏せ字ごとの符号：負（括弧/▲/△/マイナス）・正（+）・%。
     param([AllowNull()][string]$Text)

@@ -111,19 +111,37 @@
         const create=URL.createObjectURL;
         const cancellations=[],requests=[];
         const revoke=URL.revokeObjectURL,revoked=new Set();
-        let signedIn=false,copied,injectWarning=false;
+        let signedIn=false,copied,injectLogic=false,backMode='pass',backCount=0,backRoute='',cancelled=false;
+        const fakeRoute='/api/jobs/'+'0'.repeat(32);
         window.fetch=async(path,options)=>{
             if(path==='/api/signin'){
                 signedIn=options.method==='POST';
                 return Response.json({status:'signed_in'});
             }
             if(path==='/api/jobs/text')requests.push(JSON.parse(options.body));
+            if(path==='/api/jobs/backcheck'){
+                backCount++;
+                if(['hold','fail','signin'].includes(backMode)){
+                    cancelled=false;
+                    return Response.json({id:fakeRoute.split('/').pop()});
+                }
+                const start=await send(path,options);
+                backRoute='/api/jobs/'+(await start.clone().json()).id;
+                return start;
+            }
+            if(path===fakeRoute+'/cancel'){cancelled=true;return Response.json({});}
+            if(path===fakeRoute){
+                if(backMode==='hold' && !cancelled)return Response.json({status:'running',step:'back_check'});
+                const code=cancelled?'cancelled':backMode==='signin'?'signin_required':'timeout';
+                return Response.json({status:code,code});
+            }
             if(path.endsWith('/cancel'))cancellations.push(path);
             const response=await send(path,options);
             if(/^\/api\/jobs\/[a-f0-9]{32}$/.test(path)){
                 const data=await response.clone().json();
                 if(data.status==='cancelled')cancellations.push(data.status);
-                if(injectWarning && data.status==='succeeded'){
+                if(injectLogic && data.logicCheck)return Response.json({...data,logicCheck:{issues:['negation']}});
+                if(path===backRoute && backMode==='warn' && data.status==='succeeded'){
                     return Response.json({...data,backCheck:{text:'売上 13%',issues:['numbers']}});
                 }
             }
@@ -159,41 +177,85 @@
             await wait(()=>!busy,'text cancelled');
             check(byId('resultWait').hidden && !result.classList.contains('waiting'),'wait cleared');
             check(cancellations.length===2 && cancellations[1]==='cancelled' && /キャンセル/.test(status.innerText),'cancel terminal');
-            injectWarning=true;
             edit('売上 12%');
-            byId('back').checked=true;
             source.focus();
             source.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
             check(requests.length===2,'Ctrl+Enter requests '+requests.length+' focus='+document.activeElement.id);
             await wait(()=>!busy,'Ctrl+Enter');
             check(requests[1].unitMode==='oku' && requests[1].text===source.value,'text request');
             const notice=byId('textNotice'),review=byId('review');
-            const warning=notice.innerText,translation=result.value;
-            check(notice.checkVisibility() && /戻し訳/.test(warning) && translation.includes('12%'),'warning');
-            check(review.open && review.querySelector('summary').offsetHeight>=44,'review expanded');
+            const toggle=byId('backCheck'),badge=byId('backState'),backText=byId('backText'),note=byId('backStatus');
+            const translation=result.value;
+            const expanded=()=>toggle.getAttribute('aria-expanded')==='true';
+            const state=name=>badge.checkVisibility() && badge.innerText.includes(name);
+            check(requests[1].back_check===false && requests[1].review===true && !backCount,'on demand request');
+            check(translation.includes('12%') && !byId('copy').disabled && !/戻し訳/.test(notice.innerText),'translation ready');
+            check(state('未実施') && toggle.checkVisibility() && toggle.innerText==='戻し訳で確認' &&
+                toggle.getAttribute('aria-expanded')==='false' && toggle.offsetHeight>=44 && review.hidden,'review idle');
+            check(page.scrollWidth<=innerWidth,'review overflow');
             Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>{copied=value;}}});
             const copy=byId('copy'),label=copy.innerText,previous=status.textContent;
             copy.click();
             await wait(()=>copy.innerText.trim()==='コピーしました','copy feedback');
             check(copied===translation && status.textContent===previous,'clipboard content');
             await wait(()=>copy.innerText===label,'copy restored');
+            backMode='hold';
+            toggle.focus();
+            toggle.click();
+            await wait(()=>!byId('backCancel').hidden && !byId('backCancel').disabled,'back cancel ready');
+            check(state('確認中') && toggle.getAttribute('aria-disabled')==='true' && document.activeElement===toggle &&
+                review.checkVisibility() && !copy.disabled && byId('translate').disabled,'checking focus');
+            byId('backCancel').click();
+            await wait(()=>!busy,'back cancelled');
+            check(state('未実施') && /キャンセル/.test(status.innerText) && review.hidden,'back cancelled state');
+            backMode='fail';
+            await toggle.onclick();
+            check(state('失敗') && toggle.innerText==='戻し訳を再試行' && review.checkVisibility() &&
+                note.innerText.split('。').length>=3 && !copy.disabled,'back retry');
+            backMode='signin';
+            await toggle.onclick();
+            check(state('失敗') && note.querySelector('button')?.checkVisibility() &&
+                note.querySelector('button').innerText==='サインイン' && !copy.disabled,'back signin');
+            backMode='warn';
+            await toggle.onclick();
+            const warning=notice.innerText;
+            const cached=()=>state('差異あり') && review.checkVisibility() && expanded() &&
+                backText.innerText==='売上 13%' && notice.innerText===warning && backCount===4;
+            check(cached() && /戻し訳/.test(warning),'back difference');
+            toggle.click();
+            check(review.hidden && !expanded() && backCount===4,'collapse');
+            toggle.click();
+            check(cached(),'reopen');
             press('2');
+            check(review.hidden && toggle.hidden,'file review hidden');
             press('1');
-            check(notice.checkVisibility() && notice.innerText===warning,'warning after return');
+            check(cached(),'warning after return');
             for(const [control,value] of [[byId('style'),'brief'],[direction,'en_to_ja'],[byId('unitMode'),'bn']]){
                 const old=control.value;
                 change(control,value);
-                check(/条件/.test(notice.innerText) && /戻し訳/.test(notice.innerText),'changed '+control.id);
+                check(/条件/.test(notice.innerText) && state('未実施') && toggle.disabled && !backText.textContent,'changed '+control.id);
                 change(control,old);
-                check(notice.innerText===warning,'restored '+control.id);
+                check(cached(),'restored '+control.id);
             }
             edit('売上 12%増');
-            check(result.value===translation && byId('backText').innerText==='売上 13%' &&
+            check(result.value===translation && state('未実施') && toggle.disabled &&
                 /未反映/.test(notice.innerText) && parseInt(byId('count').innerText)===source.value.length,'stale text');
-            injectWarning=false;
+            edit('売上 12%');
+            injectLogic=true;
+            await byId('translate').onclick();
+            injectLogic=false;
+            check(/否定/.test(notice.innerText) && toggle.classList.contains('attention'),'logic attention');
+            backMode='pass';
+            await toggle.onclick();
+            check(state('確認済み') && !notice.textContent && !toggle.classList.contains('attention'),'logic resolved');
+            const term={source:'合成語',target:'First'};
+            await loadTerms(term,'POST');
+            try{
+                check(state('未実施') && toggle.disabled && /用語集/.test(notice.innerText),'glossary invalidation');
+            }finally{await loadTerms(term,'DELETE');}
             edit('Sales');
             await byId('translate').onclick();
-            check(result.value==='Sales' && !/未反映|戻し訳/.test(notice.innerText),'refresh result');
+            check(result.value==='Sales' && badge.hidden && toggle.hidden && review.hidden && !/未反映|戻し訳/.test(notice.innerText),'refresh result');
             press('2');
             change(byId('unitMode'),'bn');
             await pendingSettings;
@@ -383,7 +445,7 @@
             'cdp_disconnected','model_unavailable','upload_failed','truncated','translation_audit','invalid_item_ids',
             'pass2_issues','signin_required','cancelled','invalid_ocr_output','update_disabled','refused','incomplete',
             'cdp_error','chat_not_ready','profile_in_use','edge_missing','input_failed','send_failed','shorten_logic',
-            'shorten_audit','numeric_mask_leak']){
+            'shorten_audit','numeric_mask_leak','review_expired']){
             showFailure(new Error(code));
             const message=status.innerText.trim();
             check(status.checkVisibility() && /。.+。/.test(message) && !guides.has(message),'guidance '+code);
@@ -477,17 +539,14 @@
         check(saved.theme==='dark' && saved.preset==='iris' && saved.motion==='off' && saved.sidebar==='wide','settings saved');
         check(!JSON.stringify(saved).includes('合成テスト'),'stored input');
         page.dataset.observed='FAIL passthrough incomplete';
-        for(const enabled of [true,false]){
-            input.value='Sales';
-            byId('back').checked=enabled;
-            await byId('translate').onclick();
-            check(result.value==='Sales' && byId('backText').textContent===(enabled?'Sales':''),'passthrough response');
-            check(byId('review').hidden===!enabled,'review immediately');
-            press('2');
-            check(!sections[1].hidden && byId('review').hidden,'review hidden in files');
-            press('1');
-            check(!sections[0].hidden && byId('review').hidden===!enabled,'review after return');
-        }
+        input.value='Sales';
+        await byId('translate').onclick();
+        const noReview=()=>['review','backState','backCheck'].every(id=>byId(id).hidden);
+        check(result.value==='Sales' && noReview(),'passthrough response');
+        press('2');
+        check(!sections[1].hidden && noReview(),'review hidden in files');
+        press('1');
+        check(!sections[0].hidden && noReview(),'review after return');
         for(const [index,key] of ['1','2','3','4',','].entries()){
             press(key);
             check(buttons[index].title.includes('Ctrl+'+key),'key hint '+key);
@@ -530,7 +589,7 @@
             check(/。.+。$/.test(update.textContent) && !messages.has(update.textContent),'update message '+code);
             messages.add(update.textContent);
         }
-        page.dataset.observed='PASS '+innerWidth+' startupUpdates='+probeRequests.length+' guides='+(guides.size-1)+' viewport='+layout+' height='+height+' fonts=woff2/ttf lines='+lines.join(' ')+' bottom='+bottom+' drawer='+observations.join(',')+' review=on/off+return cancel=cancelled warning=12/13 CSV=1.5bn,00123 errors='+messages.size+' ratios='+samples.join(' ');
+        page.dataset.observed='PASS '+innerWidth+' startupUpdates='+probeRequests.length+' guides='+(guides.size-1)+' viewport='+layout+' height='+height+' fonts=woff2/ttf lines='+lines.join(' ')+' bottom='+bottom+' drawer='+observations.join(',')+' review=idle/cancel/failed/diff/cached/stale/passthrough cancel=cancelled warning=12/13 CSV=1.5bn,00123 errors='+messages.size+' ratios='+samples.join(' ');
     }catch(error){page.dataset.observed='FAIL '+error.message;}
     finally{active=false;await pending;}
 });

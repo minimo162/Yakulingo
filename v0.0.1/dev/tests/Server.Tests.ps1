@@ -98,6 +98,11 @@ Invoke-Case Server 'TextValidation' {
             $bad[$entry.Key]=$entry.Value
             Assert-Phase ((Send-TestHttp /api/jobs/text POST $bad $headers).status -eq 400) "text validation $($entry.Key)"
         }
+        $query.review='true'
+        Assert-Phase ((Send-TestHttp /api/jobs/text POST $query $headers).status -eq 400) 'review type'
+        $query.review=$true
+        $query.back_check=$true
+        Assert-Phase ((Send-TestHttp /api/jobs/text POST $query $headers).status -eq 400) 'conflicting checks'
     }
 }
 Invoke-Case Server 'InitialTheme' {
@@ -357,6 +362,75 @@ Invoke-Case Server 'TextPreview' {
             $done=Wait-TestTranslationJob $route succeeded
             Assert-Phase ($done.displayText -ceq $tick.preview.displayText) 'preview mismatch'
             if(!$cancel){[IO.File]::Move("$env:TEMP\release","$env:TEMP\released")}
+        }
+    }
+}
+Invoke-Case Server 'BackCheckOnDemand' {
+    $env:YAKU_TEXT_SCENARIO='back-delay'
+    Invoke-TestHost "$dev\tests\Start-TestHost.ps1" -TestApp $app -Check {
+        function Start-TestBackJob($ReviewId){
+            $response=Send-TestHttp /api/jobs/backcheck POST @{id=$ReviewId} $headers
+            Assert-Phase ($response.status -eq 200) "back HTTP $($response.status)"
+            $jobId=($response.body|ConvertFrom-Json).id
+            Assert-Phase ($jobId -cmatch '^[a-f0-9]{32}$' -and $jobId -ne $ReviewId) 'back job id'
+            "/api/jobs/$jobId"
+        }
+        function Assert-TestExpired($ReviewId){
+            $response=Send-TestHttp /api/jobs/backcheck POST @{id=$ReviewId} $headers
+            Assert-Phase ($response.status -eq 409 -and ($response.body|ConvertFrom-Json).code -eq 'review_expired') 'expired review'
+        }
+        $marker=[guid]::NewGuid().ToString('N')
+        $query=@{text="営業利益は15億円を超えない YAKU-CANARY-$marker";direction='ja_to_en';style='full';unitMode='oku';back_check=$false;review=$true}
+        $route=Start-TestTextJob $query
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do{
+            Start-Sleep -Milliseconds 50
+            $raw=(Send-TestHttp $route GET $null $headers).body
+            $r=$raw|ConvertFrom-Json
+            Assert-Phase ($timer.Elapsed.TotalSeconds -lt 10) 'automatic back turn'
+        }while($r.status -eq 'running')
+        $id=$r.reviewId
+        Assert-Phase ($r.status -eq 'succeeded' -and $route -ceq "/api/jobs/$id" -and $r.displayText -match 'Operating Profit.*not.*15 oku' -and $r.displayText.Contains($marker)) 'review translation'
+        Assert-Phase ($r.backCheck.text -ceq '' -and $r.logicCheck.issues.Count -eq 0) 'initial review'
+        Assert-Phase ($raw -notmatch '⟦#|reviewContext|"map"|"masked"') 'context in JSON'
+        $route=Start-TestBackJob $id
+        $timer.Restart()
+        do{
+            Start-Sleep -Milliseconds 50
+            $tick=(Send-TestHttp $route GET $null $headers).body|ConvertFrom-Json
+            Assert-Phase ($tick.status -eq 'running' -and $timer.Elapsed.TotalSeconds -lt 10) 'back step timeout'
+        }while(!$tick.PSObject.Properties['step'] -or $tick.step -ne 'back_check')
+        Assert-Phase ((Send-TestHttp /api/jobs/text POST $query $headers).status -eq 409) 'busy back'
+        $null=Send-TestHttp "$route/cancel" POST @{} $headers
+        $null=Wait-TestTranslationJob $route cancelled
+        $route=Start-TestBackJob $id
+        [IO.File]::WriteAllText("$env:TEMP\release",'')
+        $check=(Wait-TestTranslationJob $route succeeded).backCheck
+        Assert-Phase ($check.text -match '営業利益' -and $check.text -match '15' -and $check.text -match '超えない' -and !$check.issues.Count) 'retry content'
+        $query.Remove('review')
+        $query.text='売上'
+        $r=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
+        Assert-Phase (!$r.PSObject.Properties['logicCheck'] -and !$r.PSObject.Properties['reviewId']) 'legacy text response'
+        $null=Wait-TestTranslationJob (Start-TestBackJob $id) succeeded
+        foreach($bad in @{id='x'},@{id=123},@{}){
+            Assert-Phase ((Send-TestHttp /api/jobs/backcheck POST $bad $headers).status -eq 400) 'bad review id'
+        }
+        Assert-TestExpired ([guid]::NewGuid().ToString('N'))
+        $query.review=$true
+        $query.text='Sales'
+        $r=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
+        Assert-Phase ($r.PSObject.Properties['reviewId'] -and $null -eq $r.reviewId) 'pass id'
+        Assert-TestExpired $id
+        $query.text='在庫がない場合は出荷しない'
+        $r=Wait-TestTranslationJob (Start-TestTextJob $query) succeeded
+        Assert-Phase (($r.logicCheck.issues -join ',') -ceq 'negation,condition') 'direct issues'
+        $check=(Wait-TestTranslationJob (Start-TestBackJob $r.reviewId) succeeded).backCheck
+        Assert-Phase (($check.issues -join ',') -ceq 'negation,condition') 'back issues'
+        foreach($file in Get-ChildItem $env:YAKULINGO_V0_DATA_ROOT -Recurse -File -Force){
+            $bytes=[IO.File]::ReadAllBytes($file.FullName)
+            foreach($encoding in [Text.Encoding]::UTF8,[Text.Encoding]::Unicode,[Text.Encoding]::BigEndianUnicode){
+                Assert-Phase (($encoding.GetString($bytes) -replace '[\s-]','') -notmatch $marker) 'review persisted'
+            }
         }
     }
 }

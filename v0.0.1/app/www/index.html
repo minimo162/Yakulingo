@@ -33,13 +33,13 @@
 <select id="direction" aria-label="翻訳方向"><option value="ja_to_en">日本語 → 英語</option><option value="en_to_ja">英語 → 日本語</option></select>
 <select id="style" aria-label="訳し方"><option value="full">全文訳</option><option value="brief">簡潔訳</option></select>
 <select id="unitMode" aria-label="金額単位"></select>
-<label id="backLabel"><input type="checkbox" id="back" role="switch" checked>戻し訳</label></div>
+</div>
 <small id="textSend">入力した文章を業務版 M365 Copilot に送信します。</small>
 <section class="editor">
 <div><label for="source">原文</label><textarea id="source" autocomplete="off" spellcheck="false" placeholder="翻訳する文章を入力または貼り付けてください"></textarea>
 <footer><small id="count">0 文字</small><button id="textCancel" hidden>キャンセル</button><button class="primary" id="translate" title="翻訳する (Ctrl+Enter)"><span>翻訳する</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-6-6 6 6-6 6"/></svg></button></footer></div>
 <div><label for="result">訳文</label><p id="resultWait" role="status" hidden></p><textarea readonly id="result" placeholder="翻訳すると、ここに訳文が表示されます"></textarea>
-<footer><button id="copy" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h12v13H8ZM4 16V3h12"/></svg>コピー</button></footer></div>
+<footer><small id="backState" role="status" hidden></small><button id="backCheck" aria-expanded="false" aria-controls="review" hidden>戻し訳で確認</button><button id="copy" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h12v13H8ZM4 16V3h12"/></svg>コピー</button></footer>
 </section>
 <section hidden class="panel">
 <p id="fileNotice" class="notice" role="status"></p>
@@ -114,7 +114,7 @@
 </section>
 <p id="textNotice" class="notice" role="status"></p>
 <p id="status" role="status"></p>
-<details id="review" hidden><summary>戻し訳を確認</summary><p id="backText"></p></details>
+<div id="review" role="region" aria-label="戻し訳" hidden><p id="backStatus" role="status"></p><p id="backText"></p><button id="backCancel" hidden>キャンセル</button></div>
 </div></main>
 <div hidden id="pdfShade"></div>
 <div hidden id="pdfDrawer" role="dialog" aria-modal="true" aria-labelledby="pdfTitle">

@@ -14,11 +14,22 @@ try{
     }
     if($Kind -eq 'ocr'){return Invoke-YakuOcrTranslation $State $client $Body}
     if($Kind -eq 'pdf'){return Invoke-YakuPdfTranslation $State $client $Body}
+    if($Kind -eq 'backcheck'){
+        $check=Invoke-YakuBackCheck $client $Body
+        if($client.Cancel){throw 'cancelled'}
+        return @{status='succeeded';backCheck=$check}
+    }
     $direction=$Body.direction
     $units=$Body.unitMode
     if($Kind -eq 'text'){
-        $result=Invoke-YakuTextTranslation -Client $client -Text $Body.text -Direction $direction -Style $Body.style -UnitMode $units -BackCheck $Body.back_check
+        $keep=[bool]($Body.PSObject.Properties['review'] -and $Body.review)
+        $result=Invoke-YakuTextTranslation -Client $client -Text $Body.text -Direction $direction -Style $Body.style -UnitMode $units -BackCheck $Body.back_check -Review:$keep
         if($client.Cancel){throw 'cancelled'}
+        if($keep){
+            $State.reviewContext=$result['reviewContext']
+            $result.Remove('reviewContext')
+            $result.reviewId=if($State.reviewContext){$State.id}else{$null}
+        }
         $result.status='succeeded'
         return $result
     }

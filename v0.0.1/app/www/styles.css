@@ -73,7 +73,6 @@ h2:first-child{margin-top:0}
 #textSend{margin-bottom:6px}
 .tools{flex-wrap:wrap;gap:10px}
 #options{margin:10px 0 18px}
-#backLabel{margin-left:auto}
 label{min-height:44px;font-weight:600}
 input[type=checkbox]{appearance:none;border-radius:999px;background:var(--muted);width:36px;height:22px;margin:0;padding:3px;cursor:pointer}
 input[type=checkbox]::after{content:"";display:block;border-radius:50%;width:16px;height:16px;background:var(--surface)}
@@ -97,6 +96,18 @@ p{color:var(--muted);margin:12px 0}
 .panel{padding:24px}
 #review,details[open]{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:0 14px}
 #review{margin-top:10px}
+#backState{margin-right:auto}
+#backState:is([data-state=diff],[data-state=failed]){font-weight:700}
+#backState[data-state=diff]{color:var(--status-warn)}
+#backState[data-state=failed]{color:var(--status-bad)}
+#backState[data-state=ok]{color:var(--accent)}
+#backCheck[aria-disabled=true]{opacity:.55;cursor:default}
+#backCheck.attention{border-color:var(--status-warn);color:var(--status-warn);box-shadow:inset 0 0 0 1px var(--status-warn)}
+#review{padding:4px 14px 12px}
+#backStatus:empty,#backText:empty{display:none}
+#backStatus[data-kind=warn]{color:var(--status-warn);font-weight:600}
+#backStatus[data-kind=bad]{color:var(--status-bad);font-weight:600}
+#backText{color:var(--ink);font-size:17px;line-height:1.8;margin:4px 0 8px}
 summary{min-height:44px;line-height:44px;font-weight:600}
 .notice:empty,.panel p[role=status]:empty{display:none}
 .notice:not(:empty){border-inline-start:3px solid;padding:4px 10px;color:var(--status-warn);font-weight:600}
@@ -148,7 +159,6 @@ nav button{position:relative}
  textarea{margin:2px 0 8px;font-size:16px}
  #options{gap:4px}
  #options select{font-size:13px;padding-inline:6px}
- #backLabel{gap:4px;font-size:13px}
 }
 @container(max-width:430px){
  #options select{min-width:0;padding-inline:2px;font-size:12px}
