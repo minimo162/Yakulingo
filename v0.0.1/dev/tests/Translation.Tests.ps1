@@ -100,6 +100,7 @@ Invoke-Case Text 'LogicCorpus' {
      @('M18','en_to_ja','Orders of at least 100 units qualify for the discount.','100個の注文が割引の対象です。','comparison'),
      @('M19','en_to_ja','All figures exclude one-time items.','すべての数値は一時的な項目を含みます。','exclusion'),
      @('M20','ja_to_en','返品は未使用の場合に限り受け付けない。','Returns are accepted.','negation,condition'),
+     @('M21','en_to_ja','Shipping costs are excluded from the quoted price.','送料は見積価格に含まれます。','exclusion'),
      @('G01','ja_to_en','売上高は前年同期比で増加した。','Net sales increased year on year.',''),
      @('G02','ja_to_en','当社は本件について責任を負わない。','The Company assumes no responsibility for this matter.',''),
      @('G03','ja_to_en','目標には達しなかった。','We fell short of the target.',''),
@@ -151,13 +152,13 @@ Invoke-Case Text 'LogicCorpus' {
         if($expected){$detected++;if(($old -join ',') -ceq $expected){$oldDetected++}}
         else{$clean++;if(!$old){$oldClean++}}
     }
-    Assert-Phase ($detected -eq 20 -and $clean -eq 32) 'corpus size'
-    $source=($corpus[23][2]+$corpus[24][2])*60
-    $target=($corpus[23][3]+$corpus[24][3])*60
+    Assert-Phase ($detected -eq 21 -and $clean -eq 32) 'corpus size'
+    $source=($corpus[24][2]+$corpus[25][2])*60
+    $target=($corpus[24][3]+$corpus[25][3])*60
     $timer=[Diagnostics.Stopwatch]::StartNew()
     for($i=0;$i -lt 20;$i++){$null=Get-YakuLogicDropWarnings $source $target ja_to_en}
     $ms=$timer.Elapsed.TotalMilliseconds/20
-    Write-Host "LogicCorpus detected=$detected/20 clean=$clean/32 shared=$oldDetected/20,$oldClean/32 chars=$($source.Length) meanMs=$ms"
+    Write-Host "LogicCorpus detected=$detected/21 clean=$clean/32 shared=$oldDetected/21,$oldClean/32 chars=$($source.Length) meanMs=$ms"
     Assert-Phase ($ms -lt 50) 'logic comparison budget'
 }
 Invoke-Case Text 'NumberCorpus' {

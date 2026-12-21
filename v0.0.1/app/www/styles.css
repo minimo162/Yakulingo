@@ -96,6 +96,8 @@ p{color:var(--muted);margin:12px 0}
 .panel{padding:24px}
 #review,details[open]{border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:0 14px}
 #review{margin-top:10px}
+.editor>div+div footer{flex-wrap:wrap;gap:4px}
+label[for=result],#backState,#backCheck,#copy{white-space:nowrap}
 #backState{margin-right:auto}
 #backState:is([data-state=diff],[data-state=failed]){font-weight:700}
 #backState[data-state=diff]{color:var(--status-warn)}
@@ -178,9 +180,10 @@ nav button{position:relative}
  #resultWait:not([hidden]){top:48px;left:10px;font-size:12px}
  #result{padding-top:24px}
  textarea{margin:0}
- .editor>div+div{display:grid;grid-template-columns:1fr auto;grid-template-rows:auto 1fr}
+ .editor>div+div:has(#backCheck[hidden]){display:grid;grid-template-columns:1fr auto;grid-template-rows:auto 1fr}
  .editor>div+div footer{grid-row:1;grid-column:2}
- #result{grid-column:1/-1;height:100%}
+ .editor>div+div:has(#backCheck[hidden]) #result{grid-column:1/-1;height:100%}
+ #backCheck,#copy{padding-inline:8px}
 }
 @media(max-height:440px){
  header{height:44px}

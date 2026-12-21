@@ -75,7 +75,7 @@ function Get-YakuLogicDropWarnings {
             }
             exclusion=@{
                 Source='(?<![a-z])(?:excl\.?|exclud(?:e|es|ed|ing)|except|other than|aside from|apart from)(?![a-z])'
-                Target='除|以外|外|別|ほか|他|含ま|含め'
+                Target='除|以外|外|別|ほか|他|含ま(?:れ)?(?:ない|なかった|ず|ません)|含め(?:ない|なかった|ず|ません)'
             }
         }
     }
