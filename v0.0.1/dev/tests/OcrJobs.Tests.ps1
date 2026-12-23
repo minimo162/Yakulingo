@@ -269,7 +269,7 @@ foreach($termination in 'Cancel','ForceExit'){
 }
 Invoke-Case OcrJobs 'ModelLimit' {
     $env:COPILOT_BRIDGE_MOCK_SCENARIO='model-family'
-    $env:COPILOT_BRIDGE_MOCK_LIMITED='Auto'
+    $env:COPILOT_BRIDGE_MOCK_LIMITED='Sonnet 5.5,Auto'
     $request=New-OcrRequest
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         $r=Wait-OcrResult (Start-OcrTestJob $request)

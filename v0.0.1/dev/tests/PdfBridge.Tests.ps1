@@ -41,7 +41,7 @@ Invoke-Case PdfBridge 'StartupCleanup' {
 }
 Invoke-Case PdfBridge 'LimitCleanup' {
     $env:COPILOT_BRIDGE_MOCK_SCENARIO='model-family'
-    $env:COPILOT_BRIDGE_MOCK_LIMITED='Auto'
+    $env:COPILOT_BRIDGE_MOCK_LIMITED='Sonnet 5.5,Auto'
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         $route=Start-PdfTestJob (New-PdfRequest @((New-PdfImagePage 1)))
         Assert-Phase ((Wait-PdfJob $route).status -eq 'model_limit') 'wrong limit classification'
