@@ -190,7 +190,7 @@ Invoke-Case Text 'GlossaryPrompt' {
         $turn=$client.Turns[-1]
         Assert-Phase ($turn.Kind -eq 'translate') 'translate prompt'
         if($method -eq 'POST'){
-            Assert-Phase ($turn.Glossary -cmatch '(?m)^- 合成語 => Second\r?$' -and $result.displayText -ceq 'Second') 'missing glossary row'
+            Assert-Phase ($turn.Glossary -cmatch '(?m)^・合成語 => Second\r?$' -and $result.displayText -ceq 'Second') 'missing glossary row'
         }else{
             Assert-Phase (!$turn.Glossary.Contains('合成語') -and $result.displayText -cne 'Second') 'stale glossary row'
         }
@@ -228,6 +228,24 @@ Invoke-Case Text 'MaskedAmounts' {
     $result = Complete-YakuTranslatedText $item.Masked $item.Map ja_to_en
     Assert-Phase ($result -ceq '売上は(1,234.5) oku、利益率は-3.2%、計画は10〜12台') 'sign, unit or roundtrip'
     Write-Host "$source -> $result"
+}
+Invoke-Case Text 'MaskedOrdinals' {
+    . $loadText
+    . "$app\src\Audit.ps1"
+    $item = New-YakuMaskedItem 1 '翌月1日から' ja_to_en oku body
+    $token = @(Get-YakuNumericMaskTokens $item.Masked)[0]
+    $audit = Test-YakuTranslationAudit $item.Masked "on the $($token)th day of the following month"
+    Assert-Phase $audit.Ok 'ordinal failed translation audit'
+    Assert-Phase ((Complete-YakuTranslatedText $audit.Text $item.Map ja_to_en) -ceq 'on the 1st day of the following month') 'ordinal after audit'
+    foreach ($row in @('1','th','1st'),@('2','th','2nd'),@('3','th','3rd'),@('4','rd','4th'),
+        @('11','st','11th'),@('11','th','11th'),@('12','th','12th'),@('13','th','13th'),
+        @('21','th','21st'),@('112','ND','112TH'),@('113','rd','113th'),@('1,022','TH','1,022ND'),
+        @('２３','TH','２３RD'),@('1.5','th','1.5th'),@('-1','th','-1th'),@('1,2','th','1,2th')) {
+        $actual = Restore-YakuNumericMask ('⟦#A1⟧' + $row[1]) @{'⟦#A1⟧'=$row[0]}
+        Assert-Phase ($actual -ceq $row[2]) "expected $($row[2]), got $actual"
+    }
+    $mixed = Restore-YakuNumericMask '1th ⟦#ABC⟧th, ⟦#ABC⟧TH! ⟦#ABC⟧thing ⟦#ABC⟧ th ⟦#XYZ⟧th' ([pscustomobject]@{'⟦#ABC⟧'='1'})
+    Assert-Phase ($mixed -ceq '1th 1st, 1ST! 1thing 1 th ⟦#XYZ⟧th') 'ordinal scope or case'
 }
 Invoke-Case Text 'LiteralIdentifiers' {
     . $loadText
@@ -334,4 +352,27 @@ Invoke-Case Text 'SingleRetryStyle' {
     Assert-Phase ($item.Id -eq 7 -and $client.Turns[0].Prompt -match '(?m)^\[\[ID:1\]\] ' -and $translated -match 'Operating Profit') 'retry id isolation'
     $brief=Complete-YakuTranslationStyle $client $item $translated ja_to_en brief
     Assert-Phase ((Complete-YakuTranslatedText $brief $item.Map ja_to_en) -ceq 'OP does not exceed 1.5bn') 'single retry style'
+}
+
+Invoke-Case Text 'TaxAndPhrasalVerbs' {
+    . $loadText
+    . "$app\src\Audit.ps1"
+    foreach($pair in @(@('税抜','excl. tax'),@('税別','excluding tax'),@('税抜き','pre-tax'),@('税込み','incl. tax'),@('税込','tax-inclusive'))){
+        Assert-Phase (!@(Get-YakuLogicDropWarnings $pair[0] $pair[1] ja_to_en).Count -and (Test-YakuShortenPreservesLogic $pair[1] $pair[1] $pair[0]).Ok) 'valid tax label'
+        Assert-Phase (@(Get-YakuLogicDropWarnings $pair[0] 'Excl.' ja_to_en).Count -eq 1 -and !(Test-YakuShortenPreservesLogic $pair[1] 'Excl.' $pair[0]).Ok) 'lost tax label'
+    }
+    foreach($pair in @('税抜合計','Total excl. tax'),@('合計（税抜）','Sum excl. tax'),@('総計（税込）','Amt. incl. tax'),@('小計（税込）','Sub-total incl. tax')){
+        $src,$valid=$pair
+        $lost=$valid.Substring($valid.IndexOf(' ')+1)
+        Assert-Phase ((Test-YakuTranslationAudit $src $valid).Ok -and !(Test-YakuTranslationAudit $src $lost).Ok) "initial total $src"
+        Assert-Phase (!@(Get-YakuLogicDropWarnings $src $valid ja_to_en).Count -and (Test-YakuShortenPreservesLogic $valid $valid $src).Ok) "valid total $src"
+        Assert-Phase (@(Get-YakuLogicDropWarnings $src $lost ja_to_en).Count -eq 1 -and !(Test-YakuShortenPreservesLogic $valid $lost $src).Ok) "lost total $src"
+    }
+    foreach($verb in 'move up','moved up','bring forward','follow up','set up','catch up','sign up'){
+        Assert-Phase (!@(Get-YakuLogicDropWarnings "$verb to February 10" '2月10日' en_to_ja).Count -and !(Get-YakuEnglishLogicCategories "$verb to February 10").Contains('comparison')) 'phrasal verb'
+    }
+    Assert-Phase (@(Get-YakuLogicDropWarnings 'up to 10' '10' en_to_ja) -contains 'comparison') 'upper limit lost'
+    Assert-Phase (!(Test-YakuHeavyShortening ja_to_en 17 7 7) -and (Test-YakuHeavyShortening ja_to_en 18 11 11) -and !(Test-YakuHeavyShortening ja_to_en 20 13 20)) 'Japanese source thresholds'
+    Assert-Phase (!(Test-YakuHeavyShortening en_to_ja 23 7 7) -and (Test-YakuHeavyShortening en_to_ja 24 9 9) -and !(Test-YakuHeavyShortening en_to_ja 24 10 10)) 'English source thresholds'
+    Assert-Phase (!(Test-YakuHeavyShortening ja_to_en 8 11 18) -and !(Test-YakuHeavyShortening ja_to_en 20 16 30) -and (Test-YakuHeavyShortening ja_to_en 20 15 30)) 'initial translation thresholds'
 }

@@ -3,16 +3,28 @@
 
 
 
+$script:YakuPhrasalUp='(?<![a-z])(?:mov(?:e[ds]?|ing)|follow(?:s|ed|ing)?|set(?:s|ting)?|catch(?:es|ing)?|caught|sign(?:s|ed|ing)?)\s+up(?=\s+to\b)'
+$script:YakuTotalRules=[ordered]@{
+    total=@{Source='合計|総計'; Target='(?<![a-z])(?<!sub-)(?:total|sum|amt|amount)(?![a-z])'}
+    subtotal=@{Source='小計'; Target='(?<![a-z])sub[-‑]?total(?![a-z])'}
+}
+$script:YakuTaxRules=[ordered]@{
+    taxExcluded=@{Source='税抜き?|税別'; Target='(?<![a-z])(?:(?:excl\.?|exclud(?:ing|es?)|before|without|net of|pre|ex)[\s‑-]+(?:consumption\s+|sales\s+)?tax|tax[\s‑-]+(?:excluded|exclusive))(?![a-z])'}
+    taxIncluded=@{Source='税込み?'; Target='(?<![a-z])(?:(?:incl\.?|includ(?:ing|es?)|with)[\s‑-]+(?:consumption\s+|sales\s+)?tax|tax[\s‑-]+(?:included|inclusive))(?![a-z])'}
+}
+
 function Get-YakuEnglishLogicCategories {
     # 否定・除外・条件・比較・内訳の各カテゴリが訳文に現れているか。
     param([AllowNull()][string]$Text)
     $t = ' ' + ([string]$Text).ToLowerInvariant() + ' '
+    $t=$t -replace $script:YakuPhrasalUp,' '
     $cats = New-Object System.Collections.Generic.List[string]
     $rules = [ordered]@{
         negation   = "(?<![a-z])(not|no|non-|never|without|cannot|can't|isn't|aren't|wasn't|weren't|doesn't|didn't|un[a-z]+ed)(?![a-z])"
         exclusion  = '(?<![a-z])(excl\.?|excluding|except|other than|aside from)(?![a-z])'
         condition  = '(?<![a-z])(if|unless|only|provided|subject to|when|where applicable)(?![a-z])'
-        comparison = '(?<![a-z])(less than|more than|fewer than|over|under|below|above|at least|at most|up to|exceed(?:s|ed|ing)?|or more|or less)(?![a-z])'
+        # 「上記の金額（the amounts above are …）」のような位置の above・below は比較に数えない。
+        comparison = '(?<![a-z])(less than|more than|fewer than|over|under|(?<!the )(?:below|above)(?!-|\s*(?:[.,;:)]|$|(?:do|does|did|is|are|was|were|has|have|had|includes?|excludes?|appl(?:y|ies)|shall|will|must|may|can)(?![a-z])))|at least|at most|up to|exceed(?:s|ed|ing)?|or more|or less)(?![a-z])'
         partitive  = '(?<![a-z])(of which|incl\.?|including|includes|among which)(?![a-z])'
         note       = '(\*|※|note:)'
     }
@@ -59,7 +71,7 @@ function Get-YakuLogicDropWarnings {
         }
     }
     en_to_ja=@{
-        Ignore=''
+        Ignore=$script:YakuPhrasalUp
         Rules=[ordered]@{
             negation=@{
                 Source="(?<![a-z])(?:not|never|cannot|without|neither|nor|none)(?![a-z])|n't|(?<![a-z])no(?![a-z.])"
@@ -71,7 +83,7 @@ function Get-YakuLogicDropWarnings {
             }
             comparison=@{
                 Source='(?<![a-z])(?:less than|more than|fewer than|greater than|higher than|lower than|at least|at most|up to|or more|or less|or above|or below|exceed(?:s|ed|ing)?|below|above)(?![a-z])|(?<![a-z])(?:over|under)\s+[#\d$¥€£]'
-                Target='以上|以下|未満|超|上回|下回|より|最大|最小|最低|最高|上限|下限|まで|満た|少なくとも|以内|上記|下記|前述|後述|高|低|多|少'
+                Target='以上|以下|未満|超|上回|下回|より|最大|最小|最低|最高|上限|下限|まで|満た|少なくとも|以内|上記|下記|前述|後述|高|低|多|少|前倒し|後ろ倒し|繰り上げ|繰り下げ|早め|遅らせ|短縮|削減'
             }
             exclusion=@{
                 Source='(?<![a-z])(?:excl\.?|exclud(?:e|es|ed|ing)|except|other than|aside from|apart from)(?![a-z])'
@@ -81,6 +93,11 @@ function Get-YakuLogicDropWarnings {
     }
 }
     $set=$sets[$Direction]
+    if($Direction -eq 'ja_to_en'){
+        foreach($rules in $script:YakuTaxRules,$script:YakuTotalRules){
+            foreach($key in $rules.Keys){$set.Rules[$key]=$rules[$key]}
+        }
+    }
     $texts=foreach($value in $Source,$Translation){
         ([regex]::Replace([string]$value,'⟪/?s\d+⟫','') -replace '⟦#[A-Z]{3}⟧','#').ToLowerInvariant()
     }
@@ -158,6 +175,14 @@ function Test-YakuTranslationAudit {
         return [pscustomobject]@{ Ok = $false; Issues = @($issues.ToArray()); Text = $text }
     }
     if ($Direction -eq 'ja_to_en') {
+        # 最初の訳が税区分だけでも、短縮を待たずに通常の再翻訳へ回す。
+        if($MaskedSource -match '合計|総計|小計' -and $MaskedSource -match '税抜|税別|税込'){
+            foreach($code in Get-YakuLogicDropWarnings $MaskedSource $text $Direction){
+                if($code -in 'total','subtotal','taxIncluded','taxExcluded'){
+                    $issues.Add([pscustomobject]@{Code=$code;Message="keep $code in the tax label"})
+                }
+            }
+        }
         $ng = Repair-YakuNgTerms -Text $text
         $text = $ng.Text
         foreach ($r in $ng.Remaining) { $issues.Add([pscustomobject]@{ Code = 'ng_term'; Message = "forbidden term '$($r.Match)' (use $($r.Replacement))" }) }
@@ -179,6 +204,8 @@ function Test-YakuTranslationAudit {
             if ($sp[$tok].Pct -ne $tp[$tok].Pct) { $issues.Add([pscustomobject]@{ Code = 'percent'; Message = "keep % after $tok" }) }
         }
     }
+    # 伏せ字に数字が接していると、復元したときに別の数になる（1⟦#ABC⟧ → 172）。
+    if ([regex]::IsMatch((ConvertTo-YakuMaskNormalizedText $text), $script:YakuPartialMaskPattern)) { $issues.Add([pscustomobject]@{ Code = 'placeholder'; Message = 'digits must not touch a placeholder' }) }
     if ($Direction -eq 'ja_to_en') {
         $plain = [regex]::Replace($text, '⟪/?s\d+⟫|⟦#[A-Z]{3}⟧', '')
         if (Test-YakuHasJapanese $plain) { $issues.Add([pscustomobject]@{ Code = 'japanese_left'; Message = 'untranslated Japanese characters remain' }) }
@@ -194,10 +221,33 @@ function Test-YakuShortenPreservesLogic {
     param([string]$Previous, [string]$Shortened, [string]$MaskedSource, [string]$Direction = 'ja_to_en')
     $integrity = Test-YakuNumericMaskIntegrity -MaskedSource $MaskedSource -Translated $Shortened
     if (-not $integrity.Ok) { return [pscustomobject]@{ Ok = $false; Reason = 'numbers' } }
+    if($Direction -eq 'ja_to_en'){
+        foreach($key in $script:YakuTotalRules.Keys){
+            $rule=$script:YakuTotalRules[$key]
+            if($MaskedSource -match $rule.Source -and $Shortened -notmatch $rule.Target){
+                return [pscustomobject]@{Ok=$false;Reason="logic:$key"}
+            }
+        }
+        foreach($key in $script:YakuTaxRules.Keys){
+            $rule=$script:YakuTaxRules[$key]
+            if(($MaskedSource -match $rule.Source -or $Previous -match $rule.Target) -and $Shortened -notmatch $rule.Target){
+                return [pscustomobject]@{Ok=$false;Reason="logic:$key"}
+            }
+            # 同じ税区分の言い換えは一般の除外・内訳表現とは別に比較する。
+            $Previous=$Previous -replace $rule.Target,' '
+            $Shortened=$Shortened -replace $rule.Target,' '
+        }
+    }
     if ($Direction -eq 'ja_to_en') { $prev = Get-YakuEnglishLogicCategories $Previous; $now = Get-YakuEnglishLogicCategories $Shortened }
     else { $prev = Get-YakuJapaneseLogicCategories $Previous; $now = Get-YakuJapaneseLogicCategories $Shortened }
     foreach ($c in $prev) { if (-not $now.Contains($c)) { return [pscustomobject]@{ Ok = $false; Reason = "logic:$c" } } }
     $sp = Get-YakuSignProfile -Text $MaskedSource; $tp = Get-YakuSignProfile -Text $Shortened
     foreach ($tok in $sp.Keys) { if ($tp.ContainsKey($tok) -and $sp[$tok].Neg -ne $tp[$tok].Neg) { return [pscustomobject]@{ Ok = $false; Reason = 'sign' } } }
     return [pscustomobject]@{ Ok = $true; Reason = '' }
+}
+
+function Test-YakuHeavyShortening($Direction,[int]$SourceWidth,[int]$ResultWidth,[int]$InitialWidth){
+    ($Direction -eq 'ja_to_en' -and $SourceWidth -ge 18 -and $ResultWidth -lt $SourceWidth*0.65) -or
+    ($Direction -eq 'en_to_ja' -and $SourceWidth -ge 24 -and $ResultWidth -lt $SourceWidth*0.38) -or
+    ($SourceWidth -ge 18 -and $ResultWidth -lt $SourceWidth*0.80 -and $ResultWidth -lt $InitialWidth*0.65)
 }

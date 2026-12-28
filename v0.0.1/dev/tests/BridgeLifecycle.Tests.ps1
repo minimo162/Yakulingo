@@ -22,14 +22,25 @@ function Invoke-AnchorCase($Check,[int]$PoolSize=2){
 }
 function Assert-AnchorTurn {
     $result=Invoke-YakuCopilotTurn $client $request
-    Assert-Phase ($result.status -eq 'succeeded') "anchor turn $($result.status)"
+    Assert-Phase ($result.status -eq 'succeeded' -and $result.modelUsed -ceq 'Auto') "anchor turn $($result.status) $($result.modelUsed)"
     Register-TestProcess $anchor.Connection.pid
 }
+Invoke-Case Bridge 'AnchorPolicy' {
+    . "$app\src\CopilotClient.ps1"
+    function New-CopilotBridgeAnchor { $env:COPILOT_BRIDGE_MODEL_POLICY }
+    foreach($policy in 'auto','requested','all','app'){
+        $env:COPILOT_BRIDGE_MODEL_POLICY=$policy
+        Assert-Phase ((New-YakuBridgeAnchor -Transport mock) -ceq $policy) "preserve $policy"
+    }
+}
 Invoke-Case Bridge 'AnchorReuse' {
+    $env:COPILOT_BRIDGE_MOCK_SCENARIO='model-family'
     $ids=@{}
     Invoke-AnchorCase {
         Start-YakuBridgeWarmup $anchor
         Assert-Phase ($anchor.Phase -eq 'ready') "warmup $($anchor.Code)"
+        Assert-Phase ($env:COPILOT_BRIDGE_MODEL_POLICY -ceq 'requested') 'host model policy'
+        $request=@{prompt=$request.prompt;completion=$request.completion}
         $ids.hostId=$anchor.Connection.pid
         Assert-AnchorTurn
         Close-YakuCopilotClient $client
@@ -38,6 +49,7 @@ Invoke-Case Bridge 'AnchorReuse' {
         Assert-AnchorTurn
         Assert-Phase ($client.Connection.pid -eq $ids.hostId) 'pid changed'
         $events=Get-Content "$stateDir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json
+        Assert-Phase (@($events | Where-Object op -eq selectModel).Count -eq 0) 'unexpected model preselection'
         $children=@($events | Where-Object op -eq child)
         Assert-Phase ($children.Count -eq 1 -and @($events | Where-Object op -eq submit).Count -eq 2) 'event counts'
         $ids.child=$children[0].childPid
@@ -137,9 +149,11 @@ Invoke-Case Bridge 'StableMs' {
     }
     $null=Invoke-YakuTranslatorTurn @{Cancel=$false} '営業利益は15億円を超えない' TEST
     $raw=$capture.request
-    Assert-Phase ($raw.completion.endMarker -ceq 'YAKULINGO_END:TEST' -and !$raw.completion.ContainsKey('timeouts') -and !$raw.ContainsKey('model') -and !$raw.ContainsKey('modelCandidates')) 'request overrides'
+    Assert-Phase ($raw.completion.endMarker -ceq 'YAKULINGO_END:TEST' -and !$raw.completion.ContainsKey('timeouts') -and ($raw.model -ceq 'Auto') -and !$raw.ContainsKey('modelCandidates')) 'request overrides'
+    # 既定の requested では、アプリが指定した Auto だけを使う。
+    Assert-Phase ($BridgeModelPolicy -ceq 'requested') 'bridge default policy'
     $job=ConvertTo-BridgeJobRequest ($raw | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
-    Assert-Phase ($job.completion.timeouts.stableMs -eq 600 -and $job.implicitModel -eq $true -and $job.model -ceq 'Auto') 'marker defaults'
+    Assert-Phase ($job.completion.timeouts.stableMs -eq 600 -and $job.implicitModel -and ($job.modelCandidates -join ',') -ceq 'Auto') 'marker defaults'
     $plain=ConvertTo-BridgeJobRequest ([pscustomobject]@{prompt='synthetic'})
     Assert-Phase ($plain.completion.timeouts.stableMs -eq 1800) 'plain defaults'
 }

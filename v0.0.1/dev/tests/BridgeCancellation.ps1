@@ -35,6 +35,10 @@
     foreach($file in Get-ChildItem $sandbox -File -Recurse -Force){
         Assert-Phase (![IO.File]::ReadAllText($file.FullName).Contains($marker)) 'job data persists'
     }
-    Assert-Phase (@(Get-ChildItem "$sandbox\copilot-bridge" -Directory -Recurse -ErrorAction SilentlyContinue).Count -eq 0) 'job residue'
+    # A missing TEMP path must not match the separate LOCALAPPDATA usage directory.
+    $jobs=Join-Path $sandbox 'copilot-bridge'
+    if(Test-Path -LiteralPath $jobs){
+        Assert-Phase (@(Get-ChildItem -LiteralPath $jobs -Force -Recurse -ErrorAction Stop).Count -eq 0) 'job residue'
+    }
     Write-Host 'bridge child=0 host=0 jobs=0 canary=0'
 }

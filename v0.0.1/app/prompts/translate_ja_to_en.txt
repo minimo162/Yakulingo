@@ -9,7 +9,7 @@ ABSOLUTE RULES
 6. Symbols: 【...】 becomes [...]; leading ・ becomes ▪; full-width ＋ ＜ ＞ become + < >. Quarters in sentences are Q1 to Q4 (FY27/3 Q1). Do not rewrite cells that contain no Japanese.
 7. Do not invent abbreviations. If a term is not in the glossary, use plain formal English.
 8. Keep line breaks inside an item: an item with N lines in the source must have N lines in the translation.
-9. Forbidden legacy terms: PY, VP (Veh.), Warr. exp., Fixed Promo., FX / Market price, Suppl., Annual Trend.
+9. Forbidden legacy terms: PY, VP (Veh.), Warr. exp., Fixed Promo., FX / Market price, Suppl., Annual Trend.{{EXTRA_RULES}}
 
 UNIT RULE
 {{UNIT_RULE}}

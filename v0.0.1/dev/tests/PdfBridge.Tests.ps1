@@ -54,7 +54,16 @@ Invoke-Case PdfBridge 'CancelDuringNewChat' {
         $route=Start-PdfTestJob (New-PdfRequest @(1..6|ForEach-Object {New-PdfImagePage $_}))
         $events="$env:YAKULINGO_V0_DATA_ROOT\bridge\state\mock-events.jsonl"
         $watch=[Diagnostics.Stopwatch]::StartNew()
-        while(!(Test-Path $events) -or [IO.File]::ReadAllText($events) -notmatch '"newChat"'){
+        # A warm-up event can precede the job. Wait for the job's own complete record.
+        while($true){
+            $started=$false
+            if(Test-Path $events){
+                foreach($line in Get-Content $events -Encoding UTF8){
+                    try{$event=$line|ConvertFrom-Json -ErrorAction Stop}catch{continue}
+                    if($event.op -eq 'newChat' -and $event.PSObject.Properties['jobId'] -and $event.jobId){$started=$true;break}
+                }
+            }
+            if($started){break}
             if($watch.Elapsed.TotalSeconds -gt 15){throw 'no bridge newChat'}
             Start-Sleep -Milliseconds 80
         }

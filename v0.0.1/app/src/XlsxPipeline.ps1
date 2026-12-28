@@ -1,17 +1,17 @@
 ﻿function Initialize-YakuOpenXml {
     if ('YakuV0.Api' -as [type]) { return }
-    $src = [IO.File]::ReadAllText((Join-Path (Get-YakuAppRoot) 'src\OpenXmlCore.cs'))
-    Add-Type -TypeDefinition $src -ReferencedAssemblies @('System.Xml', 'System.Xml.Linq', 'System.Core', 'System.IO.Compression', 'System.Web.Extensions')
+    $src = Join-Path (Get-YakuAppRoot) 'src'
+    Add-Type -Path "$src\OpenXmlCore.cs","$src\XlsxLayoutCore.cs" -ReferencedAssemblies @('System', 'System.Xml', 'System.Xml.Linq', 'System.Core', 'System.Drawing', 'System.IO.Compression', 'System.Web.Extensions')
 }
 
 function Invoke-YakuXlsxTranslation {
-    param($Source,$Destination,$Client,[ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',[string]$UnitMode='oku',[ValidateSet('full','brief')]$Style='full')
+    param($Source,$Destination,$Client,[ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',[string]$UnitMode='oku',[ValidateSet('full','brief')]$Style='full',[string]$Rule='')
     Initialize-YakuOpenXml
     if([IO.Path]::GetFullPath($Source) -eq [IO.Path]::GetFullPath($Destination)){throw 'same_file'}
     $hash=(Get-FileHash -LiteralPath $Source).Hash
     $options=@{direction=$Direction}|ConvertTo-Json -Compress
     $book=[YakuV0.Api]::Extract($Source,$options)|ConvertFrom-Json
-    $answers=@(Invoke-YakuBatchTranslation $Client $book.items $Direction $UnitMode $Style $book.sheetTexts)
+    $answers=@(Invoke-YakuBatchTranslation $Client $book.items $Direction $UnitMode $Style $book.sheetTexts @{Rule=$Rule})
     $items=@(for($i=0;$i -lt $book.items.Count;$i++){
         @{itemId=$book.items[$i].itemId;text=$answers[$i]}
     })

@@ -1,4 +1,6 @@
-﻿function Assert-YakuOcrJob($Body){
+﻿. "$PSScriptRoot\OcrLines.ps1"
+
+function Assert-YakuOcrJob($Body){
     if($Body -isnot [pscustomobject] -or @($Body.PSObject.Properties).Count -ne 4){throw 'invalid_ocr_job'}
     foreach($field in $Body.PSObject.Properties){
         if($field.Name -cnotin 'direction','style','unitMode','image' -or $field.Value -isnot [string]){throw 'invalid_ocr_job'}
@@ -100,15 +102,24 @@ function Invoke-YakuOcrTranslation($State,$Client,$Body){
     $folder=Join-Path $root $State.id
     if(![YakuV0.OcrDirectory]::TryCreate($folder)){throw 'invalid_path'}
     $path=Join-Path $folder 'capture.png'
+    $reader=$null
     try{
         Assert-YakuPlainPath $folder
         $stream=[IO.File]::Open($path,'CreateNew','Write','None')
         try{
             try{$stream.Write($Body.image,0,$Body.image.Length)}finally{$stream.Dispose()}
+            # 訳を待つ間に、訳文を重ねる位置をこの PC の中で読む。
+            $reader=Start-YakuOcrRows $Body.image $(if($Body.direction -eq 'en_to_ja'){'en'}else{'ja'})
             $pair=Invoke-YakuOcrExtractAndTranslate $Client $path $Body.direction $Body.style $Body.unitMode
             if($Client.Cancel){throw 'cancelled'}
+            $rows=@(Receive-YakuOcrRows $reader)
+            $reader=$null
+            $pair.overlays=@(Get-YakuOcrOverlays $rows $pair.source $pair.translation)
             $pair.status='succeeded'
             $pair
         }finally{[IO.File]::Delete($path)}
-    }finally{[IO.Directory]::Delete($folder)}
+    }finally{
+        [IO.Directory]::Delete($folder)
+        if($reader){$null=Receive-YakuOcrRows $reader}
+    }
 }

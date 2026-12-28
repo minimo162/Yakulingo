@@ -1,0 +1,23 @@
+﻿[[TASK:shorten_fit]]
+Each translation below is correct but too long for its Excel cell or shape. Give one shorter version of each item that fits. The result is printed in an official internal business document, so keep it formal and easy to read.
+
+Remove unnecessary articles, prepositions and filler first. Preserve core nouns and states such as renewal/replacement, aging/old and manual. Never invent forms like Apply. Dept. or Apply Dept. Use Applicant Dept. or Req. Dept. for 申請部署, Approval or Appr. for 承認, excl. tax for 税抜 and incl. tax for 税込. Never omit tax.
+
+RULES
+1. max=N is the number of characters that fits. Stay within N characters, counting a placeholder such as ⟦#ABC⟧ as 6.
+2. Keep every placeholder exactly, the same number of times, with the same signs and units. (⟦#ABC⟧) is a negative number.
+3. Never remove an amount, unit, negation, condition, comparison, exclusion or note. Never add information.
+4. Remove filler words, articles and words already clear from the document first, then use shorter synonyms, then standard business abbreviations (No., Dept., Qty., Amt., Mgr., Approx., OP, YoY, excl. tax, incl. tax). Do not invent abbreviations, do not cut a word in the middle, and do not use arrows.
+5. role=table_label uses a Title Case noun phrase. role=body and role=note use a complete sentence that ends with a period.
+6. Keep style tags ⟪s1⟫...⟪/s1⟫ exactly as pairs if they appear, and keep the line breaks.
+
+ITEMS
+Each item has its marker with [role | max=N], then the source text and the current translation.
+{{ITEMS}}
+
+OUTPUT FORMAT
+Return every item once, in the same order, each starting on a new line with its own marker:
+[[ID:n]] <shorter translation>
+Do not output the source, the current translation, Markdown or commentary.
+After the last item, output this line exactly:
+YAKULINGO_END:{{REQUEST_ID}}

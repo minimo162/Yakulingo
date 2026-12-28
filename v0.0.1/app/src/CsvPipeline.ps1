@@ -19,7 +19,8 @@ function Invoke-YakuCsvTranslation {
         [Parameter(Position=3)][ValidateSet('ja_to_en','en_to_ja')]$Direction='ja_to_en',
         [Parameter(Mandatory,ParameterSetName='Client')]$Client,
         [Parameter(ParameterSetName='Client')][ValidateSet('oku','bn')]$UnitMode='oku',
-        [Parameter(ParameterSetName='Client')][ValidateSet('full','brief')]$Style='full')
+        [Parameter(ParameterSetName='Client')][ValidateSet('full','brief')]$Style='full',
+        [Parameter(ParameterSetName='Client')][string]$Rule='')
     if([IO.Path]::GetFullPath($Source) -eq [IO.Path]::GetFullPath($Destination)){throw 'same_file'}
     $bytes=[IO.File]::ReadAllBytes($Source)
     $bom=$bytes.Length -ge 3 -and [BitConverter]::ToString($bytes,0,3) -eq 'EF-BB-BF'
@@ -43,7 +44,7 @@ function Invoke-YakuCsvTranslation {
         $cells=@(foreach($field in $targets){
             @{text=$field.Value;role=(Get-YakuTextRole $field.Value);sheet='';address='';ctx='';styleIds=@();layer=0;textLinkSource=$false}
         })
-        $answers=@(Invoke-YakuBatchTranslation $Client $cells $Direction $UnitMode $Style $null)
+        $answers=@(Invoke-YakuBatchTranslation $Client $cells $Direction $UnitMode $Style $null @{Rule=$Rule})
     }
     for($i=0;$i -lt $targets.Count;$i++){
         $field=$targets[$i]

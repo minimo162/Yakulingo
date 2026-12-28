@@ -20,8 +20,11 @@ namespace YakuV0 {
     public void Dispose(){server.Stop();}
     public TcpClient Next(){return server.Pending()?server.AcceptTcpClient():null;}
     public sealed class Request { public string Method,Path,Body; }
+    // ファイルや画像を運ぶ依頼だけ、本文を 64 MiB まで受け取る。
+    static readonly string[] LargeBodies={"/api/jobs/file","/api/jobs/pdf","/api/jobs/ocr","/api/jobs/xlsx-apply","/api/pdf/export"};
     public static string AssetType(string path){
         if(path=="/ocr-ui.js"||path=="/pdf-ui.js"||path=="/pdf-text-reconstruct.mjs"||path=="/pdf-document.js")return "application/javascript";
+        if(path=="/icons.js"||path=="/modes-ui.js"||path=="/xlsx-workbench.js")return "application/javascript; charset=utf-8";
         if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/vendor/pdfjs/(?:cmaps/|wasm/)?LICENSE(?:_[A-Z0-9_]+)?\z"))return "text/plain";
         if(System.Text.RegularExpressions.Regex.IsMatch(path,@"\A/vendor/pdfjs/(?:build|cmaps|wasm)/[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\z")){
             switch(Path.GetExtension(path)){
@@ -86,7 +89,7 @@ namespace YakuV0 {
             return null;
         }
         int size=0;string raw;
-        int limit=(url[0]=="/api/jobs/file"||url[0]=="/api/jobs/pdf"||url[0]=="/api/jobs/ocr")?67108864:1048576;
+        int limit=Array.IndexOf(LargeBodies,url[0])>=0?67108864:1048576;
         if(headers.ContainsKey("Transfer-Encoding")||(headers.TryGetValue("Content-Length",out raw)&&
            (!Int32.TryParse(raw,out size)||size<0||size>limit)))throw new IOException();
         if(headers.ContainsKey("Expect")){

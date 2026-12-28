@@ -53,6 +53,73 @@ Invoke-OcrPipelineCase 'Warnings' {
         Assert-Phase (($warnings -join ',') -ceq $sample[4]) "warnings for $($sample[0])"
     }
 }
+Invoke-OcrPipelineCase 'RowBoxes' {
+    $null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+    $available=@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages).Count -gt 0
+    $bitmap=[Drawing.Bitmap]::new(640,200)
+    $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    $font=[Drawing.Font]::new('Meiryo',18)
+    $stream=[IO.MemoryStream]::new()
+    try{
+        $graphics.Clear([Drawing.Color]::White)
+        $texts='Net sales 1200','Operating profit 350','Total assets 4800'
+        foreach($i in 0..2){$graphics.DrawString($texts[$i],$font,[Drawing.Brushes]::Black,20,10+60*$i)}
+        $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png)
+        $rows=@(Receive-YakuOcrRows (Start-YakuOcrRows $stream.ToArray()))
+    }finally{$stream.Dispose();$font.Dispose();$graphics.Dispose();$bitmap.Dispose()}
+    # 文字認識の無い PC では位置だけを空にし、読み取りと翻訳は続ける。
+    Assert-Phase ($rows.Count -eq $(if($available){3}else{0})) "rows $($rows.Count)"
+    for($i=0;$i -lt $rows.Count;$i++){
+        $row=$rows[$i]
+        Assert-Phase ($row.X -ge 0 -and $row.Y -ge 0 -and $row.X+$row.W -le 640 -and $row.Y+$row.H -le 200) 'row outside the image'
+        Assert-Phase ($row.Y -ge 10+60*$i -and $row.Y+$row.H -le 60+60*$i -and $row.X -lt 40 -and $row.W -gt 120) "row $i misplaced"
+        Assert-Phase ($row.Text.Replace(' ','').Contains(($texts[$i] -split ' ')[-1])) "row $i text"
+    }
+    foreach($damaged in [byte[]](1,2,3),[byte[]]@()){
+        Assert-Phase (!@(Receive-YakuOcrRows (Start-YakuOcrRows $damaged)).Count) 'unreadable image returned rows'
+    }
+}
+Invoke-OcrPipelineCase 'OverlayPlacement' {
+    function New-Row([int]$X,[int]$Y,[int]$W,[int]$H,[string]$Text){
+        $row=New-Object YakuV0.OcrRow
+        $row.X=$X;$row.Y=$Y;$row.W=$W;$row.H=$H;$row.Text=$Text
+        $row
+    }
+    function Assert-Placement($Name,$Rows,$Source,$Translation,$Expected){
+        # Expected は枠ごとの「x,y,w,h,原文の行数,訳文の行数」
+        $overlays=@(Get-YakuOcrOverlays $Rows $Source $Translation)
+        $actual=@($overlays | ForEach-Object {'{0},{1},{2},{3},{4},{5}' -f $_.x,$_.y,$_.w,$_.h,@($_.source -split "`n").Count,@($_.translation -split "`n").Count})
+        Assert-Phase (($actual -join ' ') -ceq ($Expected -join ' ')) "$Name`: $($actual -join ' ')"
+        foreach($pair in @('source',$Source),@('translation',$Translation)){
+            $shown=@($overlays | ForEach-Object {$_[$pair[0]]}) -join "`n"
+            Assert-Phase ($shown -ceq (@($pair[1] -split "`n" | Where-Object {$_.Trim()}) -join "`n")) "$Name lost $($pair[0]) text"
+        }
+    }
+    $null=Get-YakuOcrReader
+    # 折り返した 2 行は 1 つの枠に、ほかは行ごとに置く。
+    $page=@(
+        (New-Row 20 14 340 30 '2026年度第3四半期決算概要')
+        (New-Row 20 70 380 18 '・売上高は1,200億円で、前年同期比12%増加しました。')
+        (New-Row 20 100 360 18 '・営業利益は▲35億円で、目標に達しませんでした。')
+        (New-Row 20 150 500 18 '当社は、2026年度の設備投資を見直し、国内の生産拠点を集約すると発表し')
+        (New-Row 24 174 330 18 'ました。詳細は、来月の説明会でお知らせします。')
+    )
+    $source="2026年度 第3四半期 決算概要`n・売上高は1,200億円で、前年同期比12%増加しました。`n・営業利益は▲35億円で、目標に達しませんでした。`n`n当社は、2026年度の設備投資を見直し、国内の生産拠点を集約すると発表し`nました。詳細は、来月の説明会でお知らせします。"
+    $target="FY2026 Q3 Financial Summary`n・Net sales were 1,200 oku, up 12% year on year.`n・Operating profit was (35) oku and did not reach the target.`n`nThe Company announced that it will review its FY2026 capital expenditure and consolidate its domestic production sites. Details will be provided at next month's briefing."
+    Assert-Placement 'wrapped' $page $source $target '20,14,340,30,1,1','20,70,380,18,1,1','20,100,360,18,1,1','20,150,500,42,2,1'
+    # 表の 1 行は、離れたセルをまとめて 1 つの枠にする。
+    $table=@(
+        (New-Row 20 10 50 20 '項目');(New-Row 220 10 50 20 '当期');(New-Row 360 10 50 20 '前期')
+        (New-Row 20 50 60 20 '売上高');(New-Row 220 50 50 20 '1,200');(New-Row 360 50 50 20 '1,100')
+        (New-Row 20 90 70 20 '営業利益');(New-Row 220 90 40 20 '▲35');(New-Row 360 90 30 20 '40')
+    )
+    Assert-Placement 'table' $table "項目 当期 前期`n売上高 1,200 1,100`n営業利益 ▲35 40" "Item Current Prior`nNet sales 1,200 1,100`nOperating profit (35) 40" '20,10,390,20,1,1','20,50,390,20,1,1','20,90,370,20,1,1'
+    # 位置の分からない行の訳は、直前の枠に続けて残す。
+    Assert-Placement 'missing row' $page[0..2] "$source`n社外秘" "$target`nConfidential" '20,14,340,30,1,1','20,70,380,18,1,1','20,100,360,18,4,3'
+    # 読み取った文字と合わないときは、文字のある範囲全体を 1 つの枠にする。
+    Assert-Placement 'unrelated' $page "ABCDEFG`nHIJKLMN" "OPQRSTU`nVWXYZ`n" '20,14,500,178,2,2'
+    Assert-Phase (!@(Get-YakuOcrOverlays @() $source $target).Count) 'overlay without rows'
+}
 foreach($existing in $false,$true){
     $scenario=if($existing){'SCN-U1-N1'}else{'SCN-U1-P1'}
     Invoke-Case OcrPipeline $scenario {

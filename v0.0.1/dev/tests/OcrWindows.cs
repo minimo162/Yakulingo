@@ -11,12 +11,24 @@ public static class OcrWindows {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
 
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr key, IntPtr data, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
+    public static bool Ready(IntPtr window, uint process) {
+        uint owner;
+        GetWindowThreadProcessId(window, out owner);
+        if (owner != process || !IsWindowVisible(window)) return false;
+        var name = new System.Text.StringBuilder(256);
+        if (GetClassName(window, name, name.Capacity)==0 || !name.ToString().StartsWith("HwndWrapper[")) return false;
+        // A responsive WPF dispatcher must acknowledge WM_NULL on every monitor.
+        UIntPtr result;
+        return SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 200, out result)!=IntPtr.Zero && IsWindowVisible(window);
+    }
     public static IntPtr[] Visible(uint process) {
         var windows = new List<IntPtr>();
         EnumWindows(delegate(IntPtr window, IntPtr state) {
             uint owner;
             GetWindowThreadProcessId(window, out owner);
-            if (owner == process && IsWindowVisible(window)) windows.Add(window);
+            if (owner == process && Ready(window, process)) windows.Add(window);
             return true;
         }, IntPtr.Zero);
         return windows.ToArray();
@@ -47,7 +59,7 @@ public static class OcrWindows {
     public static void Cancel(IntPtr window, uint process, bool escape) {
         uint owner;
         GetWindowThreadProcessId(window, out owner);
-        if (owner != process || !PostMessage(window, escape ? 0x100u : 0x204u,
+        if (owner != process || !Ready(window, process) || !PostMessage(window, escape ? 0x100u : 0x204u,
                 new IntPtr(escape ? 27 : 2), IntPtr.Zero))
             throw new InvalidOperationException("overlay unavailable");
     }

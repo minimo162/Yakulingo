@@ -24,6 +24,7 @@
     }finally{
         if(!$child.HasExited){$child.Kill();$child.WaitForExit()}
         $child.Dispose()
+        Wait-TestEdgeProfile "$sandbox\profile-$Scenario"
     }
 }
 function Invoke-PdfBrowserCase([scriptblock]$Body){

@@ -14,15 +14,21 @@ function Read-YakuPngHeader([byte[]]$Bytes){
 function Invoke-YakuScreenSelection {
     try{
         Initialize-YakuCaptureTypes
+        # 範囲を選んでもらっている間に、文字の位置を読む準備を済ませておく。
+        . "$PSScriptRoot\OcrLines.ps1"
+        $warm=Start-YakuOcrRows
         $png=[YakuV0.ScreenCapture]::Select()
         $size=Read-YakuPngHeader $png
-        $result=@{width=$size.Width;height=$size.Height;image=[Convert]::ToBase64String($png)}
+        $null=Receive-YakuOcrRows $warm
+        $boxes=@(foreach($row in Receive-YakuOcrRows (Start-YakuOcrRows $png)){@{x=$row.X;y=$row.Y;w=$row.W;h=$row.H;text=$row.Text}})
+        $result=@{width=$size.Width;height=$size.Height;image=[Convert]::ToBase64String($png);boxes=$boxes}
     }catch{
         $code=$_.Exception.GetBaseException().Message
         if($code -cnotin 'selection_too_small','cancelled','capture_timeout'){$code='capture_failed'}
         $result=@{code=$code}
     }
-    [Console]::WriteLine(($result|ConvertTo-Json -Compress))
+    # 標準出力の文字コードに左右されないよう、ASCII だけで書く。
+    [Console]::WriteLine([regex]::Replace(($result|ConvertTo-Json -Depth 4 -Compress),'[^\x00-\x7F]',{param($m) '\u{0:x4}' -f [int]$m.Value[0]}))
 }
 
 function Start-YakuScreenCapture {
@@ -59,7 +65,7 @@ function Complete-YakuScreenCapture($Capture){
         }
         $size=Read-YakuPngHeader ([Convert]::FromBase64String($result.image))
         if($size.Width -ne $result.width -or $size.Height -ne $result.height){throw 'capture_failed'}
-        @{width=$size.Width;height=$size.Height;image=$result.image}
+        @{width=$size.Width;height=$size.Height;image=$result.image;boxes=@(if($result.PSObject.Properties['boxes']){$result.boxes})}
     }catch{
         @{code='capture_failed'}
     }finally{Stop-YakuScreenCapture $Capture}

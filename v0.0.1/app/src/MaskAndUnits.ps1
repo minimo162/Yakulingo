@@ -2,6 +2,8 @@
 # V91.60 Translation.ps1 の実機検証済みロジック（xorshift32 固定シャッフル・非マスク例外）を移植し、
 # V92.00 の 3 単位モード（oku / bn / 100M_yen）と ▲→(N) 符号規則を加えた。
 
+. "$PSScriptRoot\TranslationFacts.ps1"
+
 $script:YakuMaskTokenPool=$null
 $script:YakuNumberPattern = '(?:[0-9０-９][0-9０-９,，]*(?:[\.．][0-9０-９]+)?)'
 
@@ -58,71 +60,17 @@ function ConvertTo-YakuAmountText {
 }
 
 function Convert-YakuUnits {
-    <#
-      外部送信前の単位前処理。戻り値：Text / Tokens / Warnings
-      -Register body|table（100M_yen の書き分け用。表見出し・注記は table）
-    #>
-    param([AllowNull()][string]$Text, [string]$UnitMode = 'oku', [string]$Register = 'body')
-    $result = [string]$Text
-    $tokens = New-Object System.Collections.Generic.List[string]
-    $warnings = New-Object System.Collections.Generic.List[string]
-    if ([string]::IsNullOrEmpty($result)) { return [pscustomobject]@{ Text = $result; Tokens = @(); Warnings = @() } }
-    $num = $script:YakuNumberPattern
-    $g = Get-YakuGlossary
-    $mode = $g.Units.modes.$UnitMode
-    if ($null -eq $mode) { $mode = $g.Units.modes.oku; $UnitMode = 'oku' }
-
-    # 単独単位ラベル（数値を含まない表頭）。bn でも 100M yen（表本体の数値セルは換算しないため）。
-    $result = [regex]::Replace($result, '[\(（\[［]\s*億円\s*[\)）\]］]', [string]$mode.standaloneParen)
-    $result = [regex]::Replace($result, '単位\s*[:：]\s*億円', [string]$mode.standaloneUnit)
-
-    # 範囲 10〜20億円
-    $result = [regex]::Replace($result, "(?<sa>[▲△])?(?<a>$num)\s*(?<sep>[〜~～])\s*(?<sb>[▲△])?(?<b>$num)\s*億円", {
-        param($m)
-        $a = ConvertTo-YakuAmountText -NumberText $m.Groups['a'].Value -UnitMode $UnitMode -Register $Register -Negative:($m.Groups['sa'].Success)
-        $b = ConvertTo-YakuAmountText -NumberText $m.Groups['b'].Value -UnitMode $UnitMode -Register $Register -Negative:($m.Groups['sb'].Success)
-        $tokens.Add($a); $tokens.Add($b)
-        return ($a + '~' + $b)
-    })
-    # 兆＋億
-    $result = [regex]::Replace($result, "(?<s>[▲△])?(?<t>$num)\s*兆\s*(?<o>$num)\s*億円", {
-        param($m)
-        $t = ConvertTo-YakuDecimal $m.Groups['t'].Value; $o = ConvertTo-YakuDecimal $m.Groups['o'].Value
-        if ($null -eq $t -or $null -eq $o) { $warnings.Add("unparsable: $($m.Value)"); return $m.Value }
-        $txt = ConvertTo-YakuAmountText -NumberText (ConvertTo-YakuInvariantNumberText -Value ($t * 10000 + $o) -UseGrouping) -UnitMode $UnitMode -Register $Register -Negative:($m.Groups['s'].Success)
-        $tokens.Add($txt); return $txt
-    })
-    $result = [regex]::Replace($result, "(?<s>[▲△])?(?<t>$num)\s*兆円", {
-        param($m)
-        $t = ConvertTo-YakuDecimal $m.Groups['t'].Value
-        if ($null -eq $t) { return $m.Value }
-        $txt = ConvertTo-YakuAmountText -NumberText (ConvertTo-YakuInvariantNumberText -Value ($t * 10000) -UseGrouping) -UnitMode $UnitMode -Register $Register -Negative:($m.Groups['s'].Success)
-        $tokens.Add($txt); return $txt
-    })
-    $result = [regex]::Replace($result, "(?<s>[▲△])?(?<n>$num)\s*億円", {
-        param($m)
-        $txt = ConvertTo-YakuAmountText -NumberText $m.Groups['n'].Value -UnitMode $UnitMode -Register $Register -Negative:($m.Groups['s'].Success)
-        $tokens.Add($txt); return $txt
-    })
-    # 全モード共通の単位
-    foreach ($spec in @($g.Units.commonUnits)) {
-        $ja = [string]$spec.ja; $en = [string]$spec.en; $factor = [decimal]$spec.factor; $integralOnly = $null -ne $spec.PSObject.Properties['integralOnly'] -and $spec.integralOnly
-        $result = [regex]::Replace($result, "(?<s>[▲△])?(?<n>$num)\s*" + [regex]::Escape($ja), {
-            param($m)
-            $v = ConvertTo-YakuDecimal $m.Groups['n'].Value
-            if ($null -eq $v) { return $m.Value }
-            $v = $v * $factor
-            if ($integralOnly -and $v -ne [decimal]::Truncate($v)) { $warnings.Add("non-integral: $($m.Value)"); return $m.Value }
-            $grouping = (ConvertTo-YakuHalfWidthNumber $m.Groups['n'].Value).Contains(',') -or $v -ge 1000
-            $n = ConvertTo-YakuInvariantNumberText -Value $v -UseGrouping:$grouping
-            if ($m.Groups['s'].Success) { $n = '(' + $n + ')' }
-            $txt = $n + ' ' + $en
-            $tokens.Add($txt); return $txt
-        })
+    # 数量を一つの値として確定してから各言語の倍率へ直す。解釈できない部分には原文上の位置を付けて返す。
+    param([AllowNull()][string]$Text,[string]$UnitMode='oku',[string]$Register='body',
+          [ValidateSet('ja_to_en','en_to_ja')][string]$Direction='ja_to_en',[switch]$Notation)
+    $source=[string]$Text
+    if($Direction -eq 'ja_to_en' -and $source -match '[\(（\[［]\s*億円|単位\s*[:：]\s*億円'){
+        if($UnitMode -notin 'oku','bn','100M_yen'){$UnitMode='oku'}
+        $mode=(Get-YakuGlossary).Units.modes.$UnitMode
+        $source=[regex]::Replace($source,'[\(（\[［]\s*億円\s*[\)）\]］]',[string]$mode.standaloneParen)
+        $source=[regex]::Replace($source,'単位\s*[:：]\s*億円',[string]$mode.standaloneUnit)
     }
-    # 残った ▲N / △N（単位なし・%）は丸括弧 (N) に統一。既存の括弧内なら自然に二重括弧になる。
-    $result = [regex]::Replace($result, "[▲△]\s*(?<n>$num)", { param($m) return ('(' + (ConvertTo-YakuHalfWidthNumber $m.Groups['n'].Value) + ')') })
-    return [pscustomobject]@{ Text = $result; Tokens = @($tokens.ToArray()); Warnings = @($warnings.ToArray()) }
+    [YakuV0.TranslationFacts]::ConvertUnits($source,$UnitMode,($Register -eq 'body'),($Direction -eq 'en_to_ja'),$Notation.IsPresent)
 }
 
 # ---------------------------------------------------------------- ⟦#ABC⟧ マスク
@@ -202,7 +150,7 @@ function Get-YakuNumericMaskExemptPatterns {
         '(?i)(?<![A-Za-z])(?:CO2|ZEV|GHG|CX-\d{1,2}|MX-\d{1,2})(?![0-9])',
         # 単位ラベル文脈 (100M yen) / Unit: 100M yen / 単独セル 100M yen の「100」のみ免除（実金額 1,100M yen 等は必ずマスク）。
         '(?i)(?:[\(\[［/]\s*|\bUnit\s*[:：]\s*)100M\s+yen\b',
-        '(?i)^\s*100M\s+yen\s*$'
+        '(?im)^[ \t]*100M[ \t]+yen\s*?$'
     )
 }
 
@@ -229,16 +177,19 @@ function Get-YakuNumericMaskProtectedSpans {
 
 function Test-YakuMaskSpanCovered {
     param($Spans, [int]$Start, [int]$End)
-    foreach ($sp in $Spans) { if ($Start -lt [int]$sp.End -and $End -gt [int]$sp.Start) { return $true } }
+    # 保護範囲の一部だけが重なっても、長い数全体を送ってよいことにはならない。
+    foreach ($sp in $Spans) { if ($Start -ge [int]$sp.Start -and $End -le [int]$sp.End) { return $true } }
     return $false
 }
 
 $script:YakuReservedPattern='\[\[[^\[\]\r\n]*\]\]|\[\[(?:ID|FIX):|YAKULINGO_END:[A-Za-z0-9_-]*|(?<![A-Za-z0-9_])(?:ctx|sheet|addr|role)=|\{\{[A-Z_]+\}\}'
-function Protect-YakuReservedDelimiters([string]$Text,[int]$StartIndex){
+function Protect-YakuReservedDelimiters([string]$Text,[int]$StartIndex,[switch]$Translation){
     $map=@{}
     $builder=[Text.StringBuilder]::new()
     $offset=0
-    foreach($match in [regex]::Matches($Text,$script:YakuReservedPattern)){
+    $pattern=$script:YakuReservedPattern
+    if($Translation){$pattern+='|(?i:'+[YakuV0.TranslationFacts]::LiteralPattern+')'}
+    foreach($match in [regex]::Matches($Text,$pattern)){
         do{$token=Get-YakuMaskToken $StartIndex;$StartIndex++}while($Text.Contains($token))
         $map[$token]=$match.Value
         [void]$builder.Append($Text,$offset,$match.Index-$offset).Append($token)
@@ -249,10 +200,11 @@ function Protect-YakuReservedDelimiters([string]$Text,[int]$StartIndex){
 }
 function ConvertTo-YakuSafeContext([string]$Text){
     if([string]::IsNullOrWhiteSpace($Text)){return ''}
-    $clean=[regex]::Replace($Text,$script:YakuReservedPattern,'_')
+    # 文脈欄では行頭に来ないので、「1. 」のような箇条番号も伏せる（先頭に付けた印は最後に外す）。
+    $clean='|'+([regex]::Replace($Text,$script:YakuReservedPattern,'_') -replace '[\r\n]',' ')
     $mask=New-YakuNumericMaskMap $clean
-    $safe=[regex]::Replace($mask.Text,(Get-YakuMaskTokenPattern),'⟦#XXX⟧')
-    return ($safe -replace '[\r\n|=]',' ').Replace('"',"'").Replace('[','(').Replace(']',')')
+    $safe=[regex]::Replace($mask.Text,(Get-YakuMaskTokenPattern),'⟦#XXX⟧').Substring(1)
+    return ($safe -replace '[|=]',' ').Replace('"',"'").Replace('[','(').Replace(']',')')
 }
 
 function New-YakuNumericMaskMap {
@@ -267,7 +219,7 @@ function New-YakuNumericMaskMap {
         return [pscustomobject]@{ Text = $source; Map = $map; MaskedCount = 0; KeptCount = 0; NextIndex = $StartIndex }
     }
     $normalized = ConvertTo-YakuMaskNormalizedText -Text $source
-    $candidates = @([regex]::Matches($normalized, '\d[\d,]*(?:\.\d+)?'))
+    $candidates = @([regex]::Matches($normalized, '(?:\d+(?:,\d+)*(?:\.\d+)?|(?<![\d.])\.\d+)'))
     if ($candidates.Count -eq 0) { return [pscustomobject]@{ Text = $source; Map = $map; MaskedCount = 0; KeptCount = 0; NextIndex = $StartIndex } }
     $protected = Get-YakuNumericMaskProtectedSpans -Text $source -SkipGlossary
     $uncovered = @($candidates | Where-Object { -not (Test-YakuMaskSpanCovered -Spans $protected -Start $_.Index -End ($_.Index + $_.Length)) })
@@ -297,6 +249,66 @@ function New-YakuNumericMaskMap {
     return [pscustomobject]@{ Text = $result; Map = $map; MaskedCount = [int]$ordered.Count; KeptCount = $kept; NextIndex = $index }
 }
 
+function Join-YakuMaskedText {
+    # 訳文・指示・履歴の数値を伏せる。原文（Masked と Map）と同じ値には同じ伏せ字を、原文に無い値には新しい伏せ字を割り当てる。
+    param([AllowNull()][string]$Text,[hashtable]$Map=@{},[int]$NextIndex=1,[AllowNull()][string]$Masked='')
+    $protected=Protect-YakuReservedDelimiters $Text $NextIndex
+    $mask=New-YakuNumericMaskMap $protected.Text -StartIndex $protected.NextIndex
+    $fresh=$protected.Map+$mask.Map
+    $all=$Map.Clone()
+    $known=[Collections.Generic.Dictionary[string,Collections.Generic.Queue[string]]]::new()
+    # 同じ値が並ぶときに符号や % が入れ替わらないよう、原文に出てくる順で割り当てる。
+    foreach($token in @(Get-YakuNumericMaskTokens $Masked)+@($Map.Keys | Sort-Object) | Select-Object -Unique){
+        if(!$Map.ContainsKey($token)){continue}
+        $value=(ConvertTo-YakuMaskNormalizedText $Map[$token]).Replace(',','')
+        if(!$known.ContainsKey($value)){$known[$value]=[Collections.Generic.Queue[string]]::new()}
+        $known[$value].Enqueue($token)
+    }
+    $swap=@{}
+    foreach($token in Get-YakuNumericMaskTokens $mask.Text){
+        if(!$fresh.ContainsKey($token)){continue}
+        $value=(ConvertTo-YakuMaskNormalizedText $fresh[$token]).Replace(',','')
+        if($known.ContainsKey($value)){
+            # 同じ値が何度も出るときは、使い切るまで順に割り当て、足りなければ最後の 1 つを重ねて使う。
+            $swap[$token]=if($known[$value].Count -gt 1){$known[$value].Dequeue()}else{$known[$value].Peek()}
+        }else{$all[$token]=$fresh[$token]}
+    }
+    $joined=[regex]::Replace($mask.Text,(Get-YakuMaskTokenPattern),{param($m) if($swap.ContainsKey($m.Value)){$swap[$m.Value]}else{$m.Value}})
+    @{Text=$joined;Map=$all;NextIndex=$mask.NextIndex}
+}
+
+function ConvertTo-YakuCountWords([AllowNull()][string]$Text){
+    # 「3行以内」「50文字で」「within 20 words」のような分量の指示だけは、伏せ字にせず読める語へ直す（送信直前の検査は緩めない）。
+    $kanji={
+        param($m)
+        $out=''
+        $n=[int]$m.Groups[1].Value
+        foreach($unit in @(1000,'千'),@(100,'百'),@(10,'十'),@(1,'')){
+            $d=[int][Math]::Floor($n/$unit[0])
+            $n=$n%$unit[0]
+            if($d){$out+=$(if($d -gt 1 -or $unit[0] -eq 1){[string]'一二三四五六七八九'[$d-1]}else{''})+$unit[1]}
+        }
+        if($out){$out}else{'零'}
+    }
+    $english={
+        param($m)
+        $n=[int]$m.Groups[1].Value
+        $small='zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.Split(' ')
+        $tens='twenty thirty forty fifty sixty seventy eighty ninety'.Split(' ')
+        $words=[Collections.Generic.List[string]]::new()
+        if($n -ge 100){$words.Add($small[[int][Math]::Floor($n/100)]);$words.Add('hundred');$n=$n%100}
+        if($n -ge 20){$words.Add($tens[[int][Math]::Floor($n/10)-2]);$n=$n%10;if($n){$words.Add($small[$n])}}
+        elseif($n -or !$words.Count){$words.Add($small[$n])}
+        $words -join ' '
+    }
+    $half=[regex]::Replace([string]$Text,'[０-９]+(?=\s*(?:行|文|字|語|単語|段落|案|通り|パターン|つ|個|点))',{param($m) ConvertTo-YakuMaskNormalizedText $m.Value})
+    $half=[regex]::Replace($half,'(?<![\d.,])(\d{1,4})(?=\s*(?:行|文字|文(?![書字章])|字|語|単語|段落|案(?!件)|通り|パターン))',$kanji)
+    # 「例文を3つ作って」「3つの言い方」のように、答えの個数を頼むときだけ語にする（「工場を3つ閉鎖」は伏せる）。
+    $asked='(?:の\s*)?(?:別の|違う|ほかの|他の)?(?:案|例|候補|言い方|言い回し|表現|理由|方法|選択肢|ポイント|要点|訳|件名|タイトル)|(?:に|で|を)?\s*(?:作って|作成して|挙げて|あげて|教えて|考えて|出して|示して|書いて|選んで|絞って|まとめて|提案して|ください|お願い|ほしい|欲しい)'
+    $half=[regex]::Replace($half,"(?<![\d.,])(\d{1,2})(?=\s*(?:つ|個|点)(?:ほど|くらい|ぐらい|ずつ|だけ|まで|以内)?\s*(?:$asked))",$kanji)
+    [regex]::Replace($half,'(?i)(?<![\d.,])(\d{1,3})(?=[\s-]+(?:words?|characters?|chars?|lines?|sentences?|paragraphs?|options?|versions?|bullets?|examples?|alternatives?|suggestions?)(?![a-z]))',$english)
+}
+
 function Get-YakuNumericMaskTokens {
     param([AllowNull()][string]$Text)
     return @([regex]::Matches([string]$Text, (Get-YakuMaskTokenPattern)) | ForEach-Object { [string]$_.Value })
@@ -308,17 +320,43 @@ function Restore-YakuNumericMask {
     if ([string]::IsNullOrEmpty($result) -or $null -eq $Map) { return $result }
     $keys = @()
     if ($Map -is [hashtable]) { $keys = @($Map.Keys) } else { $keys = @($Map.PSObject.Properties.Name) }
-    foreach ($token in $keys) {
+    # 伏せ字に直結する序数だけを補正する。末尾 2 桁で判定し、桁数や元の数字表記は変えない。
+    $result = [regex]::Replace($result, '(⟦#[A-Z0-9]+⟧)(st|nd|rd|th|ST|ND|RD|TH)\b', {
+        param($m)
+        $token = $m.Groups[1].Value
+        if ($token -cnotin $keys) { return $m.Value }
         $val = if ($Map -is [hashtable]) { [string]$Map[$token] } else { [string]$Map.$token }
-        $result = $result.Replace([string]$token, $val)
-    }
-    return $result
+        $number = ConvertTo-YakuMaskNormalizedText $val
+        if ($number -notmatch '^(?:\d+|\d{1,3}(?:,\d{3})+)\z') { return $m.Value }
+        $suffix = 'th'
+        if ($number.Length -lt 2 -or [char]::GetNumericValue($number, $number.Length - 2) -ne 1) {
+            switch ([int][char]::GetNumericValue($number, $number.Length - 1)) {
+                1 { $suffix = 'st' }
+                2 { $suffix = 'nd' }
+                3 { $suffix = 'rd' }
+            }
+        }
+        if ($m.Groups[2].Value -cmatch '^[A-Z]') { $suffix = $suffix.ToUpperInvariant() }
+        return $token + $suffix
+    })
+    # 原文の URL や差込記号の中に伏せ字と同じ文字列があっても、再帰的に展開しない。
+    return [regex]::Replace($result,'⟦#[A-Z0-9]+⟧',{
+        param($m)
+        $token=$m.Value
+        if($token -cnotin $keys){return $token}
+        if($Map -is [hashtable]){return [string]$Map[$token]}
+        return [string]$Map.$token
+    })
 }
 
 function Remove-YakuStructuralTokens {
     # 送信直前ガードの対象外にする構造マーカー（ID・セル番地・要求 ID）。
     param([AllowNull()][string]$Text)
     $t = [string]$Text
+    # 枠に入る文字数の目安（max=N）は、番号と文脈欄で始まる行の末尾にある分だけを構造とみなす。
+    $t = [regex]::Replace($t, '(?m)^(\[\[ID:\d+\]\] \[[^\r\n\]]*?) \| max=\d{1,5}\]', '$1]')
+    # 番号や文脈欄に続く本文を行頭へ戻し、「1. 」「(1) 」を伏せるときと同じく箇条番号として読む。
+    $t = [regex]::Replace($t, '(?m)^(\[\[ID:\d+\]\] (?:\[[^\r\n\]]*\]|SOURCE:)|TRANSLATION:|\[\[(?:SOURCE|CURRENT)\]\]) ', "`$1`n").Replace('⏎', "`n")
     $t = [regex]::Replace($t, '\[\[(?:ID|FIX):\d+\]\]', ' ')
     $t = [regex]::Replace($t, 'addr=[^\s|\]]+', 'addr=_')
     $t = [regex]::Replace($t, 'YAKULINGO_END:[A-Za-z0-9_\-]+', ' ')
@@ -326,23 +364,93 @@ function Remove-YakuStructuralTokens {
     return $t
 }
 
-function Assert-YakuNumericMaskClean {
-    <#
-      送信直前ガード。マスク済み本文をもう一度マスクし、伏せる数値が 1 つでも残る、
-      または部分マスク（\d⟦# 等）があれば ERR_NUMERIC_MASK_LEAK で送信を遮断する（フェイルクローズ）。
-    #>
-    param([AllowNull()][string]$Text, [string]$Location = 'unknown')
-    if ([string]::IsNullOrEmpty($Text)) { return }
+$script:YakuPartialMaskPattern = '\d⟦#|⟧\d|\d[,.]⟦#|⟧[,.]\d'
+function Get-YakuMaskProblems {
+    # マスク済み本文をもう一度マスクし、伏せる数値の残りと部分マスク（\d⟦# 等）を数える。問題が無ければ空文字列。
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
     $body = Remove-YakuStructuralTokens -Text $Text
     $problems = New-Object System.Collections.Generic.List[string]
     $again = New-YakuNumericMaskMap -Text $body
     if ([int]$again.MaskedCount -gt 0) { $problems.Add('unmasked=' + [int]$again.MaskedCount) }
-    $normalized = ConvertTo-YakuMaskNormalizedText -Text $body
-    $partial = [regex]::Matches($normalized, '\d⟦#|⟧\d|\d[,.]⟦#|⟧[,.]\d').Count
+    $partial = [regex]::Matches((ConvertTo-YakuMaskNormalizedText -Text $body), $script:YakuPartialMaskPattern).Count
     if ($partial -gt 0) { $problems.Add('partial=' + $partial) }
-    if ($problems.Count -eq 0) { return }
-    $detail = ($problems -join ' ')
+    return ($problems -join ' ')
+}
 
+function ConvertFrom-YakuKanjiNumber([string]$Text){
+    # 三千二百 → 3200、二〇二六 → 2026。読めない並びは空文字列。
+    $digits='〇一二三四五六七八九'
+    $plain=$Text.Replace('零','〇')
+    if($plain -match '\A[〇一二三四五六七八九]+\z'){return (-join @($plain.ToCharArray() | ForEach-Object {$digits.IndexOf($_)})).TrimStart('0')}
+    [decimal]$total=0;[decimal]$section=0;[decimal]$digit=-1
+    foreach($ch in $plain.ToCharArray()){
+        $value=$digits.IndexOf($ch)
+        if($value -ge 0){if($digit -ge 0){return ''};$digit=$value;continue}
+        $small='十百千'.IndexOf($ch)
+        if($small -ge 0){$section+=[Math]::Pow(10,$small+1)*$(if($digit -lt 0){1}else{$digit})}
+        else{
+            if($digit -gt 0){$section+=$digit}
+            $total+=$section*[decimal][Math]::Pow(10,4*('万億兆'.IndexOf($ch)+1))
+            $section=0
+        }
+        $digit=-1
+    }
+    if($digit -gt 0){$section+=$digit}
+    ($total+$section).ToString('0',[Globalization.CultureInfo]::InvariantCulture)
+}
+function Get-YakuSentNumbers([AllowNull()][string]$Masked){
+    # 原文で伏せずに送る数（日付・期・番号・漢数字・英語の数詞）。訳文に同じ数が出てきても漏れではない。和暦は西暦、月期・月末は末日にも読み替える。
+    $text=ConvertTo-YakuMaskNormalizedText $Masked
+    $sent=@{}
+    foreach($m in [regex]::Matches($text,'\d[\d,]*(?:\.\d+)?')){$sent[$m.Value.Replace(',','')]=$true}
+    foreach($m in [regex]::Matches($text,'(令和|平成|昭和)\s*(\d{1,2}|元)\s*年')){
+        $year=if($m.Groups[2].Value -eq '元'){1}else{[int]$m.Groups[2].Value}
+        $sent[[string]($year+@{'令和'=2018;'平成'=1988;'昭和'=1925}[$m.Groups[1].Value])]=$true
+    }
+    foreach($m in [regex]::Matches($text,'(?<!\d)(\d{2})\s*年')){$sent['20'+$m.Groups[1].Value]=$true}
+    foreach($m in [regex]::Matches($text,'(?<!\d)(\d{1,2})\s*月\s*(?:期|末)')){
+        $month=[int]$m.Groups[1].Value
+        if($month -in 1..12){foreach($year in 2023,2024){$sent[[string][datetime]::DaysInMonth($year,$month)]=$true}}
+    }
+    foreach($m in [regex]::Matches($text,'[〇零一二三四五六七八九十百千万億兆]+')){
+        $value=ConvertFrom-YakuKanjiNumber $m.Value
+        if($value){$sent[$value]=$true}
+    }
+    foreach($m in [regex]::Matches($text,'[①-⑳]')){$sent[[string]([int][char]$m.Value-0x245F)]=$true}
+    if($text -match '[㎟㎠㎡㎢]|平方|平米'){$sent['2']=$true}
+    if($text -match '[㎣㎤㎥]|立方|立米'){$sent['3']=$true}
+    $units='zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.Split(' ')
+    $tens='twenty thirty forty fifty sixty seventy eighty ninety'.Split(' ')
+    $ordinals='first second third fourth fifth sixth seventh eighth ninth tenth'.Split(' ')
+    foreach($m in [regex]::Matches($text.ToLowerInvariant(),'(?<![a-z])(?:(?:twen|thir|for|fif|six|seven|eigh|nine)ty(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?|'+($units -join '|')+'|'+($ordinals -join '|')+')(?:[ -](hundred|thousand|million|billion))?(?![a-z])')){
+        $parts=$m.Value -split '[ -]'
+        [decimal]$value=0
+        foreach($part in $parts){
+            if($units -contains $part){$value+=[Array]::IndexOf($units,$part)}
+            elseif($tens -contains $part){$value+=20+10*[Array]::IndexOf($tens,$part)}
+            elseif($ordinals -contains $part){$value+=1+[Array]::IndexOf($ordinals,$part)}
+        }
+        $sent[$value.ToString('0')]=$true
+        if($m.Groups[1].Success){$sent[($value*[decimal]@{hundred=100;thousand=1000;million=1000000;billion=1000000000}[$m.Groups[1].Value]).ToString('0')]=$true}
+    }
+    $sent
+}
+function Get-YakuGuardText([AllowNull()][string]$Masked,[AllowNull()][string]$Translated){
+    # AI の訳文を送り返すときに検査へかける写し。原文から既に送った数だけを外す。説明のつかない数と、伏せ字に接した数字は残り、検査で止まる。
+    $sent=Get-YakuSentNumbers $Masked
+    $out=[string]$Translated
+    $found=[regex]::Matches((ConvertTo-YakuMaskNormalizedText $out),'(?<!⟧[,.]?|⟪/?s)\d[\d,]*(?:\.\d+)?(?![,.]?⟦#)')
+    for($i=$found.Count-1;$i -ge 0;$i--){
+        if($sent.ContainsKey($found[$i].Value.Replace(',',''))){$out=$out.Remove($found[$i].Index,$found[$i].Length)}
+    }
+    $out
+}
+function Assert-YakuNumericMaskClean {
+    # 送信直前ガード。伏せる数値が 1 つでも残っていれば ERR_NUMERIC_MASK_LEAK で送信を遮断する（フェイルクローズ）。
+    param([AllowNull()][string]$Text, [string]$Location = 'unknown')
+    $detail = Get-YakuMaskProblems $Text
+    if (-not $detail) { return }
     $ex = New-Object System.InvalidOperationException("ERR_NUMERIC_MASK_LEAK: 数値を伏せきれなかったため送信を中止しました。location=$Location $detail")
     $ex.Data['YakuCode'] = 'ERR_NUMERIC_MASK_LEAK'
     throw $ex

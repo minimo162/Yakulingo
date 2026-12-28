@@ -82,11 +82,52 @@ Invoke-Case OcrCapture 'SelectedPixels' {
         }finally{$image.Dispose();$stream.Dispose()}
     }finally{$draw.Dispose();$surface.Dispose()}
 }
+Invoke-Case OcrCapture 'SelectionBoxes' {
+    . "$app\src\ScreenCapture.ps1"
+    $image=New-OcrImage
+    [IO.File]::WriteAllBytes("$sandbox\shot.png",[Convert]::FromBase64String($image))
+    # 範囲の選択だけを差し替え、子プロセスが返す文字の位置を確かめる。
+    $command={
+        $ErrorActionPreference='Stop'
+        $ProgressPreference='SilentlyContinue'
+        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @"
+namespace YakuV0 {
+    public static class ScreenCapture {
+        public static byte[] Select() { return System.IO.File.ReadAllBytes(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "shot.png")); }
+        public static System.Drawing.Size ValidatePng(byte[] png) { return new System.Drawing.Size(720, 64); }
+    }
+}
+"@
+        . $env:TEST_CAPTURE_SOURCE
+        Invoke-YakuScreenSelection
+    }
+    $start=[Diagnostics.ProcessStartInfo]::new("$PSHOME\powershell.exe",'-NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command.ToString())))
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true
+    $start.RedirectStandardError=$true
+    $start.EnvironmentVariables['TEST_CAPTURE_SOURCE']="$app\src\ScreenCapture.ps1"
+    $child=[Diagnostics.Process]::Start($start)
+    Register-TestProcess $child.Id
+    $capture=@{process=$child;stdout=$child.StandardOutput.ReadToEndAsync();stderr=$child.StandardError.ReadToEndAsync()}
+    $finished=$child.WaitForExit(30000)
+    $result=Complete-YakuScreenCapture $capture
+    Assert-Phase ($finished -and !$result.ContainsKey('code') -and $result.image -ceq $image) 'selection child failed'
+    Assert-Phase ($capture.stdout.Result -cnotmatch '[^\x00-\x7F]') 'output depends on the console encoding'
+    $null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+    if(@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages).Count){
+        Assert-Phase ($result.boxes.Count -gt 0 -and (@($result.boxes | ForEach-Object {$_.text}) -join '') -match 'Sales') 'text positions missing'
+    }
+    foreach($box in $result.boxes){
+        Assert-Phase ($box.x -ge 0 -and $box.y -ge 0 -and $box.w -gt 0 -and $box.h -gt 0 -and $box.x+$box.w -le 720 -and $box.y+$box.h -le 64) 'box outside the image'
+    }
+}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Path "$dev\tests\OcrWindows.cs"
 function Assert-DesktopPixels($Result){
     if($Result.ContainsKey('code')){throw "desktop selection $($Result.code)"}
     Assert-Phase ($Result.width -eq 16 -and $Result.height -eq 12) "desktop dimensions $($Result.width)x$($Result.height)"
+    Assert-Phase ($Result.boxes -is [array] -and !$Result.boxes.Count) 'boxes for an image without text'
     $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($Result.image))
     $decoded=[Drawing.Bitmap]::new($stream)
     try{
@@ -126,16 +167,28 @@ foreach($action in 'Escape','RightClick','Drag'){
             Register-TestProcess $child.Id
             $watch=[Diagnostics.Stopwatch]::StartNew()
             $count=[Windows.Forms.Screen]::AllScreens.Length
+            $previousHandles=$null
             do{
                 [Windows.Forms.Application]::DoEvents()
                 $windows=[OcrWindows]::Visible($child.Id)
-                if($windows.Length -eq $count){break}
+                # First Show() can pump messages while the other monitors are being positioned.
+                # Require the same responsive set across two passes through the dispatcher.
+                $handles=$windows -join ','
+                if($windows.Length -eq $count -and $handles -ceq $previousHandles){break}
+                $previousHandles=$handles
                 if($child.HasExited -or $watch.Elapsed.TotalSeconds -gt 15){throw 'overlay count'}
                 Start-Sleep -Milliseconds 40
             }while($true)
             if($form){[OcrWindows]::Drag($child.Id,$form.Handle)}
             else{[OcrWindows]::Cancel($windows[0],$child.Id,($action -eq 'Escape'))}
-            Assert-Phase ($child.WaitForExit(5000) -and $child.ExitCode -eq 0) 'overlay child did not stop'
+            # The overlay must close promptly. OCR on the selected pixels runs after the windows close.
+            $exit=[Diagnostics.Stopwatch]::StartNew()
+            while(!$child.HasExited -and @($windows | Where-Object {[OcrWindows]::IsWindow($_)}).Count -and $exit.ElapsedMilliseconds -lt 5000){
+                [Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 40
+            }
+            Assert-Phase (!@($windows | Where-Object {[OcrWindows]::IsWindow($_)}).Count) 'overlay did not close'
+            Assert-Phase ($child.WaitForExit(30000) -and $child.ExitCode -eq 0) 'overlay child did not stop'
             $result=Complete-YakuScreenCapture $capture
             $child=$null
             if($form){Assert-DesktopPixels $result}

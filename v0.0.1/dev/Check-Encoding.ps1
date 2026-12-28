@@ -14,6 +14,14 @@ $fonts=@{
 $pdfAssets=Get-VerifiedPdfAssets $root
 $count=0
 $scripts=0
+# Upstream LF and BOM conventions are pinned byte-for-byte.
+$bridgeOriginal=@{
+    'ArtifactDirectory.cs'='ab056813728a27558c2554b343764b87a99951283a4c435ca99905eb80b7559b'
+    'BridgeApi.ps1'='237d6f7d424823551efec6b22091e6dad2bec2abfdd0bce5153ff453110fcdc1'
+    'BridgeJson.cs'='343f2a7095c20c0b05461e6618f5d2548640ac6619f7c3679e89f36fe9e277d7'
+    'BridgeMessages.ps1'='68eef77db7a0b06164e3d0aa188b6bc50c23fa2e869956d64d89c75315977ed5'
+    'Get-CopilotBridgeEndpoint.ps1'='94b2a9c04b6dae513bf334f8b2a6979fa7e61f4fd3ab5cd269c1abba82bfef24'
+}
 foreach($file in Get-ChildItem $root -Recurse -File -Force){
     $path=$file.FullName
     if($pdfAssets.ContainsKey($path)){$count++;continue}
@@ -32,8 +40,8 @@ foreach($file in Get-ChildItem $root -Recurse -File -Force){
     $bytes=[IO.File]::ReadAllBytes($path)
     if($file.Name -eq 'YakuLingo.cmd'){
         if($bytes -ge 128){throw 'cmd must be ASCII'}
-    } elseif($path -eq "$root\app\copilot-bridge\ArtifactDirectory.cs"){
-        if((Get-FileHash $path).Hash -ne 'ab056813728a27558c2554b343764b87a99951283a4c435ca99905eb80b7559b'){throw 'bridge source changed'}
+    } elseif($file.DirectoryName -eq "$root\app\copilot-bridge" -and $bridgeOriginal.ContainsKey($file.Name)){
+        if((Get-FileHash $path).Hash -ne $bridgeOriginal[$file.Name]){throw "bridge source changed: $($file.Name)"}
         $count++
         continue
     } elseif($bytes.Length -lt 3 -or [BitConverter]::ToString($bytes,0,3) -ne 'EF-BB-BF'){throw "BOM $($file.Name)"}

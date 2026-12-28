@@ -67,6 +67,20 @@ Invoke-Case OcrJobs 'CaptureResponse' {
     }
     Assert-OcrPrivacy $image
 }
+Invoke-Case OcrJobs 'CaptureBoxes' {
+    $sample=@{width=720;height=64;image=New-OcrImage;boxes=@(@{x=4;y=6;w=300;h=22;text='Sales -12.5%'},@{x=320;y=7;w=200;h=21;text='Total'})}
+    foreach($found in $true,$false){
+        if(!$found){$sample.Remove('boxes')}
+        $env:YAKU_OCR_CAPTURE=$sample|ConvertTo-Json -Depth 4 -Compress
+        Invoke-TestHost $ocrHost -TestApp $app -Check {
+            $r=Send-TestHttp $ocrCapture POST @{} $headers
+            $data=$r.body|ConvertFrom-Json
+            Assert-Phase ($r.status -eq 200 -and $data.PSObject.Properties['boxes']) 'boxes missing from the response'
+            $boxes=@($data.boxes | ForEach-Object {'{0},{1},{2},{3},{4}' -f $_.x,$_.y,$_.w,$_.h,$_.text}) -join '|'
+            Assert-Phase ($boxes -ceq $(if($found){'4,6,300,22,Sales -12.5%|320,7,200,21,Total'}else{''})) "boxes changed: $boxes"
+        }
+    }
+}
 Invoke-Case OcrJobs 'CaptureDimensions' {
     $env:YAKU_OCR_CAPTURE=@{width=719;height=64;image=New-OcrImage}|ConvertTo-Json -Compress
     Invoke-TestHost $ocrHost -TestApp $app -Check {
@@ -201,6 +215,26 @@ Invoke-Case OcrJobs 'AttachmentLifetime' {
         Assert-Phase ($pair.status -eq 'succeeded' -and !$pair.warnings.Count) 'job failed or false warning'
         Assert-OcrPair $pair
         Assert-Phase ([IO.File]::ReadAllLines("$sandbox\ocr-turns.txt").Count -eq 1) 'extra turn'
+        Assert-NoOcrTemp
+    }
+    Assert-OcrPrivacy $request.image
+}
+Invoke-Case OcrJobs 'Overlays' {
+    $null=[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+    $available=@([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages).Count -gt 0
+    $request=New-OcrRequest
+    Set-OcrReply $ocrSource $ocrTarget
+    Invoke-TestHost $ocrHost -TestApp $app -Check {
+        $pair=Wait-OcrResult (Start-OcrTestJob $request)
+        Assert-Phase ($pair.status -eq 'succeeded' -and $pair.PSObject.Properties['overlays']) 'overlays missing from the result'
+        Assert-OcrPair $pair
+        $overlays=@($pair.overlays)
+        Assert-Phase ($overlays.Count -eq $(if($available){1}else{0})) "overlays $($overlays.Count)"
+        foreach($item in $overlays){
+            Assert-OcrPair $item
+            Assert-Phase ($item.x -ge 0 -and $item.y -ge 0 -and $item.x+$item.w -le 720 -and $item.y+$item.h -le 64 -and $item.w -gt 360 -and $item.h -ge 12) 'overlay is not on the text'
+        }
+        Assert-Phase ([IO.File]::ReadAllLines("$sandbox\ocr-turns.txt").Count -eq 1) 'positions cost an extra turn'
         Assert-NoOcrTemp
     }
     Assert-OcrPrivacy $request.image
