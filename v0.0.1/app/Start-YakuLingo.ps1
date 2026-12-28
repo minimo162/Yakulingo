@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot\src\Launcher.ps1"
 $context=@{
     Version=[IO.File]::ReadAllText("$PSScriptRoot\VERSION").Trim()
-    Root=Split-Path $PSScriptRoot
+    Root=[IO.Path]::GetDirectoryName($PSScriptRoot)
     AppRoot=$PSScriptRoot
     Transport=$Transport
     UpdateModules=@("$PSScriptRoot\src\InAppUpdate.ps1")

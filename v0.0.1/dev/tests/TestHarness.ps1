@@ -24,6 +24,17 @@ function Register-TestProcess([int]$ProcessId){
 function Assert-Phase([bool]$Condition, [string]$Reason) {
     if (!$Condition) { throw $Reason }
 }
+function Wait-TestEdgeProfile([string]$Directory){
+    # Never stop a process here. A profile that stays open must fail the test.
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $match='(?:^|\s)"?--user-data-dir="?'+[regex]::Escape($Directory)+'"?(?=\s|$)'
+    do{
+        $remaining=@(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" -Property CommandLine,ProcessId | Where-Object {$_.CommandLine -match $match})
+        if(!$remaining.Count){return}
+        if($watch.ElapsedMilliseconds -ge 5000){throw "Edge profile still in use: $($remaining.ProcessId -join ',')"}
+        Start-Sleep -Milliseconds 50
+    }while($true)
+}
 function Invoke-Case([string]$Group, [string]$Name, [scriptblock]$Body) {
     if (!$counts.ContainsKey($Group)) { $counts[$Group] = @{Pass=0; Fail=0} }
     $sandbox = Join-Path $tempBase ('yakulingo-v001-' + [guid]::NewGuid().ToString('N'))
@@ -34,7 +45,7 @@ function Invoke-Case([string]$Group, [string]$Name, [scriptblock]$Body) {
         TEMP=$sandbox; TMP=$sandbox; LOCALAPPDATA="$sandbox\Local"
         YAKULINGO_V0_DATA_ROOT="$sandbox\Local\YakuLingo\v0"
         COPILOT_BRIDGE_ALLOW_MOCK='1'; COPILOT_BRIDGE_MOCK_SCENARIO=$null
-        COPILOT_BRIDGE_MOCK_REPLY=$null; COPILOT_BRIDGE_MOCK_NEWCHAT_MS=$null; COPILOT_BRIDGE_MOCK_LIMITED=$null; YAKU_PDF_SCENARIO=$null; YAKU_TEXT_SCENARIO=$null;
+        COPILOT_BRIDGE_MOCK_REPLY=$null; COPILOT_BRIDGE_MOCK_NEWCHAT_MS=$null; COPILOT_BRIDGE_MOCK_LIMITED=$null; COPILOT_BRIDGE_MODEL_POLICY=$null; YAKU_PDF_SCENARIO=$null; YAKU_TEXT_SCENARIO=$null;
         YAKU_BRIDGE_SCENARIO=$null; COPILOT_BRIDGE_MOCK_ORIGIN=$null
         YAKU_OCR_SCENARIO=$null; YAKU_OCR_CAPTURE=$null; YAKULINGO_NUMERIC_MASKING=$null
     }
@@ -44,7 +55,9 @@ function Invoke-Case([string]$Group, [string]$Name, [scriptblock]$Body) {
             $saved[$key] = [Environment]::GetEnvironmentVariable($key)
             [Environment]::SetEnvironmentVariable($key,$vars[$key])
         }
-        & $Body
+        try{& $Body}finally{
+            if([IO.Directory]::Exists("$sandbox\profile")){Wait-TestEdgeProfile "$sandbox\profile"}
+        }
         $counts[$Group].Pass++
         Write-Host "PASS $Group $Name"
     } catch {
@@ -155,20 +168,28 @@ function Invoke-TestHost($Entry,[scriptblock]$Check,$TestApp,[int]$UpdatePort,[s
 function Complete-TestRun {
 Invoke-Case Guards 'ExistingAssets' { Test-ExistingAssets }
 Invoke-Case Guards 'NoOrphans' {
-    $remaining=@(foreach($p in Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='msedge.exe'"){
-        if($owned.Contains($p.ProcessId) -or $owned.Contains($p.ParentProcessId)){
-            if($p.CreationDate -lt $runStarted){
-                Write-Host "pre-existing process with reused PID or parent PID: $($p.Name)"
+    # A browser can outlive its launcher while Windows drains profile I/O.
+    # Keep the full ownership/command-line check on every pass, including the last.
+    $drain=[Diagnostics.Stopwatch]::StartNew()
+    do{
+        $last=$drain.ElapsedMilliseconds -ge 75000
+        $remaining=@(foreach($p in Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='msedge.exe'"){
+            if($owned.Contains($p.ProcessId) -or $owned.Contains($p.ParentProcessId)){
+                if($p.CreationDate -lt $runStarted){
+                    Write-Host "pre-existing process with reused PID or parent PID: $($p.Name)"
+                    continue
+                }
+                if($last){Write-Host "remaining $($p.Name) pid=$($p.ProcessId) parent=$($p.ParentProcessId) started=$($p.CreationDate)"}
+                $p.ProcessId
                 continue
             }
-            Write-Host "remaining $($p.Name) pid=$($p.ProcessId) parent=$($p.ParentProcessId) started=$($p.CreationDate)"
-            $p.ProcessId
-            continue
-        }
-        foreach($location in $casePaths){
-            if($p.CommandLine -and $p.CommandLine.Contains($location)){$p.ProcessId;break}
-        }
-    })
+            foreach($location in $casePaths){
+                if($p.CommandLine -and $p.CommandLine.Contains($location)){$p.ProcessId;break}
+            }
+        })
+        if(!$remaining.Count -or $last){break}
+        Start-Sleep -Milliseconds 250
+    }while($true)
     Write-Host "tracked=$($owned.Count) orphans=$($remaining.Count)"
     Assert-Phase (!$remaining.Count) 'owned processes remain'
 }

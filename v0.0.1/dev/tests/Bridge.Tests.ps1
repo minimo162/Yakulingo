@@ -18,12 +18,18 @@
     }
 }
 Invoke-Case Bridge 'AllModelsLimited' {
+    # 本番の順番は最後が必ず自動なので、全滅はテスト専用の順番で作る。
+    $env:COPILOT_BRIDGE_MODEL_POLICY = 'app'
     $result = Invoke-MockTurn model-limit @('Limited') 'テスト'
     Assert-Phase ($result.status -ceq 'model_limit') 'limit classification'
 }
-Invoke-Case Bridge 'SecondModel' {
-    $result = Invoke-MockTurn model-limit @('Limited','Second') 'テスト'
-    Assert-Phase ($result.status -eq 'succeeded' -and $result.modelUsed -ceq 'Second') 'fallback model'
+Invoke-Case Bridge 'SonnetThenAuto' {
+    $env:COPILOT_BRIDGE_MODEL_POLICY = 'app'
+    $first = Invoke-MockTurn model-family @('Sonnet 5.5','Auto') 'テスト'
+    Assert-Phase ($first.status -eq 'succeeded' -and $first.modelUsed -ceq 'Sonnet 5.5') 'explicit model order'
+    $env:COPILOT_BRIDGE_MOCK_LIMITED = 'Sonnet 5.5'
+    $result = Invoke-MockTurn model-family @('Sonnet 5.5','Auto') 'テスト'
+    Assert-Phase ($result.status -eq 'succeeded' -and $result.modelUsed -ceq 'Auto') 'fallback model'
 }
 Invoke-Case Bridge 'LimitInReply' {
     $message = '月間の上限に達しました'

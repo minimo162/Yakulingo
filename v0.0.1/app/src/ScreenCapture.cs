@@ -128,6 +128,7 @@ namespace YakuV0 {
         [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window,int id);
         [DllImport("user32.dll")] static extern IntPtr SetCapture(IntPtr window);
         [DllImport("user32.dll")] static extern bool ReleaseCapture();
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int process);
         [DllImport("dwmapi.dll")] static extern int DwmFlush();
 
         static void EnablePerMonitor() {
@@ -263,6 +264,8 @@ namespace YakuV0 {
                     timer.Tick+=(s,e)=>Finish("capture_timeout");
                     timer.Start();
                     Dispatcher.PushFrame(loop);
+                    // 手前にいる間に、このあとアプリの画面を手前に出すことを許しておく。
+                    AllowSetForegroundWindow(-1);
                     if(error!=null)throw new InvalidOperationException(error);
                     var area=PhysicalRect(first,last,bounds);
                     foreach(var window in windows)window.Window.Hide();

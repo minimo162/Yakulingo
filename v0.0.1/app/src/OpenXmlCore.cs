@@ -691,6 +691,7 @@ namespace YakuV0
         public List<TableInfo> Tables = new List<TableInfo>();
         public bool HasMacros;
         public Dictionary<string, XDocument> Parts = new Dictionary<string, XDocument>(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> LocalizedFormats = new HashSet<string>();
         public HashSet<string> Modified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public XDocument Part(string path)
@@ -888,6 +889,35 @@ namespace YakuV0
                 if (al.Attribute("shrinkToFit") != null) al.Attribute("shrinkToFit").Remove();
                 xf.SetAttributeValue("applyAlignment", "1");
             }
+            return KeepXf(cellXfs, xfs, xf, key);
+        }
+        // 収め込み用：文字の大きさと配置（折返し・縮小表示・回転）だけを替える。フォント名・罫線・塗り・表示形式は元のまま。
+        public int FitXf(int s, double? size, bool wrap, bool shrink, int? rotation)
+        {
+            if (Styles == null) return s;
+            string key = "fit|" + s + "|" + (size.HasValue ? size.Value.ToString(CultureInfo.InvariantCulture) : "") + "|" + wrap + "|" + shrink + "|" + rotation;
+            int found; if (xfCache.TryGetValue(key, out found)) return found;
+            var cellXfs = Styles.Root.Element(NS.S + "cellXfs");
+            var xfs = cellXfs.Elements(NS.S + "xf").ToList();
+            if (s < 0 || s >= xfs.Count) s = 0;
+            var xf = new XElement(xfs[s]);
+            if (size.HasValue)
+            {
+                int fid = 0; int.TryParse(Util.Attr(xf, "fontId"), out fid);
+                xf.SetAttributeValue("fontId", CloneFont(fid, false, size)); xf.SetAttributeValue("applyFont", "1");
+            }
+            var al = xf.Element(NS.S + "alignment"); string w = Util.Attr(al, "wrapText"), k = Util.Attr(al, "shrinkToFit");
+            if (wrap != (w == "1" || w == "true") || shrink != (k == "1" || k == "true") || rotation.HasValue)
+            {
+                if (al == null) { al = new XElement(NS.S + "alignment"); xf.AddFirst(al); }
+                al.SetAttributeValue("wrapText", wrap ? "1" : null); al.SetAttributeValue("shrinkToFit", shrink ? "1" : null);
+                if (rotation.HasValue) al.SetAttributeValue("textRotation", rotation.Value.ToString(CultureInfo.InvariantCulture));
+                xf.SetAttributeValue("applyAlignment", "1");
+            }
+            return KeepXf(cellXfs, xfs, xf, key);
+        }
+        int KeepXf(XElement cellXfs, List<XElement> xfs, XElement xf, string key)
+        {
             Rich.Sort(xf, new[] { "alignment", "protection", "extLst" });
             string xml = xf.ToString(SaveOptions.DisableFormatting);
             for (int i = 0; i < xfs.Count; i++) if (xfs[i].ToString(SaveOptions.DisableFormatting) == xml) { xfCache[key] = i; return i; }
@@ -1532,6 +1562,16 @@ namespace YakuV0
             return list;
         }
 
+        // 「&P / &N ページ」の前後の空白を訳文でも保つ。ページ番号のすぐ後ろに英単語が続くときは 1 つ空ける。
+        public static string Join(Item item, string text, bool english)
+        {
+            string source = item.Text; if (text.Trim().Length == 0 || source.Trim().Length == 0) return text;
+            string before = source.Substring(0, source.Length - source.TrimStart().Length), after = source.Substring(source.TrimEnd().Length);
+            var segs = Tokenize(item.HfElem.Value); string code = item.HfSeg > 0 && segs[item.HfSeg - 1].Item1 ? segs[item.HfSeg - 1].Item2.ToUpperInvariant() : "";
+            if (before.Length == 0 && english && (code == "&P" || code == "&N") && char.IsLetter(text.TrimStart()[0])) before = " ";
+            return (char.IsWhiteSpace(text[0]) ? "" : before) + text + (char.IsWhiteSpace(text[text.Length - 1]) ? "" : after);
+        }
+
         static string MapStyle(string style)
         {
             string st = style ?? "";
@@ -1567,13 +1607,116 @@ namespace YakuV0
     // =====================================================================================================
     // Writer
     // =====================================================================================================
+    static class EnglishDates
+    {
+        const string Full = "[$-409]mmm d, yyyy", YearMonth = "[$-409]mmm yyyy", MonthDay = "[$-409]mmm d";
+
+        static string Target(string id, string code)
+        {
+            if (code == null)
+            {
+                switch (id)
+                {
+                    case "55": return YearMonth;
+                    case "56": return MonthDay;
+                    case "32": return "h:mm";
+                    case "33": return "h:mm:ss";
+                    case "27": case "28": case "29": case "30": case "31":
+                    case "34": case "35": case "36": case "57": case "58": return Full;
+                    default: return null;
+                }
+            }
+            // ロケールの $ だけを除外。通貨・条件・複数セクション・任意の文字列を含む書式は保持する。
+            string part = Regex.Replace(code.ToLowerInvariant(), @"^\[\$-(?:[0-9a-f]+|ja-jp)\]", "");
+            if (!Regex.IsMatch(part, @"[年月日時分秒]|g{1,3}e")) return null;
+            part = Regex.Replace(part, @"""[年月日時分秒 ./,:-]*""|\\[年月日時分秒 ./,:-]|[年月日時分秒 ./,:-]", "");
+            if (Regex.IsMatch(part, @"^h{1,2}m{1,2}s{1,2}$")) return "h:mm:ss";
+            if (Regex.IsMatch(part, @"^h{1,2}m{1,2}$")) return "h:mm";
+            var date = Regex.Match(part, @"^(?<year>yyyy|yy|g{1,3}e{1,2})?m{1,4}(?<day>d{1,2})?$");
+            if (!date.Success) return null;
+            bool year = date.Groups["year"].Success, day = date.Groups["day"].Success;
+            return year ? (day ? Full : YearMonth) : day ? MonthDay : null;
+        }
+
+        static Dictionary<string, string> Codes(Book b)
+        {
+            return b.Styles == null ? new Dictionary<string, string>() : b.Styles.Root.Elements(NS.S + "numFmts")
+                .Elements(NS.S + "numFmt").ToDictionary(n => Util.Attr(n, "numFmtId"), n => Util.Attr(n, "formatCode"));
+        }
+
+        public static void Apply(Book b)
+        {
+            if (b.Styles == null) return;
+            var root = b.Styles.Root;
+            var group = root.Element(NS.S + "numFmts");
+            var ids = new Dictionary<string, string>();
+            var used = new HashSet<string>(root.Descendants().Attributes("numFmtId").Select(a => a.Value));
+            var custom = Codes(b);
+            if (group != null) foreach (var n in group.Elements(NS.S + "numFmt"))
+            {
+                string id = Util.Attr(n, "numFmtId"), code = custom[id];
+                if (code == null) continue;
+                string target = Target(id, code);
+                if (target != null)
+                {
+                    n.SetAttributeValue("formatCode", target);
+                    b.LocalizedFormats.Add(id);
+                }
+                int index;
+                if (int.TryParse(id, out index) && index >= 164) ids[target ?? code] = id;
+            }
+            int next = 164;
+            foreach (var xf in b.CellXfs())
+            {
+                string id = Util.Attr(xf, "numFmtId");
+                if (id == null || custom.ContainsKey(id)) continue;
+                string target = Target(id, null), replacement;
+                if (target == null) continue;
+                if (!ids.TryGetValue(target, out replacement))
+                {
+                    do { replacement = (next++).ToString(CultureInfo.InvariantCulture); } while (!used.Add(replacement));
+                    if (group == null) { group = new XElement(NS.S + "numFmts"); root.AddFirst(group); }
+                    group.Add(new XElement(NS.S + "numFmt", new XAttribute("numFmtId", replacement), new XAttribute("formatCode", target)));
+                    group.SetAttributeValue("count", group.Elements(NS.S + "numFmt").Count());
+                    ids[target] = replacement;
+                }
+                xf.SetAttributeValue("numFmtId", replacement);
+                b.LocalizedFormats.Add(replacement);
+            }
+            if (b.LocalizedFormats.Count > 0) b.Modified.Add(b.StylesPath);
+        }
+
+        // 元と同じ ID・書式、または元から一意に決まる英語書式だけを許す。
+        public static Func<int, int, bool> Compare(Book original, Book output, bool english)
+        {
+            var before = Codes(original); var after = Codes(output);
+            var from = original.CellXfs().Select(x => Util.Attr(x, "numFmtId") ?? "").ToArray();
+            var to = output.CellXfs().Select(x => Util.Attr(x, "numFmtId") ?? "").ToArray();
+            var targets = before.ToDictionary(p => p.Key, p => Target(p.Key, p.Value));
+            return (i, j) =>
+            {
+                string a = i >= 0 && i < from.Length ? from[i] : "", z = j >= 0 && j < to.Length ? to[j] : "";
+                string src, dst, target;
+                before.TryGetValue(a, out src); after.TryGetValue(z, out dst);
+                if (a == z && src == dst) return true;
+                if (!english) return false;
+                if (!targets.TryGetValue(a, out target)) target = Target(a, null);
+                int id;
+                return target != null && target == dst && int.TryParse(z, out id) && id >= 164;
+            };
+        }
+    }
+
     public static class Writer
     {
         static string S(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : null; }
         static bool B(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) && v is bool && (bool)v; }
         static double? D(Dictionary<string, object> d, string k) { object v; if (d != null && d.TryGetValue(k, out v) && v != null) { try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { } } return null; }
 
-        public static Dictionary<string, object> Write(byte[] src, Dictionary<string, object> req, out byte[] output)
+        public static Dictionary<string, object> Write(byte[] src, Dictionary<string, object> req, out byte[] output) { LayoutPlan plan; List<object> preview; return Write(src, req, out output, out plan, out preview); }
+
+        // layoutMode が grid_pdf_fit のときは、有効視覚枠への収め込み（LayoutPlan）を先に決めてから書く。
+        public static Dictionary<string, object> Write(byte[] src, Dictionary<string, object> req, out byte[] output, out LayoutPlan plan, out List<object> preview)
         {
             string direction = S(req, "direction") ?? "ja_to_en";
             string overflowMode = S(req, "overflowMode") ?? "wrap_and_report";
@@ -1588,7 +1731,10 @@ namespace YakuV0
                     reqItems[id] = d; int p = id.IndexOf("::"); if (p > 0) sheets.Add(id.Substring(0, p));
                 }
             var book = Book.Load(src);
+            if (S(req, "layoutMode") == "grid_pdf_fit" && direction == "ja_to_en") EnglishDates.Apply(book);
             var disc = Scanner.Discover(book, direction, sheets);
+            plan = S(req, "layoutMode") == "grid_pdf_fit" ? new LayoutPlan(book, disc, reqItems, req) : null;
+            bool truncated = false; preview = plan != null && B(req, "preview") ? plan.Preview(out truncated) : null;
             var translatedCells = new Dictionary<string, string>();
             var hfRepl = new Dictionary<XElement, Dictionary<int, string>>();
             var results = new List<object>();
@@ -1596,7 +1742,8 @@ namespace YakuV0
             {
                 Dictionary<string, object> ri; if (!reqItems.TryGetValue(it.LocalId, out ri)) continue;
                 string text = S(ri, "text");
-                if (text == null || B(ri, "keepSource"))
+                if (plan != null && text == null) text = it.Text;
+                if (text == null || (plan == null && B(ri, "keepSource")))
                 {
                     // Source text is kept, but an explicit S4 layout adjustment (wrap / size) still applies to the cell.
                     var kres = new Dictionary<string, object>();
@@ -1624,7 +1771,8 @@ namespace YakuV0
                 var res = new Dictionary<string, object>();
                 res["itemId"] = it.LocalId; res["styleFallback"] = fb; res["wrapApplied"] = false;
                 res["originalFontSizePt"] = it.FontSize; res["currentFontSizePt"] = it.FontSize; res["canWrap"] = false; res["canShrink"] = false; res["reasonCode"] = null; res["ratio"] = 0.0;
-                if (it.Kind == "cell") WriteCell(book, disc, it, runs, plain, ri, arial, overflowMode, res, translatedCells);
+                ItemFit fit = null; if (plan != null) plan.Fits.TryGetValue(it.LocalId, out fit);
+                if (it.Kind == "cell") WriteCell(book, disc, it, runs, plain, ri, arial, overflowMode, res, translatedCells, fit);
                 else if (it.Kind == "shape" || (it.Kind == "chart" && it.Para != null))
                 {
                     Rich.RebuildDmlParagraph(it.Para, runs, arial, arial);
@@ -1639,12 +1787,13 @@ namespace YakuV0
                 else if (it.Kind == "header_footer")
                 {
                     Dictionary<int, string> m; if (!hfRepl.TryGetValue(it.HfElem, out m)) { m = new Dictionary<int, string>(); hfRepl[it.HfElem] = m; }
-                    m[it.HfSeg] = plain.Replace("\n", " ");
+                    m[it.HfSeg] = HeaderFooter.Join(it, plain.Replace("\n", " "), direction == "ja_to_en");
                     book.Modified.Add(book.SheetByName[it.Sheet].Path);
                 }
                 results.Add(res);
             }
             foreach (var kv in hfRepl) kv.Key.Value = HeaderFooter.Rebuild(HeaderFooter.Tokenize(kv.Key.Value), kv.Value, arial);
+            if (plan != null) plan.Apply();
             int txUpdated = 0, cacheUpdated = 0;
             foreach (var tl in disc.TxLinks)
             {
@@ -1687,7 +1836,9 @@ namespace YakuV0
                 XDocument d; if (book.Parts.TryGetValue(p, out d)) repl[p] = Util.SaveXml(d);
             }
             output = book.Zip.Rewrite(repl);
-            return (Dictionary<string, object>)Util.J("ok", true, "results", results, "modifiedParts", repl.Keys.OrderBy(x => x).ToList(), "txLinkUpdated", txUpdated, "chartCacheUpdated", cacheUpdated);
+            var answer = (Dictionary<string, object>)Util.J("ok", true, "results", results, "modifiedParts", repl.Keys.OrderBy(x => x).ToList(), "txLinkUpdated", txUpdated, "chartCacheUpdated", cacheUpdated);
+            if (plan != null) { answer["layout"] = plan.Summary(); answer["previewTruncated"] = truncated; }
+            return answer;
         }
 
         static string FindPartOf(Book b, XElement e)
@@ -1695,7 +1846,7 @@ namespace YakuV0
             var root = e.Document; foreach (var kv in b.Parts) if (object.ReferenceEquals(kv.Value, root)) return kv.Key; return null;
         }
 
-        static void WriteCell(Book book, Discovery disc, Item it, List<Run> runs, string plain, Dictionary<string, object> ri, bool arial, string overflowMode, Dictionary<string, object> res, Dictionary<string, string> translatedCells)
+        static void WriteCell(Book book, Discovery disc, Item it, List<Run> runs, string plain, Dictionary<string, object> ri, bool arial, string overflowMode, Dictionary<string, object> res, Dictionary<string, string> translatedCells, ItemFit fit)
         {
             var sheet = book.SheetByName[it.Sheet];
             var c = it.Cell; int s = Book.StyleIndex(c);
@@ -1733,7 +1884,14 @@ namespace YakuV0
                 double lines = Math.Ceiling(ratio); double cap = capacityHt > 0 ? Math.Floor(capacityHt / (origSize * 1.3)) : 99;
                 if (lines > cap) reason = "height_overflow_risk";
             }
-            int newS = book.CloneXf(s, arial, newSize, wrap && !alreadyWrap);
+            int newS;
+            if (fit == null) newS = book.CloneXf(s, arial, newSize, wrap && !alreadyWrap);
+            else
+            {
+                newSize = Math.Abs(fit.Size - origSize) < 0.01 ? (double?)null : fit.Size; wrap = fit.Wrap; reason = fit.Overflow ? "length_overflow" : null;
+                newS = fit.Adjusted ? book.FitXf(s, newSize, fit.Wrap, fit.Shrink, fit.Turned ? (int?)90 : null) : s;
+                alreadyWrap = false;
+            }
             var si = Rich.BuildSml(NS.S + "si", runs, arial, newSize, origSize, false);
             string t = Util.Attr(c, "t");
             if (t == "s" && book.Sst != null)
@@ -1815,7 +1973,50 @@ namespace YakuV0
             structure[tag + "|childOrder"] = string.Join(",", root.Elements().Select(e => e.Name.LocalName).ToArray());
         }
 
-        public static Dictionary<string, object> Verify(byte[] orig, byte[] output)
+        static string Without(XElement e, params string[] attributes) { if (e == null) return ""; var c = new XElement(e); foreach (var a in attributes) c.SetAttributeValue(a, null); return c.HasAttributes || c.HasElements ? c.ToString(SaveOptions.DisableFormatting) : ""; }
+
+        // 体裁調整で変わってよいのは pageSetup の倍率（元の値か 85% 以上）と、その要素の追加だけ。
+        static bool LayoutOnly(string key, XElement before, XElement after, string was, string now)
+        {
+            if (key.EndsWith("|childOrder")) return string.Join(",", now.Split(',').Where(x => x != "pageSetup").ToArray()) == was;
+            if (!key.EndsWith("|pageSetup")) return false;
+            var free = new[] { "scale", "fitToWidth", "fitToHeight" }; if (Without(before, free) != Without(after, free)) return false;
+            double a = 100, b = 100; if (Util.Attr(before, "scale") != null) a = double.Parse(Util.Attr(before, "scale"), CultureInfo.InvariantCulture); if (Util.Attr(after, "scale") != null) b = double.Parse(Util.Attr(after, "scale"), CultureInfo.InvariantCulture);
+            return b >= Math.Min(a, 85) && b <= Math.Max(a, 100);
+        }
+
+        // セルの集合と、文字の大きさ・配置を除いた書式（表示形式・罫線・塗り・保護・フォント名）。
+        static List<string> Facets(Book b, SheetInfo s)
+        {
+            var xfs = b.CellXfs(); var fonts = b.Fonts(); var cache = new Dictionary<int, string>(); var list = new List<string>();
+            foreach (var kv in s.Cells)
+            {
+                int i = Book.StyleIndex(kv.Value); string v;
+                if (!cache.TryGetValue(i, out v))
+                {
+                    var xf = i >= 0 && i < xfs.Count ? xfs[i] : null; int f; int.TryParse(Util.Attr(xf, "fontId"), out f); var font = f >= 0 && f < fonts.Count ? new XElement(fonts[f]) : null; if (font != null) Rich.Sort(font, Rich.FontOrder).Elements(NS.S + "sz").Remove();
+                    var p = xf == null ? null : xf.Element(NS.S + "protection"); var al = xf == null ? null : xf.Element(NS.S + "alignment");
+                    v = string.Join("|", new[] { Util.Attr(xf, "borderId"), Util.Attr(xf, "fillId"), p == null ? "" : p.ToString(SaveOptions.DisableFormatting), font == null ? "" : font.ToString(SaveOptions.DisableFormatting), Util.Attr(al, "horizontal"), Util.Attr(al, "vertical"), Util.Attr(al, "indent") });
+                    cache[i] = v;
+                }
+                list.Add(kv.Key.ToString(CultureInfo.InvariantCulture) + "|" + v);
+            }
+            return list;
+        }
+
+        // 図形は、文字・文字の大きさ・内側余白を除いて同じであること。
+        static string DrawingShape(byte[] part)
+        {
+            var d = Util.LoadXml(part);
+            foreach (var p in d.Descendants(NS.A + "p")) p.Elements().Where(e => e.Name != NS.A + "pPr").Remove();
+            foreach (var body in d.Descendants(NS.A + "bodyPr")) foreach (var a in new[] { "lIns", "tIns", "rIns", "bIns" }) body.SetAttributeValue(a, null);
+            return d.Root.ToString(SaveOptions.DisableFormatting);
+        }
+
+        public static Dictionary<string, object> Verify(byte[] orig, byte[] output) { return Verify(orig, output, false); }
+
+        // allowLayoutAdjust：数式・数値・シート構成・結合・定義名・入力規則・条件付き書式・リンク・保護・VBA は同じ厳しさで見たまま、体裁調整分だけを許す。
+        public static Dictionary<string, object> Verify(byte[] orig, byte[] output, bool allowLayoutAdjust, bool english = true)
         {
             var reasons = new List<string>();
             RawZip zo, zn;
@@ -1856,7 +2057,25 @@ namespace YakuV0
                 formulaCount = fo.Count; numericCount = no.Count;
                 if (Digest(fo) != Digest(fn)) reasons.Add("formula cells changed");
                 if (Digest(no) != Digest(nn)) reasons.Add("numeric cells changed");
-                foreach (var kv in so2) { string v; if (!sn2.TryGetValue(kv.Key, out v) || v != kv.Value) reasons.Add("structure changed: " + kv.Key); }
+                foreach (var kv in so2)
+                {
+                    string v; if (sn2.TryGetValue(kv.Key, out v) && v == kv.Value) continue;
+                    string name = kv.Key.Substring(0, kv.Key.LastIndexOf('|'));
+                    if (allowLayoutAdjust && v != null && LayoutOnly(kv.Key, bo.SheetByName[name].Doc.Root.Element(NS.S + "pageSetup"), bn.SheetByName[name].Doc.Root.Element(NS.S + "pageSetup"), kv.Value, v)) continue;
+                    reasons.Add("structure changed: " + kv.Key);
+                }
+                if (allowLayoutAdjust)
+                {
+                    var sameFormat = EnglishDates.Compare(bo, bn, english);
+                    foreach (var s in bo.Sheets.Where(x => x.IsWorksheet))
+                    {
+                        var other = bn.SheetByName[s.Name];
+                        if (Digest(Facets(bo, s)) != Digest(Facets(bn, other)) ||
+                            s.Cells.Any(kv => !sameFormat(Book.StyleIndex(kv.Value), Book.StyleIndex(other.Cells[kv.Key]))))
+                            reasons.Add("cell format changed: " + s.Name);
+                    }
+                    foreach (var p in changed.Where(x => x.StartsWith("xl/drawings/", StringComparison.OrdinalIgnoreCase))) if (DrawingShape(zo.Read(p)) != DrawingShape(zn.Read(p))) reasons.Add("drawing changed: " + p);
+                }
             }
             catch (Exception ex) { reasons.Add("reload: " + ex.Message); }
             if (hasMacros)
@@ -1932,13 +2151,83 @@ namespace YakuV0
             if (opt.ContainsKey("sheets") && opt["sheets"] is object[]) sheets = new HashSet<string>(((object[])opt["sheets"]).Select(x => Convert.ToString(x)));
             var b = Book.Load(ReadShared(path));
             var d = Scanner.Discover(b, direction, sheets);
-            var items = d.Items.Select(i => (object)Util.J("itemId", i.LocalId, "sheet", i.Sheet, "sheetIndex", i.SheetIndex, "targetKind", i.Kind, "address", i.Address,
-                "role", i.Role, "text", i.Text, "styleIds", i.Plan.StyleIds, "layer", i.Plan.Layer, "presetFallback", i.Plan.PresetFallback, "fontSizePt", i.FontSize,
-                "ctx", i.Ctx, "textLinkSource", i.TextLinkSource, "shapeName", i.ShapeName)).ToList();
+            var items = d.Items.Select(ItemJson).ToList();
             var skipped = d.Skipped.Values.Select(u => (object)Util.J("sheet", u.Sheet, "reasonCode", u.ReasonCode, "addresses", u.Addresses, "count", u.Addresses.Count)).ToList();
             var texts = new Dictionary<string, object>(); foreach (var kv in d.SheetTexts) texts[kv.Key] = kv.Value;
             return Util.Json().Serialize(Util.J("items", items, "untranslated", skipped, "sheetTexts", texts, "hasMacros", b.HasMacros, "sheets", SheetSummaries(b, d)));
         }
+
+        static object ItemJson(Item i)
+        {
+            return Util.J("itemId", i.LocalId, "sheet", i.Sheet, "sheetIndex", i.SheetIndex, "targetKind", i.Kind, "address", i.Address,
+                "role", i.Role, "text", i.Text, "styleIds", i.Plan.StyleIds, "layer", i.Plan.Layer, "presetFallback", i.Plan.PresetFallback, "fontSizePt", i.FontSize,
+                "ctx", i.Ctx, "textLinkSource", i.TextLinkSource, "shapeName", i.ShapeName);
+        }
+
+        static Dictionary<string, object> Request(string json) { return (Dictionary<string, object>)Util.Json().DeserializeObject(json); }
+
+        // 隔離 Excel に測らせる対象：列幅の種類ごとの代表列、自動行高の行、表示文字が要る数値セル。
+        public static string MeasurePlan(string path)
+        {
+            var b = Book.Load(ReadShared(path)); var list = new List<object>(); int texts = 600;
+            foreach (var s in b.Sheets.Where(x => x.IsWorksheet && x.State == "visible"))
+            {
+                var cols = new Dictionary<string, object>(); int end = Math.Max(s.MaxCol, 60) + 40; foreach (var x in s.Cols) if (x[0] <= 16384) end = Math.Max(end, (int)Math.Min(x[0] + 1, 16384));
+                for (int c = 1; c <= Math.Min(end, 16384); c++) { string k = SheetLayout.WidthKey(s, c); if (!cols.ContainsKey(k) && !s.ColHidden(c)) cols[k] = c; }
+                var rows = new List<int>(); var shown = new List<string>(); var data = s.Doc.Root.Element(NS.S + "sheetData"); int last = 0;
+                if (data != null) foreach (var row in data.Elements(NS.S + "row"))
+                    {
+                        int r; if (!int.TryParse(Util.Attr(row, "r"), out r)) r = last + 1; last = r; if (s.HiddenRows.Contains(r)) continue;
+                        if (Util.Attr(row, "ht") == null && row.HasElements && rows.Count < 3000) rows.Add(r);
+                        foreach (var c in row.Elements(NS.S + "c"))
+                        {
+                            string t = Util.Attr(c, "t"); int rr, cc; if (texts <= 0 || c.Element(NS.S + "v") == null || (t != null && t != "n" && t != "d") || !Util.ParseCell(Util.Attr(c, "r"), out rr, out cc)) continue;
+                            shown.Add(rr.ToString(CultureInfo.InvariantCulture) + "," + cc.ToString(CultureInfo.InvariantCulture)); texts--;
+                        }
+                    }
+                list.Add(Util.J("name", s.Name, "cols", cols, "rows", rows, "texts", shown));
+            }
+            return Util.Json().Serialize(Util.J("sheets", list));
+        }
+
+        // Extract に、シートの寸法・罫線・塗り・配置・印刷設定・図形の矩形と、項目ごとの有効視覚枠・文字数の目安（charBudget）を加えたもの。
+        public static string ExtractLayout(string path, string optionsJson)
+        {
+            var opt = Request(optionsJson); object v;
+            string direction = opt.TryGetValue("direction", out v) && v != null ? Convert.ToString(v) : "ja_to_en";
+            var sheets = opt.TryGetValue("sheets", out v) && v is object[] ? new HashSet<string>(((object[])v).Select(x => Convert.ToString(x))) : null;
+            var b = Book.Load(ReadShared(path)); var d = Scanner.Discover(b, direction, sheets); var plan = new LayoutPlan(b, d, null, opt); bool truncated;
+            var items = d.Items.Select(i =>
+            {
+                var o = (Dictionary<string, object>)ItemJson(i); ItemFit f;
+                if (plan.Fits.TryGetValue(i.LocalId, out f)) foreach (var kv in (Dictionary<string, object>)plan.Describe(f)) if (kv.Key.StartsWith("effective") || kv.Key == "charBudget" || kv.Key == "multiline" || kv.Key == "wrap" || kv.Key == "shrinkToFit") o[kv.Key] = kv.Value;
+                return (object)o;
+            }).ToList();
+            var texts = new Dictionary<string, object>(); foreach (var kv in d.SheetTexts) texts[kv.Key] = kv.Value;
+            // cells を false にすると、シートはページ設定だけを返す（訳すだけのときに大きな一覧を往復させない）。
+            var pages = plan.Preview(out truncated, !(opt.TryGetValue("cells", out v) && v is bool && !(bool)v));
+            return Util.Json().Serialize(Util.J("items", items, "sheetTexts", texts, "hasMacros", b.HasMacros, "sheets", pages, "previewTruncated", truncated));
+        }
+
+        // 収め込みつきの書込み。戻り値は [結果 JSON, プレビュー JSON, 印刷 HTML]（後の 2 つは preview / html を求めたときだけ）。
+        public static string[] WriteLayout(string srcPath, string outPath, string requestJson)
+        {
+            var req = Request(requestJson); req["layoutMode"] = "grid_pdf_fit"; byte[] output; LayoutPlan plan; List<object> preview; object v;
+            bool html = req.TryGetValue("html", out v) && v is bool && (bool)v; if (html) req["preview"] = true;
+            var res = Writer.Write(ReadShared(srcPath), req, out output, out plan, out preview);
+            File.WriteAllBytes(outPath, output);
+            return new[] { Util.Json().Serialize(res), preview == null ? "[]" : Util.Json().Serialize(preview), html ? PrintHtml.Build(plan, preview) : "" };
+        }
+
+        // 原本のままの印刷 HTML（Excel が無い環境の原本 PDF 用）。
+        public static string PrintSource(string path, string optionsJson)
+        {
+            var b = Book.Load(ReadShared(path)); var opt = Request(optionsJson); object v; bool truncated;
+            var plan = new LayoutPlan(b, Scanner.Discover(b, opt.TryGetValue("direction", out v) ? Convert.ToString(v) : "ja_to_en", null), null, opt);
+            return PrintHtml.Build(plan, plan.Preview(out truncated));
+        }
+
+        public static void WriteInspectionCopy(string path, string outPath) { File.WriteAllBytes(outPath, InspectionCopy.Build(ReadShared(path))); }
 
         public static string Write(string srcPath, string outPath, string requestJson)
         {
@@ -1951,7 +2240,17 @@ namespace YakuV0
 
         public static string Verify(string srcPath, string outPath)
         {
-            return Util.Json().Serialize(Verifier.Verify(ReadShared(srcPath), ReadShared(outPath)));
+            return Verify(srcPath, outPath, false);
+        }
+
+        public static string Verify(string srcPath, string outPath, bool allowLayoutAdjust, string direction)
+        {
+            return Util.Json().Serialize(Verifier.Verify(ReadShared(srcPath), ReadShared(outPath), allowLayoutAdjust, direction == "ja_to_en"));
+        }
+
+        public static string Verify(string srcPath, string outPath, bool allowLayoutAdjust)
+        {
+            return Util.Json().Serialize(Verifier.Verify(ReadShared(srcPath), ReadShared(outPath), allowLayoutAdjust));
         }
     }
 }

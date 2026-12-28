@@ -1,9 +1,9 @@
-﻿$script:YakuAppRoot=Split-Path $PSScriptRoot
+﻿$script:YakuAppRoot=[IO.Path]::GetDirectoryName($PSScriptRoot)
 function Set-YakuAppRoot([string]$Path){$script:YakuAppRoot=[IO.Path]::GetFullPath($Path)}
 function Get-YakuAppRoot { $script:YakuAppRoot }
 function Get-YakuDataDir {
     $dir=$env:YAKULINGO_V0_DATA_ROOT
-    if(!$dir){$dir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'YakuLingo\v0'}
+    if(!$dir){$dir=[IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'),'YakuLingo\v0')}
     [IO.Directory]::CreateDirectory($dir).FullName
 }
 function Publish-YakuFile($TempPath,$Destination) {

@@ -316,7 +316,7 @@ Invoke-Case Server 'PrewarmLifecycle' {
     Invoke-TestHost "$app\Start-YakuLingo.ps1" {
         Wait-TestBridge ready 20
         $info=[IO.File]::ReadAllText("$dir\bridge.json") | ConvertFrom-Json
-        Assert-Phase ($info.version -ceq '0.3.3' -and $info.clientName -ceq 'YakuLingo' -and $info.resident -eq $false) 'bridge metadata'
+        Assert-Phase ($info.version -ceq '0.4.1' -and $info.clientName -ceq 'YakuLingo' -and $info.resident -eq $false) 'bridge metadata'
         $ids.hostId=$info.pid
         Register-TestProcess $ids.hostId
         $ids.child=(Get-Content "$dir\mock-events.jsonl" -Encoding UTF8 | ConvertFrom-Json | Where-Object op -eq child).childPid
@@ -434,5 +434,34 @@ Invoke-Case Server 'BackCheckOnDemand' {
                 Assert-Phase (($encoding.GetString($bytes) -replace '[\s-]','') -notmatch $marker) 'review persisted'
             }
         }
+    }
+}
+
+Invoke-Case Server 'CustomThemes' {
+    Invoke-TestHost "$app\Start-YakuLingo.ps1" {
+        $defaults=(Send-TestHttp /api/settings GET $null $headers).body|ConvertFrom-Json
+        Assert-Phase ($defaults.uiLang -ceq 'ja' -and $defaults.trayResident -ceq 'off') 'language/tray defaults'
+        foreach($bad in @{uiLang='fr'},@{trayResident=$true},@{preset='custom:123456789abc"'}){
+            Assert-Phase ((Send-TestHttp /api/settings POST $bad $headers).status -eq 400) 'unsafe setting'
+        }
+        $badHeaders=$headers.Clone()
+        $badHeaders.Remove('X-Yaku-Session')
+        foreach($route in '/api/window/open','/api/themes'){
+            Assert-Phase ((Send-TestHttp $route POST @{} $badHeaders).status -eq 401) 'unauthenticated operation'
+        }
+        $theme=@{name='Ocean';hue=360;accentHue=0;surface='vivid';extra='ignored'}
+        $made=(Send-TestHttp /api/themes POST $theme $headers).body|ConvertFrom-Json
+        Assert-Phase ($made.id -cmatch '^custom:[a-f0-9]{12}$' -and $made.themes.Count -eq 1) 'theme not created'
+        $file="$env:YAKULINGO_V0_DATA_ROOT\custom_themes.json"
+        $stored=[IO.File]::ReadAllText($file)|ConvertFrom-Json
+        Assert-Phase (!(Compare-Object @('id','name','hue','accentHue','surface') @($stored.themes[0].PSObject.Properties.Name))) 'theme persistence fields'
+        $theme.id=$made.id
+        $theme.surface='neutral'
+        Assert-Phase (((Send-TestHttp /api/themes PUT $theme $headers).body|ConvertFrom-Json).themes[0].surface -ceq 'neutral') 'theme update'
+        $theme.hue=361
+        Assert-Phase ((Send-TestHttp /api/themes PUT $theme $headers).status -eq 400) 'invalid hue'
+        $saved=(Send-TestHttp /api/settings POST @{uiLang='en';trayResident='on';preset=$made.id} $headers).body|ConvertFrom-Json
+        Assert-Phase ($saved.uiLang -ceq 'en' -and $saved.trayResident -ceq 'on' -and (Send-TestHttp "/?token=$($info.token)" GET $null @{}).body.Contains('data-preset="'+$made.id+'"')) 'custom first paint'
+        Assert-Phase ((Send-TestHttp /api/themes DELETE @{id=$made.id} $headers).status -eq 200 -and ((Send-TestHttp /api/themes GET $null $headers).body|ConvertFrom-Json).themes.Count -eq 0 -and ((Send-TestHttp /api/settings GET $null $headers).body|ConvertFrom-Json).preset -ceq 'space') 'theme deletion'
     }
 }

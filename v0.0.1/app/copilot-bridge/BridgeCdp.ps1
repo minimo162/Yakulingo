@@ -5,10 +5,10 @@
     @{Port=[int]$lines[0];Path=$lines[1]}
 }
 
-function Connect-BridgeSocket($Port,$Path) {
+function Connect-BridgeSocket($Port,$Path,[int]$TimeoutMs=5000) {
     $socket=[Net.WebSockets.ClientWebSocket]::new()
     $socket.Options.Proxy=$null
-    $cancel=[Threading.CancellationTokenSource]::new(5000)
+    $cancel=[Threading.CancellationTokenSource]::new($TimeoutMs)
     try {
         $null=$socket.ConnectAsync([uri]"ws://127.0.0.1:$Port$Path",$cancel.Token).GetAwaiter().GetResult()
         $socket
@@ -38,6 +38,8 @@ function Invoke-BridgeCdp($Method,[hashtable]$Parameters) {
             if ($bridgeReadingResponse) { throw (New-BridgeFailure cdp_disconnected socket_not_open) }
             Connect-BridgeTab
         }
+        # つなぎ直しの間に取り消されていれば、画面を動かす命令を出さない。
+        if ($Parameters['userGesture']) { Assert-BridgeActive $context }
         Send-BridgeCdpCommand $session $Method $Parameters
     } finally { [Threading.Monitor]::Exit($session) }
 }
@@ -127,7 +129,7 @@ function Get-BridgePageOrigin([switch]$InitialWait) {
     Get-BridgeOrigin $result.result.value
 }
 
-$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,markStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,latest,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
+$bridgeDomNames='all,visible,label,buttons,editor,composer,composerReady,lexicalState,inputDiag,chipSel,fresh,model,selectedModel,selectModel,recoverModel,clearImplicitModel,hasLimitBanner,markStaleBanners,clearStaleBanners,uploadInput,ensureAuto,plusButton,chooserProbe,plusPoint,fallbackInput,uploadSel,uploadItem,markInputs,newFileInput,resetInlineAttachments,markInlineAttachments,trayScope,tray,trayReport,residualError,latest,revealCode,promptBody,promptText,lexicalText,inputLength,sendButton,sendState'
 
 function Get-BridgeDomScript {
     'globalThis.__copilotBridgeDom=()=>{'+$session.Dom+";return {$bridgeDomNames};};"
@@ -148,6 +150,8 @@ function Invoke-BridgePage([string]$Script,[hashtable]$Data=@{},[switch]$Node,[s
     $retried=$false
     $injected=$false
     while ($true) {
+        # 場所の確認や補助関数の読み直しに時間がかかった間の取り消しを、送信などの操作の直前で受ける。
+        if ($UserGesture) { Assert-BridgeActive $context }
         $reply=Invoke-BridgeCdp Runtime.evaluate $params
         if ($reply.result.type -cne 'string') { break }
         if ($reply.result.value -ceq $originMismatch) {
@@ -176,16 +180,24 @@ function Get-BridgeSigninStatus([switch]$InitialWait) {
     $status
 }
 
+function Update-BridgeTaskbar {
+    # 表示の調整だけに失敗しても、会話やサインインは継続する。
+    try { $null=$Options.Group.UpdateTaskbar($session.Browser.Child) }
+    catch { Write-Verbose 'Taskbar update skipped' }
+}
+
 function Show-BridgeWindow {
     New-BridgeTab
     $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{left=100;top=100}}
+    Update-BridgeTaskbar
     $null=Invoke-BridgeCdp Page.bringToFront @{}
-    Open-BridgePage ($BridgeOrigins[0]+'/chat')
+    Open-BridgePage $BridgeChatUrl
 }
 
 function Hide-BridgeWindow {
     if ($session['WindowId']) {
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{left=-32000;top=-32000}}
+        Update-BridgeTaskbar
     }
 }
 
@@ -223,7 +235,8 @@ function Start-Warmup {
     try {
         $file=[IO.Path]::Combine($Options.Profile,'DevToolsActivePort')
         $before=[IO.File]::GetLastWriteTimeUtc($file)
-        $arguments='--user-data-dir="{0}" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --disable-background-mode --window-position=-32000,-32000 --window-size=1280,900 about:blank' -f $Options.Profile.TrimEnd('\')
+        # 見えないページの優先度を下げさせない。下がると、CPU が混んだときに応答が十数秒止まって接続が切れる。
+        $arguments='--user-data-dir="{0}" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check --disable-background-mode --hide-crash-restore-bubble --disable-extensions --disable-sync --disable-renderer-backgrounding --window-position=-32000,-32000 --window-size=1280,900 about:blank' -f $Options.Profile.TrimEnd('\')
         $browser.Child=$Options.Group.Start($binary,$arguments)
         do {
             Assert-BridgeActive $context
@@ -234,6 +247,7 @@ function Start-Warmup {
             catch { if ($_.Exception.Message -ne 'cdp_disconnected') { throw } }
         } while ($true)
         $browser.Socket=Connect-BridgeSocket $endpoint.Port $endpoint.Path
+        Update-BridgeTaskbar
     } catch {
         try { Dispose }
         catch { Write-Warning 'Edge cleanup failed' }
@@ -241,16 +255,48 @@ function Start-Warmup {
     }
 }
 
-function Dispose {
-    $browser=$session.Browser
+# Group を渡すと、本体の後に残る補助プロセスも含めて、いなくなるまで待つ。
+function Stop-BridgeBrowser($Browser,[int]$TimeoutMs=15000,$Group=$null) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $killed=$false
     try {
-        if ($browser.Socket) { $browser.Socket.Dispose() }
-        if ($browser.Child) {
-            if (!$browser.Child.HasExited) { $browser.Child.Kill(); $null=$browser.Child.WaitForExit(5000) }
-            $browser.Child.Dispose()
+        if ($Browser.Child -and !$Browser.Child.HasExited) {
+            if ($Browser.Socket) {
+                $Browser.Deadline=[datetime]::UtcNow.AddMilliseconds($TimeoutMs)
+                try {
+                    if ($Browser.Socket.State -ne 'Open') {
+                        $Browser.Socket.Dispose()
+                        $endpoint=Get-BridgeEndpoint
+                        $Browser.Socket=Connect-BridgeSocket $endpoint.Port $endpoint.Path 1000
+                    }
+                    $null=Send-BridgeCdpCommand $Browser Browser.close @{}
+                } catch { Write-Verbose 'Browser close reply unavailable' }
+                $left=[Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
+                $null=$Browser.Child.WaitForExit([int]$left)
+            }
+            if (!$Browser.Child.HasExited) {
+                $killed=$true
+                try { $Browser.Child.Kill() } catch { if (!$Browser.Child.HasExited) { throw } }
+                $null=$Browser.Child.WaitForExit(2000)
+            }
+        }
+        if ($Group -and $Group.PSObject.Methods['WaitForExit']) {
+            $left=if ($killed) { 0 } else { [Math]::Max(3000,$TimeoutMs-$timer.ElapsedMilliseconds) }
+            if (!$Group.WaitForExit([int]$left) -and !$Group.Terminate(5000)) { Write-Warning 'Edge processes remain' }
         }
     } finally {
-        $browser.Child=$browser.Socket=$null
+        try { if ($Browser.Socket) { $Browser.Socket.Dispose() } }
+        finally {
+            if ($Browser.Child) { $Browser.Child.Dispose() }
+            $Browser.Child=$Browser.Socket=$null
+            $Browser.Remove('Deadline')
+        }
+    }
+}
+
+function Dispose {
+    try { Stop-BridgeBrowser $session.Browser -Group $Options['Group'] }
+    finally {
         Exit-BridgeEdgeProfile $Options.Profile
         $Shared.ProfileLock='free'
     }
@@ -285,12 +331,14 @@ function Initialize-BridgeSocket($Port) {
 function New-BridgeTab {
     $session.Target=(Invoke-BridgeBrowserCdp Target.createTarget @{url='about:blank';newWindow=$true;background=$true}).targetId
     try {
+        Update-BridgeTaskbar
         $session.WindowId=(Invoke-BridgeBrowserCdp Browser.getWindowForTarget @{targetId=$session.Target}).windowId
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{windowState='normal'}}
         $offset=-32000+48*$Slot.Index
         $null=Invoke-BridgeBrowserCdp Browser.setWindowBounds @{windowId=$session.WindowId;bounds=@{
             left=$offset;top=$offset;width=1280;height=900
         }}
+        Update-BridgeTaskbar
         Initialize-BridgeSocket (Get-BridgeEndpoint).Port
     } catch {
         Close-BridgeTab
@@ -353,7 +401,7 @@ function Connect-BridgeTab {
     if ($session['Agent']) { Open-BridgeAgentPage $session.InitialUrl }
     elseif ($session['ConversationUrl']) { Resume-BridgeConversation $session.ConversationUrl }
     else {
-        Open-BridgePage ($BridgeOrigins[0]+'/chat')
+        Open-BridgePage $BridgeChatUrl
         Wait-BridgePage
     }
 }
@@ -402,15 +450,91 @@ function Open-AgentChat($Url,[switch]$SkipAuto) {
     if (!$SkipAuto) { Select-BridgeModel Auto }
 }
 
+$bridgeNewChatScript='const b=buttons.find(n=>n.dataset.testid==="new-chat-button"||/^(New chat|新しいチャット)/i.test(label(n)));if(b)b.click();return !!b;'
+$bridgeTabMaxTurns=50
+
+# 発言も回答も下書きも添付もなく、前の回答のエラーも残っていない、入力できる新しいチャットか。
+function Test-BridgeChatReset {
+    try { Invoke-BridgePage 'return fresh()&&composerReady()&&!residualError()&&!/^\/chat\/conversation\/[^/]/.test(location.pathname)&&clearStaleBanners();' }
+    catch {
+        # 画面の切り替わりの途中では、評価の場所が消えることがある。
+        if ($_.Exception.Message -cne 'cdp_error') { throw }
+        $false
+    }
+}
+
+function Wait-BridgeChatReset([datetime]$Until) {
+    $clear=0
+    for ($poll=0;[datetime]::UtcNow -lt $Until;$poll++) {
+        Assert-BridgeActive $context
+        # 描き直しの一瞬だけ空に見えた画面を、戻ったと数えない。
+        if (Test-BridgeChatReset) { $clear++ } else { $clear=0 }
+        if ($clear -ge 2) { return $true }
+        Start-Sleep -Milliseconds (Get-BridgeBackoffMs $poll)
+    }
+    $false
+}
+
+# 終わった会話のタブを、閉じずに新しいチャットへ戻す。同じタブを使い続けられるときは $true。
+# 時間切れ、切断、想定外の場所では、そのタブを残さずに閉じて作り直し、$false を返す。
+function Reset-BridgeChatTab {
+    $kept=$false
+    if ($session['Target'] -and $session['Socket'] -and $session.Socket.State -eq 'Open' -and !$session['Agent'] -and
+        [int]$session['TabTurns'] -lt $bridgeTabMaxTurns) {
+        $clock=$context.Clock
+        $now=[datetime]::UtcNow
+        $limit=$now.AddSeconds(6)
+        $context.Clock=@{Last=$now;End=$limit}
+        $session.Deadline=$limit
+        # つなぎ直しの処理に、気づかないうちに別のタブを作らせない。
+        $bridgeReadingResponse=$true
+        try {
+            $session.Origin=Get-BridgePageOrigin
+            $kept=Test-BridgeChatReset
+            if (!$kept) {
+                if (Invoke-BridgePage $bridgeNewChatScript) { $kept=Wait-BridgeChatReset $now.AddSeconds(2) }
+                if (!$kept) {
+                    $null=Invoke-BridgeCdp Page.navigate @{url=$BridgeChatUrl}
+                    $kept=Wait-BridgeChatReset $limit
+                }
+                if ($kept) { $session.Origin=Get-BridgePageOrigin }
+            }
+        } catch {
+            $kept=$false
+            if ($context.Shared.Exit) { throw 'cancelled' }
+        } finally {
+            $session.Remove('Deadline')
+            $context.Clock=$clock
+            $bridgeReadingResponse=$false
+        }
+    }
+    foreach ($key in 'ResumePending','FailedLinks','PartialArtifacts') { $session.Remove($key) }
+    if (!$kept) {
+        $null=Open-NewChat
+        return $false
+    }
+    $session.ConversationUrl=$null
+    $session.Selected='Auto'
+    $true
+}
+
 function Open-NewChat {
     Close-BridgeTab
     New-BridgeTab
     $session.Selected='Auto'
-    Open-BridgePage ($BridgeOrigins[0]+'/chat')
+    Open-BridgePage $BridgeChatUrl
     Wait-BridgePage
     if (!(Invoke-BridgePage 'return fresh();')) {
-        $null=Invoke-BridgePage 'const b=buttons.find(n=>n.dataset.testid==="new-chat-button"||/^(New chat|新しいチャット)/i.test(label(n)));if(b)b.click();return !!b;'
+        $null=Invoke-BridgePage $bridgeNewChatScript
         while (!(Invoke-BridgePage 'return fresh();')) { Assert-BridgeActive $context; Start-Sleep -Milliseconds 150 }
+    }
+    $model=Get-BridgePreferredModel
+    if ($model -cne 'Auto') {
+        try { Select-BridgeModel $model; return }
+        catch {
+            if ($_.Exception.Message -eq 'model_limit') { Set-BridgeModelLimited $model -LimitScope $_.Exception.Data['limitScope'] }
+            elseif ($_.Exception.Message -ne 'model_unavailable') { throw }
+        }
     }
     Select-BridgeModel Auto -Discover:(!$Shared.ModelsScanned)
 }
@@ -454,7 +578,7 @@ function Select-BridgeModel($Name,[switch]$Discover,[switch]$ForceScan) {
             $scanned=$true
         }
         if ($step.state -eq 'ready' -and ($scanned -or $reason -ceq 'menu_incomplete_timeout')) { return }
-        if ($step.state -eq 'limited') { throw 'model_limit' }
+        if ($step.state -eq 'limited') { throw (New-BridgeLimitFailure $step) }
         if ($step.state -eq 'unavailable') { throw (New-BridgeFailure model_unavailable $reason) }
         $poll++
         Start-Sleep -Milliseconds 50

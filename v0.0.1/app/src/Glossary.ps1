@@ -87,6 +87,11 @@ function Set-YakuUserTerm([ValidateSet('POST','PUT','DELETE')]$Method,[string]$S
     Save-YakuData 'glossary.tsv' ($lines -join [Environment]::NewLine)
     $script:YakuGlossaryCache=$null
 }
+function Test-YakuUserTerm([string]$Text,$Direction){
+    $glossary=Get-YakuGlossary
+    $key=if($Direction -eq 'en_to_ja'){$glossary.Reverse[(Get-YakuEnglishKey $Text)]}else{Get-YakuGlossKey $Text}
+    $key -and $glossary.ExactSource.ContainsKey($key) -and $glossary.ExactSource[$key] -eq 'user'
+}
 function Get-YakuGlossary {
     param([switch]$Force)
     $dataDir = Join-Path (Get-YakuAppRoot) 'data'

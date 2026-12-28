@@ -5,7 +5,7 @@
     $launcher="$copy\src\Launcher.ps1"
     $source=[IO.File]::ReadAllText($launcher,[Text.Encoding]::UTF8)
     Assert-Phase ([regex]::Matches($source,'--app=http://').Count -eq 1) 'expected one Edge app launch'
-    [IO.File]::WriteAllText($launcher,$source.Replace('--app=http://','--headless --disable-background-networking --app=http://'),[Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText($launcher,$source.Replace('--app=http://','--headless --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --disable-background-networking --disable-gpu --disable-sync --disable-extensions --app=http://'),[Text.Encoding]::UTF8)
     $arguments='-NoProfile -STA -NonInteractive -ExecutionPolicy Bypass -File "{0}\tests\Start-TestHost.ps1" -AppRoot "{1}"' -f $dev,$copy
     $hostProcess=Start-Process "$PSHOME\powershell.exe" -ArgumentList $arguments -PassThru -WindowStyle Hidden
     try{
@@ -29,8 +29,35 @@
             Assert-Phase ($ready.status -eq 200) 'app ready'
             $discovery="$env:YAKULINGO_V0_DATA_ROOT\runtime\server.json"
             $windowInfo=if(Test-Path $discovery){[IO.File]::ReadAllText($discovery)|ConvertFrom-Json}
+            $opened=Send-TestHttp /api/window/open POST @{} $headers
+            Assert-Phase ($opened.status -eq 200 -and ($opened.body|ConvertFrom-Json).ok -and !$edgeHandle.HasExited) 'existing app window'
+            $endpoint="$env:YAKULINGO_V0_DATA_ROOT\tmp\ui\DevToolsActivePort"
+            $watch=[Diagnostics.Stopwatch]::StartNew()
+            $loaded=$false
+            do{
+                if($edgeHandle.HasExited -or $watch.Elapsed.TotalSeconds -gt 25){throw 'app page did not load'}
+                if([IO.File]::Exists($endpoint)){
+                    try{
+                        $debugPort=[int][IO.File]::ReadAllLines($endpoint)[0]
+                        $request=[Net.HttpWebRequest]::Create("http://127.0.0.1:$debugPort/json/list")
+                        $request.Proxy=$null
+                        $request.AllowAutoRedirect=$false
+                        $request.Timeout=1000
+                        $response=$request.GetResponse()
+                        try{
+                            $reader=[IO.StreamReader]::new($response.GetResponseStream())
+                            try{$pages=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
+                        }finally{$response.Dispose()}
+                        $loaded=@($pages | Where-Object {$_.type -eq 'page' -and $_.url.StartsWith("$base/") -and $_.title -like '*YakuLingo*'}).Count -gt 0
+                    }catch [Net.WebException]{}catch [IO.IOException]{}
+                }
+                if(!$loaded){Start-Sleep -Milliseconds 100}
+            }until($loaded)
+            $watch.Restart()
             $reply=Send-TestHttp /api/shutdown POST @{} $headers
-            Assert-Phase ($reply.status -eq 200 -and $hostProcess.WaitForExit(10000) -and $edgeHandle.WaitForExit(10000)) 'Edge did not exit'
+            Write-Host "shutdown HTTP $($watch.ElapsedMilliseconds)ms"
+            Assert-Phase ($reply.status -eq 200 -and $hostProcess.WaitForExit(90000) -and $edgeHandle.WaitForExit(0)) 'Edge did not exit before the host'
+            Write-Host "shutdown complete $($watch.ElapsedMilliseconds)ms"
             Assert-Phase ($windowInfo -and $windowInfo.pid -eq $hostProcess.Id -and $windowInfo.edgePid -eq $edgeProcess.ProcessId -and $windowInfo.port -eq $port -and $windowInfo.token -ceq $headers['X-Yaku-Session']) 'browser discovery'
             Assert-Phase (!(Test-Path $discovery)) 'stale discovery after browser exit'
             Write-Host 'Edge --app ready=200 remaining=0'
@@ -38,6 +65,7 @@
     }finally{
         if(!$hostProcess.HasExited){$hostProcess.Kill();$hostProcess.WaitForExit()}
         $hostProcess.Dispose()
+        Wait-TestEdgeProfile "$env:YAKULINGO_V0_DATA_ROOT\tmp\ui"
     }
 }
 Invoke-Case Server 'ReopenExistingWindow' {

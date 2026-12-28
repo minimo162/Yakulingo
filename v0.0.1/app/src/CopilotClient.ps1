@@ -11,6 +11,10 @@ function Get-YakuBridgePathArgs([string]$StateDir,[string]$EdgeProfileDir){
 }
 function New-YakuBridgeAnchor([Parameter(Mandatory)][ValidateSet('mock','cdp')][string]$Transport,[string]$StateDir,[string]$EdgeProfileDir,[int]$PoolSize=2){
     $paths=Get-YakuBridgePathArgs $StateDir $EdgeProfileDir
+    # 非同期の準備・再接続でも、起動するホストに同じポリシーを引き継ぐ。
+    if([string]::IsNullOrWhiteSpace($env:COPILOT_BRIDGE_MODEL_POLICY)){
+        $env:COPILOT_BRIDGE_MODEL_POLICY='requested'
+    }
     New-CopilotBridgeAnchor -ClientName YakuLingo -Transport $Transport -PoolSize $PoolSize -WarmTabs 1 @paths
 }
 function Get-YakuBridgeStatus([Parameter(Mandatory)][hashtable]$Anchor){
@@ -55,6 +59,15 @@ function Close-YakuCopilotClient($Client){
 }
 function Set-YakuClientNote($Client,$Key,$Value){
     if($Client -is [Collections.IDictionary]){$Client[$Key]=$Value}
+}
+function Get-YakuFailureCode($Failure){
+    $base=$Failure.Exception.GetBaseException()
+    if($base.Data['BridgeErrorCode']){[string]$base.Data['BridgeErrorCode']}else{$base.Message}
+}
+function Test-YakuStopFailure($Failure){
+    # 途中の追加の処理（短縮・画像チェック・戻し訳）が失敗しても、できあがった訳は捨てない。中止・サインイン・数値の漏れだけは全体を止める。
+    $code=Get-YakuFailureCode $Failure
+    $code -in 'cancelled','signin_required' -or $code -clike 'ERR_NUMERIC_MASK_LEAK*'
 }
 function Invoke-YakuSignin($Client){
     try{
@@ -105,7 +118,7 @@ function Invoke-YakuCopilotTurn($Client,[hashtable]$Request){
 }
 function Invoke-YakuTranslatorTurn($Client,$Prompt,$RequestId,[string[]]$Attachments=@()){
     if($Client.Cancel){throw 'cancelled'}
-    $request=@{prompt=$Prompt;completion=@{endMarker="YAKULINGO_END:$RequestId"}}
+    $request=@{prompt=$Prompt;model='Auto';completion=@{endMarker="YAKULINGO_END:$RequestId"}}
     if($Attachments.Count){$request.attachments=$Attachments}
     $result=Invoke-YakuCopilotTurn $Client $request
     if($result.status -ne 'succeeded'){throw $result.code}

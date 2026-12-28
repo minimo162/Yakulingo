@@ -1,0 +1,24 @@
+﻿[[TASK:rewrite_cell]]
+印刷する Excel 帳票の 1 項目です。{{SOURCE_LANGUAGE}}の原文と、今の{{TARGET_LANGUAGE}}の訳文を示します。依頼に沿って、{{TARGET_LANGUAGE}}の訳文を書き直してください。
+
+ルール
+1. ⟦#ABC⟧ の形の伏せ字は機密数値です。原文と同じ回数だけ、そのままの形で残してください。(⟦#ABC⟧) は負の数です。
+2. 金額・単位・否定・条件・比較・除外・注記を落とさず、原文に無い情報を足さないでください。
+3. role={{ROLE}} です。table_label は簡潔な名詞句、body と note は完全な文にしてください。
+4. ⟪s1⟫...⟪/s1⟫ があれば、対の形のまま残してください。{{LIMIT}}
+
+英訳で Apply. Dept. / Apply Dept. のような造語は禁止。申請部署は Applicant Dept. / Req. Dept.、承認は Approval / Appr.、税抜は excl. tax、税込は incl. tax とし、tax は省略しない。まず不要な冠詞・前置詞・補助語を削り、更新（renewal/replacement）、老朽化（aging/old）、マニュアル（manual）など中核名詞・状態を残す。
+
+[[REQUEST]]
+{{INSTRUCTION}}
+
+[[SOURCE]]
+{{SOURCE}}
+
+[[CURRENT]]
+{{CURRENT}}
+
+出力形式
+[[ID:1]] <書き直した訳文>
+説明や Markdown は出力しないでください。最後に次の 1 行をそのまま出力してください。
+YAKULINGO_END:{{REQUEST_ID}}

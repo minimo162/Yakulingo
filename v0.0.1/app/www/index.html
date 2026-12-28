@@ -1,5 +1,5 @@
 ﻿<!doctype html>
-<html lang="ja" data-preset="space" data-theme="system">
+<html lang="ja" data-preset="space" data-theme="system" data-mode="translate">
 <head>
 <link rel="icon" href="data:,">
 <meta charset="utf-8">
@@ -7,126 +7,259 @@
 <meta name="session" content="{{SESSION}}">
 <title>YakuLingo</title>
 <link rel="stylesheet" href="/styles.css">
+<script defer src="/icons.js"></script>
 <script defer src="/app.js"></script>
+<script defer src="/modes-ui.js"></script>
+<script defer src="/xlsx-workbench.js"></script>
 <script type="module" src="/pdf-ui.js"></script>
 <script type="module" src="/ocr-ui.js"></script>
 </head>
 <body>
 <button id="shade" aria-label="メニューを閉じる" tabindex="-1"></button>
-<aside tabindex="-1" id="side" aria-label="メニュー">
-<div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h12l-4-4M21 18H9l4 4M5 11h14l-3 3"/></svg><strong>YakuLingo</strong><button id="close" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
-<nav><button data-view="0" title="テキスト翻訳 (Ctrl+1)" aria-label="テキスト翻訳"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h12M9 3v2m4 0Q11 14 3 16M6 9q1 4 6 6m0 6 5-12 5 12m-8-4h6"/></svg><span>テキスト翻訳</span></button>
-<button data-view="1" title="Excel・CSV 翻訳 (Ctrl+2)" aria-label="Excel・CSV 翻訳"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5q0-2 2-2h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2ZM3 9h18M3 15h18M10 9v12"/></svg><span>Excel・CSV 翻訳</span></button>
-<button data-view="2" title="PDF 翻訳 (Ctrl+3)" aria-label="PDF 翻訳"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5ZM14 3v6h5M8 13h8m-8 4h5"/></svg><span>PDF 翻訳</span></button>
-<button data-view="3" title="画面範囲 OCR (Ctrl+4)" aria-label="画面範囲 OCR"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4M8 9h8m-4 0v7m-2 0h4"/></svg><span>画面範囲 OCR</span></button>
-<button data-view="4" title="設定と更新 (Ctrl+,)" aria-label="設定と更新"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9m4 0h5M3 17h4m4 0h10M12 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg><span>設定と更新</span><i id="updateBadge" aria-hidden="true" hidden></i></button></nav>
+<aside id="side" tabindex="-1" aria-label="メニュー">
+<div class="side-top">
+<button id="close" class="icon-btn" aria-label="閉じる"><svg data-icon="x"></svg></button>
+<button id="new" class="btn side-btn" title="新しく翻訳 (Ctrl+N)"><svg data-icon="note-pencil"></svg><span id="newLabel">新しく翻訳</span></button>
+<button id="find" class="btn ghost side-btn" title="履歴を検索 (Ctrl+K)" aria-label="履歴を検索"><svg data-icon="magnifying-glass"></svg><span>履歴を検索</span></button>
+</div>
+<div id="history" class="side-list" role="group" aria-label="履歴"></div>
+<div class="side-foot">
+<p class="side-note">履歴は終了時に消去されます</p>
+<button id="bridge" class="btn ghost side-btn" data-state="preparing"><i class="dot" aria-hidden="true"></i><svg data-icon="warning"></svg><span id="bridgeLabel">Copilot を準備中</span></button>
+<button id="settingsOpen" class="btn ghost side-btn" title="設定 (Ctrl+,)" aria-label="設定"><svg data-icon="gear-six"></svg><span>設定</span><i id="updateBadge" aria-hidden="true" hidden></i></button>
+</div>
 </aside>
-<main>
-<header><button id="toggle" aria-controls="side" aria-expanded="true" title="メニュー (Ctrl+B)" aria-label="メニュー"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v16H3ZM9 4v16"/></svg></button><h1>テキスト翻訳</h1>
-<button id="new" title="新規翻訳 (Ctrl+N)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新規翻訳</button></header>
-<div id="work">
-<section id="onboarding" aria-label="初めて使うとき" hidden>
-<span>入力した文章を業務版 M365 Copilot に送信します。</span>
-<button id="firstSignin">サインインを確認</button><button id="dismissIntro">閉じる</button>
-</section>
-<div class="tools" id="options">
-<select id="direction" aria-label="翻訳方向"><option value="ja_to_en">日本語 → 英語</option><option value="en_to_ja">英語 → 日本語</option></select>
-<select id="style" aria-label="訳し方"><option value="full">全文訳</option><option value="brief">簡潔訳</option></select>
-<select id="unitMode" aria-label="金額単位"></select>
+<div id="frame">
+<header>
+<button id="toggle" class="icon-btn" aria-controls="side" aria-expanded="true" title="サイドバーを開閉 (Ctrl+B)" aria-label="サイドバーを開閉"><svg data-icon="sidebar-simple"></svg></button>
+<strong id="sessionName"></strong>
+<button id="snapshot" class="btn ghost sm" title="画面範囲を翻訳 (Ctrl+4)"><svg data-icon="crop"></svg><span>スナップショット</span></button>
+</header>
+<main id="surface">
+<section id="chatView" aria-label="会話">
+<div id="stream" role="log" tabindex="-1" aria-label="会話の内容"></div>
+<div id="hero">
+<h1 id="headline">文章・資料を翻訳</h1>
 </div>
-<small id="textSend">入力した文章を業務版 M365 Copilot に送信します。</small>
-<section class="editor">
-<div><label for="source">原文</label><textarea id="source" autocomplete="off" spellcheck="false" placeholder="翻訳する文章を入力または貼り付けてください"></textarea>
-<footer><small id="count">0 文字</small><button id="textCancel" hidden>キャンセル</button><button class="primary" id="translate" title="翻訳する (Ctrl+Enter)"><span>翻訳する</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h17m-6-6 6 6-6 6"/></svg></button></footer></div>
-<div><label for="result">訳文</label><p id="resultWait" role="status" hidden></p><textarea readonly id="result" placeholder="翻訳すると、ここに訳文が表示されます"></textarea>
-<footer><small id="backState" role="status" hidden></small><button id="backCheck" aria-expanded="false" aria-controls="review" hidden>戻し訳で確認</button><button id="copy" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 8h12v13H8ZM4 16V3h12"/></svg>コピー</button></footer>
+<div id="dock">
+<button id="toLatest" class="icon-btn" aria-label="最新の結果へ移動" hidden><svg data-icon="caret-down"></svg></button>
+<p id="status" class="notice" role="status"></p>
+<section id="ocrPanel" aria-label="画面範囲の確認" hidden>
+<div class="shot"><img id="ocrImage" alt="選択した画面範囲"></div>
+<div class="shot-side">
+<p id="ocrConsent">この画像を業務版 M365 Copilot に送信します。画像の中の数値もそのまま送られます。</p>
+<div class="row"><button id="ocrSend" class="btn strong">送信して翻訳</button><button id="ocrReselect" class="btn outline">範囲を選び直す</button><button id="ocrCancel" class="btn ghost">キャンセル</button></div>
+</div>
 </section>
-<section hidden class="panel">
-<p id="fileNotice" class="notice" role="status"></p>
-<label class="drop" id="fileDrop"><span id="fileName">Excel または CSV をドロップ、または選択</span>
-<input id="file" type="file" accept=".xlsx,.xlsm,.csv"></label>
-<p>ファイルを業務版 M365 Copilot に送信します。原本を残し、翻訳したコピーをダウンロードします。</p>
-<div class="tools"><button class="primary" id="convert"><span>翻訳する</span></button><button id="cancel" hidden>キャンセル</button><a class="primary" id="download" hidden>翻訳ファイルを保存</a></div></section>
-<section hidden id="pdfPanel" class="panel">
-<div class="tools"><label class="drop" id="pdfDrop"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5ZM14 3v6h5M8 13h8m-8 4h5"/></svg>
-<span id="pdfName">PDF をドロップ、または選択</span><input id="pdfFile" type="file" accept=".pdf,application/pdf"></label>
-
-<button id="pdfTranslate" class="primary" disabled>翻訳する</button><button id="pdfCancel" hidden>キャンセル</button></div>
-<p id="pdfNote">対訳・訳文は印刷から PDF に保存できます。元のレイアウトは維持しません。</p>
-<div id="pdfNotice"></div>
+<form id="composer" autocomplete="off">
+<div id="quote" hidden><svg data-icon="arrow-bend-up-left"></svg><span><b id="quoteAsk"></b><small id="quoteText"></small></span><button type="button" id="quoteCancel" class="btn ghost sm"></button></div>
+<div id="langBar" class="bar">
+<button type="button" id="srcLang" class="pick" aria-haspopup="listbox" aria-label="原文の言語"></button>
+<span id="swapWrap"><button type="button" id="swap" class="icon-btn sm" aria-label="入れ替え"><svg data-icon="arrows-left-right"></svg></button></span>
+<button type="button" id="dstLang" class="pick" aria-haspopup="listbox" aria-label="訳文の言語"></button>
+<i class="rule" aria-hidden="true"></i>
+<button type="button" id="stylePick" class="pick" aria-haspopup="listbox" aria-label="文体"></button>
+<button type="button" id="fitToggle" class="pick" aria-pressed="false" aria-label="短め（部分訳）" title="Excelの一部や1文を、短く訳します"><svg data-icon="scissors"></svg><span>短め</span><span class="wide">（部分訳）</span></button>
+</div>
+<div id="excelBar" role="group" aria-label="短め部分訳" hidden>
+<b id="excelState"></b>
+<div class="seg" id="excelLevel" data-setting="fitLevel" role="radiogroup" aria-label="訳文の長さ"><button type="button" data-value="tight">さらに短く</button><button type="button" data-value="compact">ちょうど良い短め</button><button type="button" data-value="standard">標準</button></div>
+<label id="excelLines" class="mini"><input type="checkbox" role="switch" data-setting="lineByLine"><span>行ごとに訳す</span></label>
+<label id="excelMax" class="mini"><span>上限</span><input type="number" id="excelLimit" class="field num" min="4" max="500" placeholder="自動" aria-label="訳文の上限（半角の文字数、空欄で自動）"><span>字</span></label>
+<button type="button" id="excelClose" class="icon-btn sm" title="通常の翻訳に戻す" aria-label="通常の翻訳に戻す"><svg data-icon="x"></svg></button>
+</div>
+<div id="learnBar" class="bar" hidden>
+<div class="seg" role="radiogroup" aria-label="学習の種類" id="learnKind"></div>
+<button type="button" id="levelPick" class="pick" aria-haspopup="listbox" aria-label="レベル"></button>
+</div>
+<div id="attachment" hidden>
+<div class="chip"><svg data-icon="file-text" id="attachIcon"></svg><span id="attachName"></span><small id="attachNote"></small><button type="button" id="attachView" class="btn ghost sm" hidden>原本を見る</button><button type="button" id="detach" class="icon-btn xs" aria-label="添付ファイルを外す"><svg data-icon="x"></svg></button></div>
+<div id="gridBar" hidden>
+<label class="mini"><input type="checkbox" role="switch" id="gridFit" data-setting="xlsxLayoutMode" data-on="grid_pdf_fit" data-off="preserve"><span>体裁を自動調整して日英PDFを作成</span></label>
+<label class="mini"><input type="checkbox" role="switch" id="gridVision" data-setting="xlsxVisionCheck"><span>Copilot画像チェック</span></label>
+</div>
+</div>
+<textarea id="source" rows="1" autocomplete="off" spellcheck="false" aria-label="入力"></textarea>
+<div class="ops">
+<button type="button" id="attach" class="icon-btn" title="ファイルを添付" aria-label="ファイルを添付"><svg data-icon="plus"></svg></button>
+<input id="file" type="file" hidden accept=".xlsx,.xlsm,.csv,.pdf,.txt,.md,.json,.html,.htm,.xml,.srt,.vtt,.png,.jpg,.jpeg,.webp,.bmp">
+<button type="button" id="modeSettings" class="icon-btn" aria-haspopup="dialog"><svg data-icon="sliders-horizontal"></svg></button>
+<div id="modes" role="radiogroup" aria-label="モード">
+<i id="modeThumb" aria-hidden="true"></i>
+<button type="button" role="radio" data-mode="translate" title="翻訳 (Ctrl+1)" aria-label="翻訳"><svg data-icon="translate"></svg><span>翻訳</span></button>
+<button type="button" role="radio" data-mode="chat" title="チャット (Ctrl+2)" aria-label="チャット"><svg data-icon="chat-circle-dots"></svg><span>チャット</span></button>
+<button type="button" role="radio" data-mode="learn" title="学習 (Ctrl+3)" aria-label="学習"><svg data-icon="graduation-cap"></svg><span>学習</span></button>
+</div>
+<p id="progress" role="status" hidden></p>
+<button type="button" id="cancel" class="btn outline sm" hidden>キャンセル</button>
+<button type="submit" id="send" class="primary" aria-label="送信"><span></span><svg data-icon="arrow-up"></svg></button>
+</div>
+</form>
+<p id="destination">入力した文章とファイルを業務版 M365 Copilot に送信します</p>
+<div id="starters"></div>
+</div>
+</section>
+<section id="pdfPanel" class="viewer" aria-label="PDFの比較" hidden>
+<div class="viewbar">
+<button id="pdfBack" class="btn ghost sm"><svg data-icon="arrow-left"></svg><span>戻る</span></button>
+<strong id="pdfName" class="fname"></strong>
+<div class="seg" id="pdfModes" role="group" aria-label="表示"><button id="pdfCompare"><svg data-icon="columns"></svg><span>並べて比較</span></button><button id="pdfResult"><svg data-icon="file-text"></svg><span>結果のみ</span></button><button id="pdfTextMode"><svg data-icon="text-align-left"></svg><span>テキスト</span></button></div>
+<div class="group" id="pdfZoom"><button id="pdfZoomOut" class="icon-btn sm" aria-label="縮小"><svg data-icon="minus"></svg></button><button id="pdfActual" class="btn ghost sm num" aria-label="ズームを100%に戻す">100%</button><button id="pdfZoomIn" class="icon-btn sm" aria-label="拡大"><svg data-icon="plus"></svg></button><button id="pdfFit" class="icon-btn sm" aria-label="ページ全体を表示" title="ページ全体を表示"><svg data-icon="frame-corners"></svg></button></div>
+<div class="group"><button id="pdfPrev" class="icon-btn sm" aria-label="前のページ"><svg data-icon="caret-left"></svg></button><input id="pdfPage" class="field num" aria-label="移動先のページ番号" type="number" min="1"><span id="pdfCount" class="num"></span><button id="pdfNext" class="icon-btn sm" aria-label="次のページ"><svg data-icon="caret-right"></svg></button></div>
+<span id="pdfHint" hidden>段落を押して編集</span>
+<div class="group" id="pdfExports"><button id="pdfMore" class="icon-btn sm" aria-haspopup="menu" aria-label="ほかの形式で保存" title="ほかの形式で保存"><svg data-icon="dots-three"></svg></button><button id="pdfExport" class="btn primary sm"><svg data-icon="download-simple"></svg><span>PDFを書き出し</span></button></div>
+<button id="pdfCancel" class="btn outline sm" hidden>キャンセル</button>
+</div>
 <p id="pdfWarning" class="notice" role="status" data-kind="warn"></p>
-<div id="pdfWorkspace" hidden>
+<div class="viewbody">
 <div id="pdfThumbs" aria-label="ページ一覧"></div>
-<div class="tools pdf-bar">
-<button id="pdfPrev" aria-label="前のページ">‹</button><input id="pdfPage" aria-label="ページ番号" type="number" min="1"><span id="pdfCount"></span><button id="pdfNext" aria-label="次のページ">›</button>
-<div class="tools" id="pdfZoom"><button id="pdfZoomOut" aria-label="縮小">−</button><button id="pdfZoomIn" aria-label="拡大">＋</button><button id="pdfFit">全体表示</button><button id="pdfActual">100%</button></div>
-<div class="tools" id="pdfModes" hidden><button id="pdfCompare">翻訳の比較</button><button id="pdfResult">結果のみ</button></div>
-</div>
-<div id="pdfSpread"><div id="pdfPaper"><canvas id="pdfCanvas" aria-label="元の PDF"></canvas></div><div id="pdfPreview"></div></div>
-<div class="tools" id="pdfExports" hidden><button id="pdfPrint" class="primary">印刷・PDF 保存</button><button id="pdfMarkdown">Markdown 保存</button><button id="pdfText">テキスト保存</button></div>
-</div>
-</section>
-<section hidden id="ocrPanel" class="panel">
-<div class="tools" id="ocrTools">
-<button id="ocrSelect" class="primary" aria-describedby="ocrHint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V4h5m8 0h5v4M3 16v4h5m8 0h5v-4M8 9h8m-4 0v7m-2 0h4"/></svg><span>画面範囲を選択</span></button>
-</div>
-<p id="ocrHint">翻訳したい部分をドラッグします。Esc キーまたは右クリックで取り消せます。</p>
-<div id="ocrWorkspace" hidden>
-<div id="ocrPreview"><img id="ocrImage" alt="選択した画面範囲"></div>
-<p id="ocrConsent" hidden>選択した範囲の画像を業務版 M365 Copilot に送信します。送信してよい内容か確認してください。</p>
-<div id="ocrResult" hidden>
-<div class="tools"><div class="tools" role="group" aria-label="表示する文章">
-<button id="ocrSource" aria-pressed="false">原文</button><button id="ocrTranslation" aria-pressed="true">訳文</button>
-</div><button id="ocrCopy">訳文をコピー</button></div>
-<p id="ocrWarning" hidden></p>
-<p id="ocrText" tabindex="0" aria-live="polite"></p>
-</div>
-<div class="tools" id="ocrActions">
-<button id="ocrSend" class="primary">送信して翻訳</button>
-<button id="ocrReselect">範囲を選び直す</button>
-<button id="ocrCancel">キャンセル</button>
+<div id="pdfSpread">
+<figure id="pdfPaper"><figcaption>原文</figcaption><div class="sheet-scroll"><canvas id="pdfCanvas" aria-label="元の PDF"></canvas></div></figure>
+<figure id="pdfTarget"><figcaption>訳文 <small id="pdfPageNote"></small></figcaption><div class="sheet-scroll"><div class="layered"><canvas id="pdfTyped" aria-hidden="true"></canvas><svg id="pdfHits"></svg></div></div></figure>
+<div id="pdfPreview"></div>
 </div>
 </div>
 </section>
-<section hidden class="panel">
-<h2>翻訳</h2><div class="tools"><button id="signin">業務版 Copilot にサインイン</button><label>金額の単位<select id="units"><option value="oku">億円（oku）</option><option value="bn">十億円（bn）</option></select></label></div>
-<p role="status" id="signStatus">Copilot を準備しています…</p>
-<label><input type="checkbox" role="switch" id="ocrConfirm" checked>送信前の画像プレビュー確認</label>
-<p>オフにすると、範囲の選択後すぐに画像を業務版 M365 Copilot に送信します。</p>
-<p role="status" id="translationStatus"></p>
-<h2>表示</h2>
-<div class="tools">
-<label>画面の明るさ<select id="theme"><option value="system">システム</option><option value="light">ライト</option><option value="dark">ダーク</option></select></label>
-<label><input type="checkbox" role="switch" id="motion">アニメーション</label></div>
-<fieldset id="preset"><legend>アクセント色</legend><div class="tools">
-<label><input type="radio" name="preset" value="space">夜空</label>
-<label><input type="radio" name="preset" value="washi">和紙</label>
-<label><input type="radio" name="preset" value="grove">若葉</label>
-<label><input type="radio" name="preset" value="ocean">海</label>
-<label><input type="radio" name="preset" value="ember">茜</label>
-<label><input type="radio" name="preset" value="iris">菖蒲</label>
-</div></fieldset><p role="status" id="displayStatus"></p>
-<h2>ユーザー用語集</h2><form id="termForm" autocomplete="off" class="tools">
-<input id="term" aria-label="日本語" placeholder="日本語" required><input id="target" aria-label="英語" placeholder="英語" required><button class="primary" id="save">追加</button><button type="button" id="reset" hidden>キャンセル</button></form><p id="termStatus" role="status"></p><div id="terms"></div>
-<h2>更新 <small id="version"></small></h2>
-<details><summary>更新ファイルの検証について</summary><p>同じ経路で届く SHA256SUMS.txt は独立した署名ではなく、改ざんへの保護は TLS と許可ホストに依存します。</p></details>
-<div class="tools"><button id="check" disabled>更新を確認</button><button class="primary" id="apply" disabled hidden>適用</button><span id="update" role="status"></span></div>
+<section id="benchPanel" class="viewer" aria-label="方眼紙ワークベンチ" hidden>
+<div class="viewbar">
+<button id="benchBack" class="btn ghost sm"><svg data-icon="arrow-left"></svg><span>戻る</span></button>
+<strong id="benchName" class="fname"></strong>
+<div id="benchBadges"></div>
+<div class="group" id="benchExports"><button id="benchPdf" class="btn outline sm">翻訳PDF</button><button id="benchOrig" class="btn outline sm">原本PDF</button><button id="benchXlsx" class="btn outline sm">翻訳Excel (.xlsx)</button><button id="benchMore" class="btn ghost sm" aria-haspopup="menu" aria-label="個別書き出し" title="PDFやExcelを1つずつ保存します"><svg data-icon="dots-three"></svg><span>個別書き出し</span></button><button id="benchBoth" class="btn primary sm" title="原本PDFと翻訳PDFを1つのZIPファイルに保存します"><svg data-icon="download-simple"></svg><span><span>日英PDFを両方書き出し</span><span class="wide"> (.zip)</span></span></button></div>
+</div>
+<div class="subbar">
+<div class="seg" id="benchViews" role="group" aria-label="表示"><button id="benchPdfView"><svg data-icon="columns"></svg><span><span>PDF仕上がり比較</span><span class="wide">（日 / 英）</span></span></button><button id="benchGridView"><svg data-icon="grid-nine"></svg><span>方眼紙シート編集</span></button></div>
+<div class="group" id="benchTools"></div>
+</div>
+<div class="viewbody" id="benchBody"><p id="benchNotice" class="notice" role="status"></p></div>
 </section>
-<p id="textNotice" class="notice" role="status"></p>
-<p id="status" role="status"></p>
-<div id="review" role="region" aria-label="戻し訳" hidden><p id="backStatus" role="status"></p><p id="backText"></p><button id="backCancel" hidden>キャンセル</button></div>
-</div></main>
-<div hidden id="pdfShade"></div>
-<div hidden id="pdfDrawer" role="dialog" aria-modal="true" aria-labelledby="pdfTitle">
-<div class="tools"><h2 id="pdfTitle">段落編集</h2><button id="pdfClose" aria-label="閉じる">×</button></div>
-<strong>原文</strong><p id="pdfSource"></p>
-<label for="pdfEdit">訳文</label><textarea id="pdfEdit" autocomplete="off" spellcheck="false"></textarea>
+</main>
+</div>
+<div id="dropCover" hidden><p><svg data-icon="file"></svg><span>ドロップして添付</span></p></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<div id="tip" role="tooltip" popover="manual"></div>
+
+<div id="pdfShade" hidden></div>
+<div id="pdfDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="pdfTitle" hidden>
+<div class="drawer-head"><h2 id="pdfTitle">訳文を編集</h2><button id="pdfClose" class="icon-btn" aria-label="編集パネルを閉じる"><svg data-icon="x"></svg></button></div>
+<div class="drawer-body">
+<h3>原文</h3><p id="pdfSource" class="quoted"></p>
+<label for="pdfEdit">訳文</label><textarea id="pdfEdit" class="field" autocomplete="off" spellcheck="false"></textarea>
 <p id="pdfEditStatus" role="status"></p>
-<div class="tools"><button id="pdfRetranslate">再翻訳</button><button id="retryCancel" hidden>キャンセル</button><button id="pdfDiscard">キャンセル</button><button id="pdfReviewed">確認済みにする</button><button title="確定 (Ctrl+Enter)" id="pdfConfirm" class="primary">確定</button></div>
+<div class="row"><button id="pdfRetranslate" class="btn outline sm"><svg data-icon="arrows-clockwise"></svg><span>訳し直す</span></button><button id="pdfReviewed" class="btn outline sm">確認済みにする</button><button id="retryCancel" class="btn ghost sm" hidden>キャンセル</button></div>
 </div>
-<dialog id="ask" aria-labelledby="askMessage">
-<p id="askMessage"></p>
-<div class="tools"><button id="askCancel" autofocus>キャンセル</button><button id="askOK" class="primary"></button></div>
+<div class="drawer-foot"><button id="pdfDiscard" class="btn ghost">キャンセル</button><button id="pdfConfirm" class="btn primary" title="訳文を確定 (Ctrl+Enter)">訳文を確定</button></div>
+</div>
+
+<dialog id="ask" aria-labelledby="askTitle"><h2 id="askTitle"></h2><p id="askMessage"></p><div class="row end"><button id="askCancel" class="btn ghost" autofocus>キャンセル</button><button id="askOK" class="btn primary"></button></div></dialog>
+
+<dialog id="search" aria-label="履歴を検索"><div class="search-box"><svg data-icon="magnifying-glass"></svg><input id="searchInput" type="text" placeholder="履歴を検索" aria-label="履歴を検索" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="searchList"><kbd>Esc</kbd></div><div id="searchList" role="listbox" aria-label="検索結果"></div></dialog>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+<div class="set-nav"><div class="set-find"><div class="search-box"><svg data-icon="magnifying-glass"></svg><input id="settingsSearch" type="search" placeholder="設定を検索" aria-label="設定を検索" autocomplete="off" spellcheck="false"></div><button id="settingsListClose" class="icon-btn" aria-label="閉じる"><svg data-icon="x"></svg></button></div><nav id="settingsNav" aria-label="設定の種類"></nav></div>
+<div class="set-main">
+<div class="set-head"><button id="settingsBack" class="icon-btn" aria-label="設定の一覧に戻る"><svg data-icon="caret-left"></svg></button><h2 id="settingsTitle">一般</h2><button id="settingsClose" class="icon-btn" aria-label="閉じる"><svg data-icon="x"></svg></button></div>
+<div class="set-body">
+<p id="settingsStatus" class="notice" role="status"></p>
+<p id="settingsEmpty" class="empty" hidden>一致する設定がありません</p>
+
+<section class="pane" data-pane="general" data-title="一般" data-icon="sliders">
+<div class="set-card">
+<div class="set-row"><div><b>表示言語</b></div><div class="seg" id="uiLang" data-setting="uiLang" role="radiogroup" aria-label="表示言語"><button data-value="ja" lang="ja" translate="no">日本語</button><button data-value="en" lang="en" translate="no">English</button></div></div>
+<div class="set-row"><div><b>Enterキーの動作</b><small id="sendKeyHint"></small></div><div class="seg" data-setting="sendKey" role="radiogroup" aria-label="Enterキーの動作"><button data-value="enter">送信する</button><button data-value="ctrl_enter">改行する</button></div></div>
+<label class="set-row"><div><b>翻訳結果を自動でコピー</b></div><input type="checkbox" role="switch" data-setting="autoCopy"></label>
+<div class="set-row"><div><b>金額の単位</b><small>英訳での書き方です。1,200億円 = <span id="unitSample"></span></small></div><div class="seg" id="units" data-setting="unitMode" role="radiogroup" aria-label="金額の単位"><button data-value="oku">億 (1,200 oku)</button><button data-value="bn">十億 (120bn)</button></div></div>
+<label class="set-row"><div><b>アニメーション</b></div><input type="checkbox" role="switch" id="motion"></label>
+<label class="set-row"><div><b>ウィンドウを閉じてもタスクトレイに常駐する</b><small>常駐時はトレイアイコンの右クリックから終了します</small></div><input type="checkbox" role="switch" data-setting="trayResident"></label>
+</div>
+</section>
+
+<section class="pane" data-pane="look" data-title="外観" data-icon="palette">
+<div class="set-card"><div class="set-row"><div><b>配色モード</b></div><div class="seg" id="theme" data-setting="theme" role="radiogroup" aria-label="配色モード"><button data-value="system"><svg data-icon="desktop"></svg><span>システム</span></button><button data-value="light"><svg data-icon="sun"></svg><span>ライト</span></button><button data-value="dark"><svg data-icon="moon"></svg><span>ダーク</span></button></div></div></div>
+<h3>テーマ <small id="themeNow"></small></h3>
+<fieldset id="preset" class="set-row themes" aria-label="テーマ"></fieldset>
+<h3>カスタムテーマ <button id="themeAdd" class="btn outline sm"><svg data-icon="plus"></svg><span>テーマを追加</span></button></h3>
+<form id="themeForm" class="set-card edit-card" autocomplete="off" hidden>
+<label>名前<input id="themeName" class="field" maxlength="40" placeholder="例: 夕暮れ" required></label>
+<div class="pair"><label><span class="hue-label">基本の色<output id="themeHueValue" for="themeHue"></output></span><input type="range" id="themeHue" class="hue" min="0" max="360"></label><label><span class="hue-label">アクセントの色<output id="themeAccentValue" for="themeAccent"></output></span><input type="range" id="themeAccent" class="hue" min="0" max="360"></label></div>
+<div class="tone"><span>背景の色づき</span><div class="seg" id="themeSurface" role="radiogroup" aria-label="背景の色づき"><button type="button" data-value="neutral">ひかえめ</button><button type="button" data-value="tinted">ほんのり</button><button type="button" data-value="vivid">鮮やか</button></div></div>
+<div class="row"><button id="themeSave" class="btn primary">テーマを保存</button><button type="button" id="themeCancel" class="btn ghost">キャンセル</button></div>
+</form>
+<p id="themeStatus" class="notice" role="status"></p>
+<fieldset id="customThemes" class="themes" aria-label="カスタムテーマ" hidden></fieldset>
+</section>
+
+<section class="pane" data-pane="grid" data-title="Excel・PDF体裁" data-icon="grid-nine">
+<div class="set-card">
+<label class="set-row"><div><b>方眼紙を日英PDFに仕上げる</b><small>Excel を翻訳するとき、レイアウトに収まるよう自動で整え、原本と翻訳の PDF も作ります。オフにすると書式を変えずに翻訳します</small></div><input type="checkbox" role="switch" data-setting="xlsxLayoutMode" data-on="grid_pdf_fit" data-off="preserve"></label>
+<label class="set-row"><div><b>Copilot画像チェック</b><small>数値を伏せた仕上がり画像を業務版 M365 Copilot に送り、文字切れや重なりを確かめます</small></div><input type="checkbox" role="switch" data-setting="xlsxVisionCheck"></label>
+</div>
+</section>
+
+<section class="pane" data-pane="shot" data-title="スナップショット" data-icon="crop">
+<div class="set-card">
+<label class="set-row"><div><b>送信前に画像を確認</b><small>オフにすると確認画面を出さず業務版 M365 Copilot に画像を送信します</small></div><input type="checkbox" role="switch" id="ocrConfirm"></label>
+<label class="set-row"><div><b>グローバルショートカット <kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>T</kbd></b><small id="hotkeyState"></small></div><input type="checkbox" role="switch" data-setting="globalHotkey"></label>
+</div>
+</section>
+
+<section class="pane" data-pane="speech" data-title="読み上げ" data-icon="speaker-high">
+<div class="set-card">
+<div class="set-row"><div><b>読み上げ速度</b></div><div class="seg" data-setting="ttsRate" role="radiogroup" aria-label="読み上げ速度"><button data-value="slow">ゆっくり</button><button data-value="normal">標準</button><button data-value="fast">速い</button></div></div>
+<div class="set-row"><div><b>テスト再生</b></div><div class="row"><button id="ttsJa" class="btn outline sm"><svg data-icon="speaker-high"></svg><span>日本語</span></button><button id="ttsEn" class="btn outline sm"><svg data-icon="speaker-high"></svg><span>英語</span></button></div></div>
+</div>
+</section>
+
+<section class="pane" data-pane="styles" data-title="文体" data-icon="text-aa">
+<h3>カスタム文体 <button id="styleAdd" class="btn outline sm"><svg data-icon="plus"></svg><span>文体を追加</span></button></h3>
+<form id="styleForm" class="set-card edit-card" autocomplete="off" hidden>
+<label>名前<input id="styleName" class="field" maxlength="40" placeholder="例: 社内報" required></label>
+<label>説明（任意）<input id="styleDesc" class="field" maxlength="200" placeholder="例: 社内報の記事向け"></label>
+<label>指示<textarea id="styleInst" class="field" maxlength="1000" rows="3" placeholder="例: 専門用語をかみくだき、親しみやすい常体で書く" required></textarea></label>
+<div class="row"><button id="styleSave" class="btn primary">文体を保存</button><button type="button" id="styleCancel" class="btn ghost">キャンセル</button></div>
+</form>
+<p id="styleStatus" class="notice" role="status"></p>
+<div id="customStyles" class="set-card"></div>
+<h3>プリセット</h3>
+<div id="presetStyles" class="set-card"></div>
+</section>
+
+<section class="pane" data-pane="terms" data-title="用語集" data-icon="book-bookmark">
+<form id="termForm" class="set-card edit-card" autocomplete="off">
+<div class="pair"><label>日本語<input id="term" class="field" required></label><label>英語<input id="target" class="field" required></label></div>
+<div class="row"><button class="btn primary" id="save">用語を追加</button><button type="button" id="reset" class="btn ghost" hidden>キャンセル</button></div>
+</form>
+<p id="termStatus" class="notice" role="status"></p>
+<h3 id="termCount">登録用語</h3>
+<div class="search-box"><svg data-icon="magnifying-glass"></svg><input id="termFilter" type="search" placeholder="日本語・英語で絞り込む" aria-label="用語を絞り込む" autocomplete="off" spellcheck="false"></div>
+<div id="terms" class="set-card"></div>
+</section>
+
+<section class="pane" data-pane="link" data-title="接続と更新" data-icon="plug">
+<h3>業務版 M365 Copilot</h3>
+<div class="set-card"><div class="set-row"><div><b>サインイン</b><small role="status" id="signStatus" class="sign-status">Copilot を準備しています</small></div><button id="signin" class="btn outline sm"><svg data-icon="sign-in"></svg><span>業務版 Copilot にサインイン</span></button></div></div>
+<h3>アプリの更新</h3>
+<div class="set-card"><div class="set-row"><div><b>更新を確認</b><small id="update" role="status"></small></div><div class="row"><button id="check" class="btn outline sm" disabled>更新を確認</button><button id="apply" class="btn primary sm" disabled hidden>次回起動で更新</button></div></div>
+<details class="set-row"><summary>更新ファイルの検証について</summary><p>同じ経路で届く SHA256SUMS.txt は独立した署名ではなく、改ざんへの保護は TLS と許可ホストに依存します。</p></details></div>
+</section>
+
+<section class="pane" data-pane="keys" data-title="ショートカット" data-icon="keyboard"><div id="keys"></div></section>
+
+<section class="pane" data-pane="about" data-title="このアプリについて" data-icon="info">
+<div class="about"><svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><path class="mark-grid" d="M8 8h32v32H8zM8 18.7h32M8 29.3h32M18.7 8v32M29.3 8v32"/><path class="mark-cell" d="M18.7 18.7h21.3v10.6H18.7z"/></svg><div><b>YakuLingo</b><small id="version"></small></div></div>
+<div class="set-card">
+<div class="set-row"><div><b>入力した内容の扱い</b><small>テキスト、Excel、CSV、PDF、画像（OCR）を業務版 M365 Copilot に送って翻訳します。文章の数値は伏せてから送ります。会話の履歴はこの画面を閉じると消えます</small></div></div>
+<div class="set-row"><div><b>オープンソースライセンス</b><small>画面の設計は Mumo（MIT）、アイコンは Phosphor Icons（MIT）、書体は Figtree（OFL）、PDF の表示は PDF.js（Apache-2.0）を使っています。全文は配布フォルダーの licenses にあります</small></div></div>
+</div>
+</section>
+</div>
+</div>
 </dialog>
-<div id="pdfPrintView"></div>
+
+<dialog id="onboarding" aria-labelledby="obTitle">
+<div class="ob-dots" aria-hidden="true"></div>
+<div id="obStage"></div>
+<div class="ob-foot"><button id="obBack" class="btn ghost">戻る</button><button id="dismissIntro" class="btn ghost">スキップ</button><button id="obNext" class="btn primary lg">次へ</button></div>
+</dialog>
+<div id="pdfPrintView" aria-label="印刷用の訳文"></div>
 </body></html>
